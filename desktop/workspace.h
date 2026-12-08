@@ -12,7 +12,11 @@ class QMdiSubWindow;
 class QTreeWidget;
 class QPlainTextEdit;
 class QProcess;
+class QDockWidget;
 class QCloseEvent;
+class QScreen;
+class QShowEvent;
+class QTabBar;
 class Shortcut;
 class PreviewClient;
 class PreviewWindow;
@@ -45,16 +49,25 @@ public:
 signals:
     void assetSelectionChanged(const QStringList& openPaths,const QString& current);
     void programHistoryChanged();
+    void interfaceSizeChanged();
 protected:
     void closeEvent(QCloseEvent*) override;
+    void showEvent(QShowEvent*) override;
+    bool eventFilter(QObject*,QEvent*) override;
 private:
-    QMdiArea* area;
+    QMdiArea* area=nullptr;
+    QTabBar* windowTabs=nullptr;
+    QList<QPointer<QMdiSubWindow>> openWindowTabs;
+    bool windowRefreshPending=false;
     QMdiSubWindow* addWorkspaceWindow(QWidget*,Qt::WindowFlags extraFlags={});
     QMdiSubWindow* openSubWindow(QWidget*,const QString& title,QSize size);
     static void revealWindow(QMdiSubWindow*);
+    void scheduleWindowRefresh();
+    void refreshWindowTabs();
     QTreeWidget* library;
     QPlainTextEdit* log;
     QSettings settings;
+    QString bundledExamplePath;
     QList<Shortcut*> shortcuts;
     QPointer<QMdiSubWindow> lastAsset;
     void syncAssets();
@@ -69,11 +82,18 @@ private:
     bool syncingLinkedViews=false;
     void syncLinkedViews(QMdiSubWindow* source,const QVariantMap& state);
     void showFitsHeader(const QString& path,int frame=0);
-    struct PreviewStep {QPointer<QPushButton> toggle;QPointer<AssetInput> input;const Tool* tool;QVariantMap params;};
+    struct PreviewStep {
+        QPointer<QPushButton> toggle;
+        QPointer<AssetInput> input;
+        const Tool* tool;
+        QVariantMap params;
+        QPointer<PreviewWindow> embedded;
+    };
     QVector<PreviewStep> previewSteps;
     void refreshJointPreview(bool open=false,int row=-1);
     void leaveJointPreview();
-    void bindPreviewButton(QPushButton*,const Tool&,AssetInput*,std::function<QVariantMap()>);
+    PreviewWindow* jointPreview() const;
+    void bindPreviewButton(QPushButton*,const Tool&,AssetInput*,std::function<QVariantMap()>,PreviewWindow* embedded=nullptr);
     void updatePreviewStep(QPushButton*,const QVariantMap&);
     bool preparePreview(QWidget* source,bool debounce);
     void showPreview(const QString& path,const Tool* tool,const QVariantMap& params,QWidget* source,bool debounce=false,int sequenceFrame=-1,
@@ -104,13 +124,14 @@ private:
     QString storeAlignmentPoints(FileParameter* destination,const QVector<QRect>* boxes);
     void measureDisk(QWidget* pane,AssetInput* input,QLabel* state,const QString& prefix={});
     void note(const QString&);
+    void addShortcut(const Tool&,const QVariantMap&,const QString& label,QPoint position);
     void loadPins();
     void applyShortcut(const QString& id,QMdiSubWindow* target,bool execute);
     void arrangeDesktopIcons();
     QStringList recentItems(const QString& key) const;
     void rememberRecent(const QString& key,const QString& value);
     void addRecentMenu(QMenu* parent,const QString& title,const QString& key);
-    void setupProgramLibrary();
+    QDockWidget* setupProgramLibrary();
     QVariantList pinStates() const;
     void importPins(const QVariantList& pins);
     void exportImage();
@@ -118,8 +139,14 @@ private:
     void rememberWorkspace(const QString& path);
     ResultCacheReferences resultCacheReferences() const;
     void setTheme(WorkspaceTheme theme);
+    void watchScreen(QScreen*);
+    void updateInterfaceFont(QScreen*);
+    qreal interfaceScale() const;
+    int preferredFontPixels=0;
+    int interfaceFontPixels=0;
+    QMetaObject::Connection screenGeometryConnection;
     QString currentWorkspacePath;
-    QAction *darkThemeAction=nullptr,*lightThemeAction=nullptr;
+    QAction *darkThemeAction=nullptr,*lightThemeAction=nullptr,*toggleThemeAction=nullptr;
     friend class Shortcut;
     friend class ContainerPanel;
     friend class ImageContainer;

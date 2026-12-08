@@ -1,4 +1,5 @@
 #include "core.h"
+#include "native_paths.h"
 #include "observation.h"
 #include <QCoreApplication>
 #include <QJsonDocument>
@@ -13,7 +14,7 @@ int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
     try{
         QTemporaryDir dir;ensure(dir.isValid(),"temporary directory");
-        const QString exe=QCoreApplication::applicationDirPath()+"/pp_image.exe";
+        const QString exe=pp::workerPath("pp_image");
         auto run=[&](const QStringList& args,bool success=true){
             QProcess p;p.start(exe,args);ensure(p.waitForFinished(30000),"registration timeout");
             if(success && p.exitCode())throw std::runtime_error(p.readAllStandardError().toStdString());

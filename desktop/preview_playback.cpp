@@ -27,6 +27,7 @@ struct PreviewPlayback::Session {
     QImage gifFrame;
     int gifIndex=-1;
     QCache<int,Frame> thumbnails{48*1024*1024};
+    std::optional<int> thumbnailColor;
 
     int open(){
         if(path.endsWith(".gif",Qt::CaseInsensitive)){
@@ -51,6 +52,7 @@ struct PreviewPlayback::Session {
     Frame read(const Request& request){
         const auto index=request.index;
         const bool cacheable=!request.native&&!request.inspect;
+        if(thumbnailColor!=request.color){thumbnails.clear();thumbnailColor=request.color;}
         if(cacheable)if(const auto* cached=thumbnails.object(index))return *cached;
         Frame frame;
         if(gif){
@@ -72,14 +74,15 @@ struct PreviewPlayback::Session {
             const auto size=sms::RasterSize{info.w,info.h}.fit(request.native?sms::RasterSize{}:sms::RasterSize{1400,1000});
             const auto file=recording->imagePath(index);
             sms::Image image;
-            if(!file.empty()&&!request.inspect){
+            const bool renderColor=request.color&&(request.color.value()>=0||sms::isMosaicColor(info.color));
+            if(!file.empty()&&!request.inspect&&!renderColor){
                 sms::RasterSize original;
                 image=sms::readImageSampled(file,nullptr,{size.w,size.h},original);
                 if(original.w!=info.w||original.h!=info.h||image.c!=info.channels())
                     throw std::runtime_error("序列中此帧的尺寸或通道数与首帧不一致");
-            }else if(!request.inspect&&(size.w!=info.w||size.h!=info.h)){
+            }else if(request.color.value_or(-1)<0&&!request.inspect&&(size.w!=info.w||size.h!=info.h)){
                 image=recording->sampledFrame(index,size.w,size.h);
-            }else image=recording->frame(index);
+            }else image=recording->frame(index,request.color.value_or(-1));
             frame.pixels=previewPixels(image,{size.w,size.h});
             if(request.inspect)frame.statistics=imageStatistics(image,{request.region.x(),request.region.y(),
                 request.region.width(),request.region.height()});
@@ -134,8 +137,9 @@ void PreviewPlayback::close(){
 bool PreviewPlayback::matches(const QString& path) const{
     return session&&session->path==path;
 }
-void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease){
+void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease,std::optional<int> previewColor){
     close();
+    color=previewColor;
     session=std::make_shared<Session>();session->path=path;session->lease=std::move(lease);
     desired=qMax(0,initialFrame);busy=true;row->show();total->setText({});refreshControls();
     const auto id=generation;
@@ -168,7 +172,13 @@ void PreviewPlayback::configure(bool showStatistics,QRect inspection,bool native
     decode();
 }
 void PreviewPlayback::seek(int index){
-    pause();updatePosition(index);decode();
+    seek(index,color);
+}
+void PreviewPlayback::seek(int index,std::optional<int> previewColor){
+    color=previewColor;
+    pause();
+    if(index>=0)updatePosition(index);
+    decode();
 }
 void PreviewPlayback::updatePosition(int index){
     desired=count?qBound(0,index,count-1):qMax(0,index);
@@ -198,7 +208,7 @@ void PreviewPlayback::scheduleNext(){
 void PreviewPlayback::decode(){
     if(!session||!count||busy)return;
     const bool motion=playing||slider->isSliderDown();
-    const Request wanted{desired,native&&!motion,inspect&&!motion,inspect&&!motion?region:QRect{}};
+    const Request wanted{desired,native&&!motion,inspect&&!motion,inspect&&!motion?region:QRect{},color};
     if(presented==wanted){scheduleNext();return;}
     busy=true;
     const auto id=generation;
@@ -211,8 +221,9 @@ void PreviewPlayback::decode(){
         if(state->cancelled.load())return;
         QMetaObject::invokeMethod(this,[this,id,wanted,frame=std::move(frame),error]() mutable {
             if(id!=generation)return;
-            const bool current=wanted.index==desired;
-            if(!frame.pixels.isNull()&&(current||slider->isSliderDown())){
+            const bool currentColor=wanted.color==color;
+            const bool current=wanted.index==desired&&currentColor;
+            if(!frame.pixels.isNull()&&(current||(currentColor&&slider->isSliderDown()))){
                 presented=wanted;delayMs=frame.duration;
                 frameReady(std::move(frame.pixels),frame.original,wanted.index,frame.statistics);
             }else if(current){

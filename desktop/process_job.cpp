@@ -1,9 +1,11 @@
 #include "process_job.h"
+#include "native_paths.h"
 #include "processing_queue.h"
 #include "result_cache.h"
 #include "channel_names.h"
 #include "core.h"
 #include "framewise_operations.h"
+#include "frame_exclusions.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -14,8 +16,11 @@
 #include <QJsonObject>
 #include <QFile>
 #include <QHash>
+#include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QTemporaryDir>
+#include <QTextStream>
 #include <QTimer>
 #include <QUuid>
 
@@ -30,6 +35,17 @@ QJsonObject jsonFile(const QString& path){
 }
 QString digest(const QByteArray& bytes){
     return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+}
+QJsonObject producingJob(const QFileInfo& file){
+    auto dir=file.absoluteDir();
+    for(int level=0;level<2;++level,dir.cdUp()){
+        const auto job=jsonFile(dir.filePath("process.json"));
+        const QFileInfo output(job["output"].toString());
+        if(!output.isAbsolute()||output.absoluteDir()!=dir)continue;
+        if(file==output||(output.isDir()&&file.absoluteDir()==QDir(output.absoluteFilePath())))return job;
+        if(job["tool"]=="extract-channel"&&file.absoluteDir()==QDir(dir.filePath(output.completeBaseName()+"-channels")))return job;
+    }
+    return {};
 }
 bool preservesChannel(const Tool& tool){
     return tool.id=="ranked-export"||tool.id=="derotate-stack"||tool.id=="derotate-combine"||tool.id=="extract-frame"||
@@ -80,6 +96,7 @@ ChannelIdentity readChannel(const QString& path,int depth){
             // settings matter, not the location of that temporary job.
             const auto rank=settings.take("ranking").toString();
             settings.remove("channel-source");
+            settings.remove("excluded-source");
             if(!rank.isEmpty()){
                 auto folder=QFileInfo(rank).dir();folder.cdUp();
                 const auto analysis=jsonFile(folder.filePath("process.json"));
@@ -100,6 +117,37 @@ ChannelIdentity readChannel(const QString& path,int depth){
 }
 
 ChannelIdentity channelIdentity(const QString& path){return readChannel(path,0);}
+
+ImageExportSource imageExportSource(const QString& path){
+    const QFileInfo file(path);
+    ImageExportSource suggestion{path,file.completeBaseName()};
+    const auto job=producingJob(file);
+    auto previous=job;
+    QSet<QString> visited{existingPath(path)};
+    while(!previous.isEmpty()&&visited.size()<24){
+        const auto input=previous["input"].toString();
+        if(!QDir::isAbsolutePath(input)||visited.contains(existingPath(input)))break;
+        suggestion.originalPath=input;
+        visited.insert(existingPath(input));
+        previous=producingJob(QFileInfo(input));
+    }
+
+    const auto* tool=findTool(job["tool"].toString());
+    if(!tool||tool->engine!=Engine::Stack||tool->command!="stack"||suggestion.originalPath==path)return suggestion;
+    static const QRegularExpression defaultStackName(R"(^(?:lucky|fourier|speckle)_n(\d+)_d(\d+)(?:_(sharpened|coverage))?$)");
+    const auto match=defaultStackName.match(suggestion.baseName);
+    if(match.hasMatch()){
+        const QFileInfo original(QDir::cleanPath(suggestion.originalPath));
+        const auto stem=original.isDir()?original.fileName():original.completeBaseName();
+        if(stem.isEmpty())return suggestion;
+        suggestion.baseName=QString("%1_叠加_%2帧").arg(stem,match.captured(1));
+        const auto scale=match.captured(2).toDouble()/100;
+        if(scale>1)suggestion.baseName+=QString("_%1x").arg(scale);
+        if(match.captured(3)=="sharpened")suggestion.baseName+="_锐化";
+        if(match.captured(3)=="coverage")suggestion.baseName+="_覆盖图";
+    }
+    return suggestion;
+}
 
 namespace {
 // Only successful global analyses enter this session cache. A sampled range
@@ -169,6 +217,20 @@ QString prepareJob(const Tool& tool,const QString& input,const QVariantMap& para
     const auto problem=parameterProblem(tool,params);if(!problem.isEmpty())return problem;
     for(const auto& field:tool.fields)if(field.sequenceFile&&isSequence(params.value(field.key).toString())&&!isSequence(input))
         return field.label+"是录像或序列，请使用同类主素材";
+    const auto exclusions=params.value("excluded");
+    if(exclusions.isValid()&&exclusions.typeId()!=QMetaType::QVariantList)return "手工排除帧列表无效";
+    std::vector<int> excluded;
+    for(const auto& value:exclusions.toList()){
+        bool ok=false;
+        const auto frame=value.toLongLong(&ok);
+        if(!ok||value.typeId()==QMetaType::Bool||frame<0||frame>INT_MAX||value.toDouble()!=double(frame))
+            return "手工排除帧须为有效的原素材帧号";
+        excluded.push_back(int(frame));
+    }
+    if(!excluded.empty()&&params.contains("excluded-source")&&QFileInfo(params.value("excluded-source").toString())!=QFileInfo(input))
+        return "手工排除帧属于另一份素材，请重新选择原素材或清空排除列表";
+    std::sort(excluded.begin(),excluded.end());
+    excluded.erase(std::unique(excluded.begin(),excluded.end()),excluded.end());
     const auto name=QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+tool.id+"-"+QUuid::createUuid().toString(QUuid::Id128).left(8);
     job=QDir(root).absoluteFilePath(name);
     if(!QDir().mkpath(job))return "无法创建结果目录";
@@ -180,7 +242,22 @@ QString prepareJob(const Tool& tool,const QString& input,const QVariantMap& para
             output=QDir(job).filePath(identity.label.left(43)+"_"+generated.completeBaseName()+"_"+identity.letter+"."+generated.suffix());
         }
     }
-    QJsonObject record{{"tool",tool.id},{"input",input},{"parameters",QJsonObject::fromVariantMap(params)},
+    auto recordedParams=params;
+    if(!excluded.empty()){
+        QSaveFile frames(QDir(job).filePath(pp::excludedFramesFileName));
+        if(!frames.open(QIODevice::WriteOnly))return "无法写入手工排除帧列表";
+        QTextStream stream(&frames);
+        QVariantList list;
+        list.reserve(qsizetype(excluded.size()));
+        for(const int frame:excluded){
+            stream<<frame<<'\n';
+            list.append(frame);
+        }
+        stream.flush();
+        if(stream.status()!=QTextStream::Ok||!frames.commit())return "无法写入手工排除帧列表";
+        recordedParams["excluded"]=list;
+    }
+    QJsonObject record{{"tool",tool.id},{"input",input},{"parameters",QJsonObject::fromVariantMap(recordedParams)},
                        {"createCopy",copy},{"engine",engineName(tool.engine)},{"output",output}};
     const auto bytes=QJsonDocument(record).toJson();QSaveFile file(QDir(job).filePath("process.json"));
     if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())return "无法写入处理记录";
@@ -297,7 +374,7 @@ void ContainerRun::nextStep(const QVariantMap& forwarded){
         if(referenceSamples>0)args<<"--reference-samples"<<QString::number(referenceSamples);
     }
     const auto stop=[this]{cancel();};
-    if(queueProcessing(process,QDir(QCoreApplication::applicationDirPath()).filePath(engineName(step.tool->engine)+".exe"),
+    if(queueProcessing(process,pp::workerPath(engineName(step.tool->engine)),
                        args,{step.tool->name,input,stop,stop})){
         progress("正在排队 · "+step.tool->name);
         if(display)display->updateProgress({"等待处理任务"});

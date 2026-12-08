@@ -6,17 +6,27 @@
 #include "media.h"
 #include "capture_metadata.h"
 #include "observation.h"
+#include "native_paths.h"
+#include "frame_exclusions.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "cli_arguments.h"
+#endif
 #include <iostream>
 #include <fstream>
 #include <sstream>
 #include <chrono>
 using namespace sms;
+static bool hasExtension(const fs::path& path,const char* extension) {
+    return pp::fileName(path.extension()).compare(QLatin1String(extension),Qt::CaseInsensitive)==0;
+}
 static std::vector<float> floats(const std::string& s){std::vector<float> out;std::stringstream stream(s);std::string t;while(std::getline(stream,t,',')){size_t n=0;float v=std::stof(t,&n);if(n!=t.size()||!std::isfinite(v))throw std::runtime_error("Invalid numeric list");out.push_back(v);}return out;}
 static int integer(const std::string& s){size_t n=0;int v=std::stoi(s,&n);if(n!=s.size())throw std::runtime_error("Expected integer");return v;}
 static void help(){std::cout<<"SunMoonStack "<<version<<R"( - C++20 astronomical stacking
 Usage:
   sms_cli inspect <input.ser>
+  sms_cli describe-stack <input> [stack options]
   sms_cli locate-time <input.ser> <ISO-8601 UTC> [nearest|before|after]
   sms_cli analyze <input.ser> --output <new-folder> [options]
   sms_cli stack <input.ser> --output <new-folder> [options]
@@ -39,6 +49,7 @@ Options:
   --drizzle-kernel auto-gaussian|auto-square|gaussian|square --drizzle-sigma .45
   --drizzle-quality-weights --drizzle-flux-normalize
   --raw-cfa-drizzle          (integrate original Bayer photosites)
+  --cfa-rgb-align            (correct shift and scale during raw Bayer AstroDrizzle)
   --resample-2x             (2x cubic output grid)
   --supersample-cubic       (use interpolated enlarged-frame coadd instead of area Drizzle)
   --chroma-prefilter 0      (optional per-frame color smoothing, sigma 0..3 input pixels)
@@ -66,6 +77,7 @@ Options:
   --derotate --max-rotation 3   --rotation-rate <degrees/min> --fps 100
   --field-rotation latitude,altitude,azimuth,duration-seconds[,first,last] [--reverse-field-rotation]
   --anchor x,y,width,height    --reference-index 0 --exclude 3,8,12
+  --exclude-file <file>       (one zero-based source frame index per line)
   --expand --no-coverage
   --double-reference
   --resample linear|cubic     (default: limited cubic; Drizzle uses area drops)
@@ -83,7 +95,7 @@ static int locateTime(const fs::path& path,const std::string& utc,const std::str
     const auto target=parseUtc(utc);
     if(!validUtcTicks(target))throw std::runtime_error("请输入有效的 UTC，例如 2026-12-01T22:15:06.1234567Z");
     if(mode!="nearest"&&mode!="before"&&mode!="after")throw std::runtime_error("未知的 UTC 查找方式");
-    if(_wcsicmp(path.extension().c_str(),L".ser"))throw std::runtime_error("按 UTC 查找需要原始 SER 录像");
+    if(!hasExtension(path,".ser"))throw std::runtime_error("按 UTC 查找需要原始 SER 录像");
     SerReader reader(path);
     if(!reader.info.hasTimestamps)throw std::runtime_error("原录像没有逐帧 UTC");
     uint64_t bestDistance=UINT64_MAX,bestTime=0,first=UINT64_MAX,last=0,matches=0,valid=0;
@@ -103,8 +115,8 @@ static int locateTime(const fs::path& path,const std::string& utc,const std::str
         <<",\"equally_close\":"<<matches<<",\"valid\":"<<valid<<",\"frames\":"<<reader.info.frames<<",\"outside_range\":"<<(target<first||target>last?"true":"false")<<"}\n";
     return 0;
 }
-int wmain(int argc,wchar_t** argv){
-    SetConsoleOutputCP(CP_UTF8);try{
+static int run(int argc,wchar_t** argv){
+    try{
         if(argc<3){help();return argc==2?0:2;}std::string command=utf8(argv[1]);fs::path source=argv[2];Options o;
         if(command=="locate-time"){
             if(argc<4||argc>5)throw std::runtime_error("Use: sms_cli locate-time input.ser UTC [nearest|before|after]");
@@ -117,7 +129,7 @@ int wmain(int argc,wchar_t** argv){
         int referenceSampleLimit=0;
         bool reverseFieldRotation=false;
         bool stabilized=false,explicitOutput=false;
-        if(!_wcsicmp(source.extension().c_str(),L".as3"))sessionPath=source;
+        if(hasExtension(source,".as3"))sessionPath=source;
         if(argc>3&&std::wstring_view(argv[3])==L"--as3"){
             if(argc<5||!sessionPath.empty())throw std::runtime_error("Specify one AS4 session");
             sessionPath=argv[4];
@@ -126,7 +138,7 @@ int wmain(int argc,wchar_t** argv){
         if(!sessionPath.empty()){
             if(command=="batch")throw std::runtime_error("Use stack <session.as3> or specify a single input with --as3");
             auto session=readAs4Session(sessionPath);
-            if(!_wcsicmp(source.extension().c_str(),L".as3")){
+            if(hasExtension(source,".as3")){
                 if(session.sources.size()!=1)throw std::runtime_error("Choose a recording explicitly with <input> --as3 <session>");
                 source=session.sources.front();
             }
@@ -204,6 +216,7 @@ int wmain(int argc,wchar_t** argv){
             else if(key=="--supersample-cubic")o.cubicSupersampling=true;
             else if(key=="--resample-2x"){o.drizzle=2;o.cubicSupersampling=true;}
             else if(key=="--raw-cfa-drizzle")o.rawCfaDrizzle=true;
+            else if(key=="--cfa-rgb-align")o.cfaRgbAlign=true;
             else if(key=="--speckle-strength")o.speckleStrength=std::stof(value());else if(key=="--speckle-cutoff")o.speckleCutoff=std::stof(value());else if(key=="--speckle-gain")o.speckleMaxGain=std::stof(value());
             else if(key=="--fourier-power")o.fourierPower=std::stof(value());else if(key=="--fourier-strength")o.fourierStrength=std::stof(value());
             else if(key=="--derotate")o.autoRotation=true;else if(key=="--max-rotation")o.maxRotation=std::stof(value());else if(key=="--rotation-rate")o.rotationRate=std::stof(value());else if(key=="--fps")o.fps=std::stof(value());
@@ -223,6 +236,10 @@ int wmain(int argc,wchar_t** argv){
             else if(key=="--resample"){auto v=value();if(v!="linear"&&v!="cubic")throw std::runtime_error("Resampling must be linear or cubic");o.resampling=v=="cubic"?Resampling::Cubic:Resampling::Linear;}
             else if(key=="--subpixel"){auto v=value();if(v!="coupled"&&v!="axis")throw std::runtime_error("Subpixel fit must be coupled or axis");o.coupledSubpixel=v=="coupled";}
             else if(key=="--exclude"){for(float v:floats(value())){if(v<0||v!=std::floor(v)||v>2147483647.f)throw std::runtime_error("Excluded frame indexes must be nonnegative integers");o.excluded.push_back(uint32_t(v));}}
+            else if(key=="--exclude-file"){
+                const auto excluded=pp::readExcludedFrames(fs::path(wide(value())));
+                o.excluded.insert(o.excluded.end(),excluded.begin(),excluded.end());
+            }
             else if(key=="--anchor"){auto v=floats(value());if(v.size()!=4)throw std::runtime_error("Anchor expects x,y,width,height");for(float t:v)if(t!=std::floor(t))throw std::runtime_error("Anchor coordinates must be integers");o.anchor={int(v[0]),int(v[1]),int(v[2]),int(v[3])};}
             else if(key=="--roi"){auto v=floats(value());if(v.size()!=4)throw std::runtime_error("ROI expects x,y,width,height");for(float t:v)if(t!=std::floor(t))throw std::runtime_error("ROI coordinates must be integers");o.roi={int(v[0]),int(v[1]),int(v[2]),int(v[3])};}
             else if(key=="--color"){
@@ -269,6 +286,19 @@ int wmain(int argc,wchar_t** argv){
         if(reverseFieldRotation){
             if(!o.observerRotation)throw std::runtime_error("Set observer geometry before reversing field rotation");
             o.observerRotation->reverse=true;
+        }
+        if(command=="describe-stack"){
+            const SerReader reader(source,nullptr,SequenceMetadata::FormatOnly);
+            const int color=o.colorOverride<0?reader.info.color:o.colorOverride;
+            if(isMosaicColor(color)&&reader.info.channels()!=1)throw std::runtime_error("Cannot reinterpret RGB data as Bayer");
+            const bool candidate=usesBayerDrizzle(o,color,0,0);
+            const int darkChannels=candidate&&!o.dark.empty()?readStackCalibration(o.dark).c:0;
+            const int flatChannels=candidate&&!o.flat.empty()?readStackCalibration(o.flat).c:0;
+            const bool raw=usesBayerDrizzle(o,color,darkChannels,flatChannels);
+            if(o.rawCfaDrizzle&&!raw)throw std::runtime_error("Raw CFA Drizzle is unavailable for these settings");
+            std::cout<<"{\"scale\":"<<o.drizzle<<",\"color\":"<<color<<",\"color_override\":"<<o.colorOverride
+                <<",\"raw_bayer\":"<<(raw?"true":"false")<<"}\n";
+            return 0;
         }
         auto progress=[](const std::string& stage,int done,int total){pp::workProgress(stage,done,total);};
         auto serProgress=[](size_t done,size_t total){pp::workProgress("Exporting SER",done,total);};
@@ -337,7 +367,7 @@ int wmain(int argc,wchar_t** argv){
             for(size_t i=0;i<paths.size();++i){
                 Options job=o;
                 auto relative=fs::relative(paths[i],source);
-                if(!_wcsicmp(relative.extension().c_str(),L".ser")){
+                if(hasExtension(relative,".ser")){
                     auto stem=relative;
                     stem.replace_extension();
                     if(!fs::exists(source/stem))relative=std::move(stem);
@@ -363,3 +393,12 @@ int wmain(int argc,wchar_t** argv){
         throw std::runtime_error("Unknown command: "+command);
     }catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<"\n";return 1;}
 }
+
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv){
+    SetConsoleOutputCP(CP_UTF8);
+    return run(argc,argv);
+}
+#else
+int main(int argc,char** argv){return pp::runWithWideArguments(argc,argv,run);}
+#endif

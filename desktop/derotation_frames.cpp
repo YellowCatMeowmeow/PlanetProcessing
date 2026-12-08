@@ -162,6 +162,23 @@ public:
         return spin;
     }
 };
+
+class FrameTable final : public QTableView {
+public:
+    FrameTable(){updateRowSize();}
+protected:
+    void changeEvent(QEvent* event) override {
+        QTableView::changeEvent(event);
+        if(event->type()==QEvent::FontChange)updateRowSize();
+    }
+private:
+    void updateRowSize(){
+        const int row=qMax(24,fontMetrics().height()+6);
+        verticalHeader()->setDefaultSectionSize(row);
+        setMinimumHeight(85+2*(row-24));
+        setMaximumHeight(164+4*(row-24));
+    }
+};
 }
 
 QWidget* createDerotationFrames(AssetInput* input,ParameterControl* weights,ParameterControl* reference,
@@ -176,7 +193,7 @@ QWidget* createDerotationFrames(AssetInput* input,ParameterControl* weights,Para
     auto* resetWeights=new QToolButton;resetWeights->setText("权重重置为 1");resetWeights->setObjectName("derotationResetWeights");
     resetWeights->setToolTip("保留勾选状态。未勾选的图像仍写入 0，重新勾选后权重为 1。");
     buttons->addWidget(selectAll);buttons->addWidget(selectNone);buttons->addWidget(resetWeights);buttons->addStretch();
-    auto* table=new QTableView;table->setObjectName("derotationFrames");layout->addWidget(table);
+    auto* table=new FrameTable;table->setObjectName("derotationFrames");layout->addWidget(table);
     auto* model=new FrameWeights(table);table->setModel(model);
     QObject::connect(selectAll,&QToolButton::clicked,model,[model]{model->setAllEnabled(true);});
     QObject::connect(selectNone,&QToolButton::clicked,model,[model]{model->setAllEnabled(false);});
@@ -184,11 +201,10 @@ QWidget* createDerotationFrames(AssetInput* input,ParameterControl* weights,Para
     table->setItemDelegateForColumn(FrameWeights::Weight,new WeightEditor(table));
     table->setSelectionBehavior(QAbstractItemView::SelectRows);table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setEditTriggers(QAbstractItemView::DoubleClicked|QAbstractItemView::EditKeyPressed);
-    table->verticalHeader()->hide();table->verticalHeader()->setDefaultSectionSize(24);
+    table->verticalHeader()->hide();
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(FrameWeights::Name,QHeaderView::Stretch);
     table->horizontalHeader()->setMinimumSectionSize(54);
-    table->setMinimumHeight(85);table->setMaximumHeight(164);
     auto pending=std::make_shared<std::shared_ptr<std::atomic_bool>>();
     auto feedback=std::make_shared<bool>(false);
     auto reflect=[=]{

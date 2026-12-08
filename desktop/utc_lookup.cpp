@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "native_paths.h"
 #include <QtWidgets>
 
 void Workspace::locateByUtc(QMdiSubWindow* document){
@@ -20,7 +21,7 @@ void Workspace::locateByUtc(QMdiSubWindow* document){
         if(!owner||owner->property("asset")!=path){status->setText("原图像窗口的素材已切换，请从对应录像重新打开");return;}
         if(input->text().trimmed().isEmpty()){status->setText("请输入拍摄 UTC");return;}
         enable(false);w->setProperty("matchedFrame",0);status->setText("正在读取逐帧 UTC…");
-        process->start(QDir(QCoreApplication::applicationDirPath()).filePath("sms_cli.exe"),{"locate-time",path,input->text().trimmed(),mode->currentData().toString()});
+        process->start(pp::workerPath("sms_cli"),{"locate-time",path,input->text().trimmed(),mode->currentData().toString()});
     });
     connect(input,&QLineEdit::returnPressed,search,&QPushButton::click);
     connect(process,&QProcess::errorOccurred,pane,[=](QProcess::ProcessError e){

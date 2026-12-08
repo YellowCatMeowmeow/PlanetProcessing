@@ -3,6 +3,7 @@
 #include <QPolygonF>
 #include <QTransform>
 #include <bit>
+#include <cmath>
 #include <numeric>
 
 namespace {
@@ -250,6 +251,13 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
     }
     return im;
 }
+double firstOrderBessel(double x){
+#ifdef __APPLE__
+    return ::j1(x);
+#else
+    return std::cyl_bessel_j(1.,x);
+#endif
+}
 sms::Image psf(const Params& p){
     const int r=int(number(p,"radius",12,1,64));sms::Image out(2*r+1,2*r+1);
     const double aperture=number(p,"aperture",250,10,9999)*.001,lambda=number(p,"wave",550,300,20000)*1e-9;
@@ -257,7 +265,7 @@ sms::Image psf(const Params& p){
     double sum=0;
     for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x){
         const double q=sms::pi*aperture*scale*std::hypot(x,y)/lambda;
-        const double a=q==0?1:2*(std::cyl_bessel_j(1.,q)-e*std::cyl_bessel_j(1.,e*q))/(q*(1-e*e));
+        const double a=q==0?1:2*(firstOrderBessel(q)-e*firstOrderBessel(e*q))/(q*(1-e*e));
         sum+=out.at(x+r,y+r)=float(a*a);
     }
     for(auto& v:out.p)v=float(v/sum);return out;

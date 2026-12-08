@@ -7,7 +7,7 @@ namespace sms {
 // by the Windows AVIFile implementation. Compressed streams stay with VFW.
 class IndexedAvi {
 public:
-    static std::unique_ptr<IndexedAvi> open(const fs::path&);
+    static std::unique_ptr<IndexedAvi> open(const fs::path&,std::vector<uint8_t>* fallbackBitmap=nullptr);
     void readFrame(uint32_t index,std::vector<uint8_t>& pixels);
     std::vector<uint8_t> format;
     uint32_t frames=0;

@@ -3,6 +3,7 @@
 #include "catalog_consolidation.h"
 #include "framewise_operations.h"
 #include "channel_names.h"
+#include "frame_exclusions.h"
 #include <QDir>
 #include <QFileInfo>
 
@@ -57,6 +58,8 @@ const QVector<Tool>& catalog() {
         drizzleQuality.switchFlag=true;
         auto drizzleFlux=choice("drizzle-flux-normalize","逐帧亮度补偿",{"关闭","启用"});
         drizzleFlux.switchFlag=true;
+        auto cfaRgbAlignment=choice("cfa-rgb-align","RGB 色差校正",{"关闭","启用"});
+        cfaRgbAlignment.switchFlag=true;
         const Field dark=file("dark","主暗场（可选）"), flat=file("flat","主平场（可选）"), mask=file("defect-map","坏点图（可选）");
         auto sequence=[&](QString id,QString name,QString group,QString mark,QString cmd,QVector<Field> fields){
             items.push_back({id,name,group,mark,Input::Sequence,Engine::Stack,cmd,fields});
@@ -146,9 +149,9 @@ const QVector<Tool>& catalog() {
         sequence("stabilize","序列稳像",stacking,"◎","export-frames",{target,first,last});
         sequence("stack","多点择优叠加",stacking,"Σ","stack",{target,percent,ap,first,last,stride,transparency,dark,flat,mask});
         sequence("drizzle","Drizzle 叠加",stacking,"▧","stack",{target,percent,ap,scale,kernel,dropSize,drizzleSigma,
-            drizzleQuality,drizzleFlux,first,last,stride,dark,flat,mask});
+            drizzleQuality,drizzleFlux,cfaRgbAlignment,first,last,stride,dark,flat,mask});
         sequence("cfa-drizzle","原始 Bayer Drizzle 叠加",stacking,"CFA","stack",{target,percent,ap,scale,kernel,dropSize,drizzleSigma,
-            drizzleQuality,drizzleFlux,first,last,stride,dark,flat,mask});
+            drizzleQuality,drizzleFlux,cfaRgbAlignment,first,last,stride,dark,flat,mask});
         sequence("sigma-stack","Sigma 异常值剔除叠加",stacking,"σ","stack",{target,percent,ap,n("sigma-clip","剔除阈值（σ，至少叠加 4 帧）",2.5,1.5,10,2),transparency,first,last,stride,dark,flat,mask});
         sequence("multi-stack","多比例择优叠加",stacking,"Σ%","stack",{target,n("percent","第一档（%）",10,.1,100,1),
             n("percent-2","第二档（%，0 跳过）",30,0,100,1),n("percent-3","第三档（%，0 跳过）",50,0,100,1),
@@ -517,7 +520,7 @@ const QVector<Tool>& catalog() {
                     "first","last","step","transparency-recovery","dark","flat","defect-map",
                     "ap-brightness","ap-contrast","ap-center-brightness","edge-aps","expand","aps",
                     "preview-range","quality","noise","reference","reference-auto","reference-center","normalize",
-                    "drizzle-quality-weights","drizzle-flux-normalize"};
+                    "drizzle-quality-weights","drizzle-flux-normalize","cfa-rgb-align"};
                 for(auto& f:t.fields)if(advancedStack.contains(f.key))f.advanced=true;
             }
             if(t.id=="drift-pair"){
@@ -562,6 +565,8 @@ const QVector<Tool>& scriptTools(){
     static const QVector<Tool> scripts=[]{
         // Share limits, defaults and file filters with the individual processes.
         QVector<Field> fields=findTool("analyze")->fields;
+        fields.prepend(choice("color","像素排列",{"auto","mono","rggb","grbg","gbrg","bggr"},
+                              {"自动","单通道","Bayer RGGB","Bayer GRBG","Bayer GBRG","Bayer BGGR"}));
         fields<<choice("selection","择优方式",{"全局排名选帧","对齐点局部择优"});
         auto ranking=findTool("ranked-export")->fields.front();ranking.required=false;ranking.label="已有质量记录（全局择优，可选）";fields<<ranking;
         fields<<findTool("ranked-export")->fields.back();
@@ -572,14 +577,20 @@ const QVector<Tool>& scriptTools(){
         const auto* drizzle=findTool("drizzle");
         for(const auto& field:drizzle->fields){
             if(field.key=="drizzle"){
-                auto scale=field;scale.key="scale";scale.label="叠加倍率";scale.choices.prepend("1");scale.initial=QString("1");fields<<scale;
-            }else if(field.key.startsWith("drizzle-")||field.key=="pixfrac")fields<<field;
+                auto scale=field;scale.key="scale";scale.choices.prepend("1");scale.initial=QString("1");
+                for(const auto& value:scale.choices)scale.choiceLabels<<value+"×";
+                scale.choiceLabels[0]="1×（原尺寸）";fields<<scale;
+            }else if(field.key.startsWith("drizzle-")||field.key=="pixfrac"||field.key=="cfa-rgb-align")fields<<field;
         }
         fields<<choice("preview-range","预览计算范围",{"自动抽样","完整帧范围"});
-        for(auto& f:fields)f.advanced=false;
+        for(auto& f:fields){
+            f.advanced=false;
+            if(f.key=="percent")f.label="保留比例（%）";
+            if(f.key=="rgb-align")f.label="成品 RGB 平移对齐";
+        }
         auto fusion=findTool("derotate-combine")->fields;
         fusion<<file("green","可选 G 通道主图")<<file("blue","可选 B 通道主图")<<file("luma","可选 L 通道主图");
-        return QVector<Tool>{{"script-as4","序列分析与叠加","脚本","Σ",Input::Sequence,Engine::Script,"script-as4",fields},
+        return QVector<Tool>{{"script-as4","序列对齐与叠加","分析与叠加","Σ",Input::Sequence,Engine::Script,"script-as4",fields},
             {"script-derotation","多图定标与去自转合成","脚本","↻",Input::Sequence,Engine::Script,"script-derotation",fusion},
             {"script-preprocess","行星序列预处理","脚本","⇥",Input::Sequence,Engine::Script,"script-preprocess",planetaryPreprocessFields()}};
     }();
@@ -835,6 +846,14 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
         if(!v.isEmpty()||f.multiple) args << (t.engine==Engine::Image?f.key:"--"+f.key) << v;
     }
     if(t.id=="cfa-drizzle")args<<"--raw-cfa-drizzle";
+    if((t.id=="ranked-export"||t.id=="stack"||t.id=="drizzle")&&!params.value("excluded").toList().isEmpty()){
+        args<<(t.engine==Engine::Image?"exclude-file":"--exclude-file")
+            <<QFileInfo(output).absoluteDir().filePath(pp::excludedFramesFileName);
+    }
+    if(t.engine==Engine::Stack){
+        const auto color=params.value("color","auto").toString();
+        if(color!="auto")args<<"--color"<<color;
+    }
     if(t.id=="stabilize") args<<"--stabilized";
     if(t.id=="fourier"||t.id=="speckle") args<<"--method"<<t.id;
     if(t.command=="stack" && t.engine==Engine::Stack) args<<"--no-png";

@@ -1,6 +1,6 @@
 #include "solar.hpp"
 #include "fourier.hpp"
-#include <ppl.h>
+#include "parallel.h"
 #include <numbers>
 
 namespace solar {
@@ -53,7 +53,7 @@ static Image splineSmooth(const Image& input,double step){
     if(step==std::floor(step)){
         std::vector<std::array<int,5>> xs(input.w);
         for(int x=0;x<input.w;++x)for(int t=0;t<5;++t)xs[x][t]=reflected(x+offsets[t],input.w);
-        Concurrency::parallel_for(0,input.h,[&](int y){
+        parallelFor(0,input.h,[&](int y){
             const auto* row=input.p.data()+size_t(y)*input.w;
             for(int x=0;x<input.w;++x){
                 double value=0;
@@ -61,7 +61,7 @@ static Image splineSmooth(const Image& input,double step){
                 horizontal.at(x,y)=float(value);
             }
         });
-        Concurrency::parallel_for(0,input.h,[&](int y){
+        parallelFor(0,input.h,[&](int y){
             std::array<const float*,5> rows;
             for(int t=0;t<5;++t)rows[t]=horizontal.p.data()+size_t(reflected(y+offsets[t],input.h))*input.w;
             for(int x=0;x<input.w;++x){
@@ -77,7 +77,7 @@ static Image splineSmooth(const Image& input,double step){
     std::vector<std::array<int,5>> xa(input.w),xb(input.w),ya(input.h),yb(input.h);
     for(int x=0;x<input.w;++x)for(int tap=0;tap<5;++tap){xa[x][tap]=reflected(x+offsets[tap],input.w);xb[x][tap]=reflected(x+offsets[tap]+1,input.w);}
     for(int y=0;y<input.h;++y)for(int tap=0;tap<5;++tap){ya[y][tap]=reflected(y+offsets[tap],input.h);yb[y][tap]=reflected(y+offsets[tap]+1,input.h);}
-    Concurrency::parallel_for(0,input.h,[&](int y){
+    parallelFor(0,input.h,[&](int y){
         for(int x=0;x<input.w;++x){
             double value=0;
             for(int tap=0;tap<5;++tap){
@@ -87,7 +87,7 @@ static Image splineSmooth(const Image& input,double step){
             horizontal.at(x,y)=float(value);
         }
     });
-    Concurrency::parallel_for(0,input.h,[&](int y){
+    parallelFor(0,input.h,[&](int y){
         for(int x=0;x<input.w;++x){
             double value=0;
             for(int tap=0;tap<5;++tap){
@@ -122,7 +122,7 @@ static Image enhanceWaveletBands(const Image& input,double base,std::span<const 
             // Soft threshold only the added wavelet coefficients. The original
             // image is retained, so this control suppresses noise amplification.
             const double threshold=gain>0?noiseSigma*adaptiveNoise/100*3:0.;
-            Concurrency::parallel_for(size_t(0),input.p.size(),[&](size_t i){
+            parallelFor(size_t(0),input.p.size(),[&](size_t i){
                 double detail=current.p[i]-next.p[i];
                 detail=std::copysign(std::max(0.,std::abs(detail)-threshold),detail);
                 output.p[i]+=float(gain*detail);
@@ -171,7 +171,7 @@ Image wienerDeconvolve(const Image& input,double strength,double psfSize){
     }
     Image output(input.w,input.h);
     const int columns=(input.w+core-1)/core,rows=(input.h+core-1)/core;
-    Concurrency::parallel_for(0,columns*rows,[&](int tile){
+    parallelFor(0,columns*rows,[&](int tile){
         int left=(tile%columns)*core,top=(tile/columns)*core;
         std::vector<Complex> spectrum(size_t(side)*side);
         for(int y=0;y<side;++y)for(int x=0;x<side;++x)
@@ -193,7 +193,7 @@ Image enhance(const Image& input,const Settings& settings){
         if(settings.sharpen<=.001)return input;
         Image fine=blur(input,settings.radius),coarse,output=input;
         if(settings.multiscale)coarse=blur(input,settings.radius*2.4);
-        Concurrency::parallel_for(size_t(0),input.p.size(),[&](size_t i){
+        parallelFor(size_t(0),input.p.size(),[&](size_t i){
             output.p[i]+=float(settings.sharpen*(input.p[i]-fine.p[i]+
                                (settings.multiscale?.45*(fine.p[i]-coarse.p[i]):0)));
         });

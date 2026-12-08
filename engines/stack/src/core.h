@@ -45,7 +45,8 @@ Image translate(const Image&,Shift);
 Image warpRigid(const Image&,Shift,float angleDegrees,Resampling=Resampling::Linear);
 Image demosaic(const Image&,int color);
 int bayerChannel(int color,int x,int y);
-inline bool isMosaicColor(int color){return (color>=8&&color<=11)||(color>=16&&color<=19);}
+inline bool isBayerColor(int color){return color>=8&&color<=11;}
+inline bool isMosaicColor(int color){return isBayerColor(color)||(color>=16&&color<=19);}
 double mean(const Image&);
 double quality(const Image&,int noiseRobust=4,QualityEstimator=QualityEstimator::Gradient);
 void normalize(Image&,float target);
@@ -59,6 +60,8 @@ void sharpen(Image&,const SharpenKernel&);
 // Inverse transform from the reference grid into the source channel.
 struct ChannelAlignment { Shift shift; float scale=1.f; };
 ChannelAlignment refineChannelAlignment(const Image& reference,const Image& moving,Shift initial,bool coupled=true);
+std::array<ChannelAlignment,3> estimateCfaAlignment(const Image& raw,int color,Rect roi,bool coupled,
+                                                    const std::atomic<bool>* cancel);
 Image warpChannel(const Image&,ChannelAlignment,Resampling);
 void alignRGB(Image&,Resampling=Resampling::Linear,bool coupled=true,bool correctScale=false,
               std::array<std::optional<ChannelAlignment>,2>* measured=nullptr);
@@ -77,7 +80,8 @@ struct SerInfo {
     int channels() const { return color==100||color==101 ? 3:1; }
 };
 class SequenceSource;
-enum class SequenceMetadata { Full, Preview };
+// Format-only readers inspect the recorded pixel layout without decoding a video.
+enum class SequenceMetadata { Full, Preview, FormatOnly };
 class SerReader {
     struct Mapping;
     std::unique_ptr<Mapping> mapping;
@@ -162,7 +166,7 @@ struct Options {
     float apMinCenterBrightness=0;
     DrizzleKernel drizzleKernel=DrizzleKernel::Legacy;
     float drizzleSigma=.45f;
-    bool drizzleQualityWeights=false,drizzleFluxNormalize=false;
+    bool drizzleQualityWeights=false,drizzleFluxNormalize=false,cfaRgbAlign=false;
     float normalizeTo=0,sharpenAmount=0,speckleStrength=.45f,speckleCutoff=.7f,speckleMaxGain=2;
     float fourierPower=4,fourierStrength=.65f;
     float chromaPrefilter=0;
@@ -191,6 +195,8 @@ struct Options {
     std::vector<AP> manualAPs;
     std::vector<uint32_t> excluded;
 };
+Image readStackCalibration(const fs::path& path);
+bool usesBayerDrizzle(const Options& options,int color,int darkChannels,int flatChannels);
 using Progress=std::function<void(const std::string&,int,int)>;
 struct TrackingFrame {
     uint32_t index=0;
@@ -222,6 +228,7 @@ struct StackResult {
     float requestedPercent=0;
     std::optional<DrizzleProfile> drizzleProfile;
     bool drizzleBayer=false;
+    std::optional<std::array<ChannelAlignment,3>> cfaAlignment;
     int speckleFrames=0; uint64_t uncoveredPixels=0,uncoveredTotal=0;
     double readSeconds=0,matchSeconds=0,accumulationSeconds=0,speckleSeconds=0;
     std::string speckleStatus="not_requested";

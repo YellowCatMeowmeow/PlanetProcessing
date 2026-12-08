@@ -3,6 +3,7 @@
 #include "sequence.h"
 #include "observation.h"
 #include "quality_ranking.h"
+#include "frame_exclusions.h"
 #include "image_statistics.h"
 #include "framewise_operations.h"
 #include "channel_names.h"
@@ -117,17 +118,30 @@ static void exportRanking(const QString& input,const QString& output,const Param
                 throw std::runtime_error("序列中的图像比分析记录更新，请重新分析");
         }
     }
+    const auto excluded=p.contains("exclude-file")?pp::readExcludedFrames(p.value("exclude-file").toStdWString()):
+        std::vector<uint32_t>{};
+    if(!excluded.empty()&&excluded.back()>=uint32_t(ranking.sourceFrames))
+        throw std::runtime_error("手工排除帧号超出原素材范围");
+    const auto eligible=[&](const QualityPoint& point){
+        return !std::binary_search(excluded.begin(),excluded.end(),uint32_t(point.frame));
+    };
+    const auto valid=excluded.empty()?ranking.ranked.size():
+        std::count_if(ranking.ranked.cbegin(),ranking.ranked.cend(),eligible);
+    if(!valid)throw std::runtime_error("排除后没有可用帧");
     const double exact=number(p,"top",0,0,1000000000);
-    if(exact!=std::floor(exact)||exact>ranking.ranked.size())throw std::runtime_error("指定帧数须为不超过有效帧数的整数");
+    if(exact!=std::floor(exact)||exact>valid)throw std::runtime_error("指定帧数须为不超过有效帧数的整数");
     const auto fraction=number(p,"percent",30,.01,100);
-    const int keep=exact?int(exact):std::max(1,int(std::lround(fraction*.01*ranking.ranked.size())));
+    const int keep=exact?int(exact):std::max(1,int(std::lround(fraction*.01*valid)));
     std::vector<uint32_t> selected;selected.reserve(keep);
-    for(int i=0;i<keep;++i)selected.push_back(uint32_t(ranking.ranked[i].frame));
+    for(const auto& point:ranking.ranked){
+        if(eligible(point))selected.push_back(uint32_t(point.frame));
+        if(selected.size()==size_t(keep))break;
+    }
     std::sort(selected.begin(),selected.end());
     reader.exportSer(output.toStdWString(),selected,nullptr,false,[](size_t done,size_t total){
         pp::workProgress("写入择优帧 SER",done,total);
     });
-    report({{"file",output},{"frames",keep},{"valid",int(ranking.ranked.size())}});
+    report({{"file",output},{"frames",keep},{"valid",int(valid)}});
 }
 static QSize previewSize(QSize input,const Params& p){
     return previewDimensions(input,p.value("native")=="1");
@@ -240,12 +254,14 @@ static void preview(const QString& source, const QString& output, const Params& 
         sms::Observation obs;auto image=sms::readImageSampled(file,&obs,limit,original);
         if(original.w!=reader.info.w||original.h!=reader.info.h||image.c!=reader.info.channels())throw std::runtime_error("序列中此帧的尺寸或通道数与首帧不一致");
         auto view=renderPreview(image,reader.info.frames,output,p,obs,{original.w,original.h});
-        view["source_channels"]=reader.info.channels();report(view);return;
+        view["source_channels"]=reader.info.channels();view["source_color"]=reader.info.color;view["source_bits"]=reader.info.bits;
+        report(view);return;
     }
     const QSize native(reader.info.w,reader.info.h),target=previewSize(native,p);
     auto image=(reader.info.format=="SER"&&native!=target&&p.value("stats")!="1")?reader.sampledFrame(index,target.width(),target.height()):reader.frame(index);
     auto view=renderPreview(image,reader.info.frames,output,p,frameObservation(reader,index),native);
-    view["has_frame_utc"]=reader.info.hasTimestamps;view["source_channels"]=reader.info.channels();report(view);
+    view["has_frame_utc"]=reader.info.hasTimestamps;view["source_channels"]=reader.info.channels();
+    view["source_color"]=reader.info.color;view["source_bits"]=reader.info.bits;report(view);
 }
 
 static sms::Image hotPixelMap(const sms::Image& image, double sigma) {

@@ -1,14 +1,20 @@
 #include "solar.hpp"
+#include "parallel.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
-#include <ppl.h>
+#else
+#include "mac_raster.h"
+#include <QString>
+#endif
 #include <fstream>
 #include <cstring>
 #include <bit>
 #include <sstream>
 
 namespace solar {
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
 static void hr(HRESULT value,const char* operation){
     if(FAILED(value)){std::ostringstream s;s<<operation<<" (HRESULT 0x"<<std::hex<<unsigned(value)<<")";throw std::runtime_error(s.str());}
@@ -22,7 +28,9 @@ struct Codec {
     ~Codec(){factory.Reset();if(owns)CoUninitialize();}
 };
 static IWICImagingFactory* codec(){thread_local Codec value;return value.factory.Get();}
+#endif
 void checkCancel(const std::atomic_bool* c){if(c&&c->load())throw Cancelled();}
+#ifdef _WIN32
 std::string utf8(const std::wstring& s){
     if(s.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),nullptr,0,nullptr,nullptr);
     std::string out(n,0);WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),out.data(),n,nullptr,nullptr);return out;
@@ -31,6 +39,10 @@ std::wstring wide(const std::string& s){
     if(s.empty())return {};int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);
     std::wstring out(n,0);MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),out.data(),n);return out;
 }
+#else
+std::string utf8(const std::wstring& text) { return QString::fromStdWString(text).toUtf8().toStdString(); }
+std::wstring wide(const std::string& text) { return QString::fromUtf8(text).toStdWString(); }
+#endif
 std::string jsonString(const std::string& s){
     std::string o="\"";const char* hex="0123456789abcdef";
     for(unsigned char c:s){if(c=='"'||c=='\\'){o+='\\';o+=char(c);}else if(c<32){o+="\\u00";o+=hex[c>>4];o+=hex[c&15];}else o+=char(c);}return o+'"';
@@ -63,6 +75,7 @@ static Image readFits(const fs::path& path){
 Image readImage(const fs::path& path){
     std::wstring extension=path.extension().wstring();std::transform(extension.begin(),extension.end(),extension.begin(),towlower);
     if(extension==L".fits"||extension==L".fit"||extension==L".fts")return readFits(path);
+#ifdef _WIN32
     ComPtr<IWICBitmapDecoder> decoder;hr(codec()->CreateDecoderFromFilename(path.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&decoder),"Decode image");
     ComPtr<IWICBitmapFrameDecode> frame;hr(decoder->GetFrame(0,&frame),"Read image frame");
     UINT w,h;hr(frame->GetSize(&w,&h),"Read image size");dimensions(int(w),int(h));
@@ -73,16 +86,31 @@ Image readImage(const fs::path& path){
     }else if(IsEqualGUID(format,GUID_WICPixelFormat16bppGray)||IsEqualGUID(format,GUID_WICPixelFormat8bppGray)){
         if(IsEqualGUID(format,GUID_WICPixelFormat16bppGray)){
             std::vector<uint16_t> raw(out.p.size());hr(frame->CopyPixels(nullptr,w*2,UINT(raw.size()*2),reinterpret_cast<BYTE*>(raw.data())),"Read 16-bit grayscale");
-            Concurrency::parallel_for(size_t(0),raw.size(),[&](size_t i){out.p[i]=raw[i]/65535.f;});
+            parallelFor(size_t(0),raw.size(),[&](size_t i){out.p[i]=raw[i]/65535.f;});
         }else{std::vector<BYTE> raw(out.p.size());hr(frame->CopyPixels(nullptr,w,UINT(raw.size()),raw.data()),"Read 8-bit grayscale");for(size_t i=0;i<raw.size();++i)out.p[i]=raw[i]/255.f;}
     }else{
         // Keep source colour and an independent luminance plane for registration.
         ComPtr<IWICFormatConverter> converter;hr(codec()->CreateFormatConverter(&converter),"Create pixel converter");
         hr(converter->Initialize(frame.Get(),GUID_WICPixelFormat48bppRGB,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom),"Convert RGB pixels");
         std::vector<uint16_t> raw(size_t(w)*h*3);hr(converter->CopyPixels(nullptr,w*6,UINT(raw.size()*2),reinterpret_cast<BYTE*>(raw.data())),"Read RGB image");
-        out.rgb.resize(raw.size());Concurrency::parallel_for(size_t(0),raw.size(),[&](size_t i){out.rgb[i]=raw[i]/65535.f;});out.updateLuminance();
+        out.rgb.resize(raw.size());parallelFor(size_t(0),raw.size(),[&](size_t i){out.rgb[i]=raw[i]/65535.f;});out.updateLuminance();
     }return out;
+#else
+    pp::RasterReader reader(path);
+    const auto [width, height, channels] = reader.geometry();
+    dimensions(width, height);
+    Image result(width, height);
+    auto pixels = reader.read(width, height, false);
+    if (channels == 1) {
+        result.p = std::move(pixels);
+    } else {
+        result.rgb = std::move(pixels);
+        result.updateLuminance();
+    }
+    return result;
+#endif
 }
+#ifdef _WIN32
 static void encode(const fs::path& path,int w,int h,const BYTE* pixels,UINT stride,WICPixelFormatGUID desired,bool tiff){
     ComPtr<IWICStream> stream;hr(codec()->CreateStream(&stream),"Create output stream");hr(stream->InitializeFromFilename(path.c_str(),GENERIC_WRITE),"Open output file");
     ComPtr<IWICBitmapEncoder> encoder;hr(codec()->CreateEncoder(tiff?GUID_ContainerFormatTiff:GUID_ContainerFormatPng,nullptr,&encoder),"Create encoder");
@@ -101,6 +129,23 @@ void writeGray16(const fs::path& path,const Image& image){
     std::vector<uint16_t> raw(image.p.size());for(size_t i=0;i<raw.size();++i)raw[i]=uint16_t(std::clamp(image.p[i],0.f,1.f)*65535.f+.5f);
     encode(path,image.w,image.h,reinterpret_cast<BYTE*>(raw.data()),image.w*2,GUID_WICPixelFormat16bppGray,true);
 }
+#else
+void writeRGB(const fs::path& path, const RGB& rgb, bool tiff16) {
+    pp::writeRaster(path, {rgb.w, rgb.h, 3}, tiff16 ? pp::RasterEncoding::Tiff16 : pp::RasterEncoding::Png8,
+                    pp::RasterCompression::None, false, [&](int y, std::span<uint16_t> row) {
+        std::copy_n(rgb.p.data() + size_t(y) * row.size(), row.size(), row.data());
+    });
+}
+
+void writeGray16(const fs::path& path, const Image& image) {
+    pp::writeRaster(path, {image.w, image.h, 1}, pp::RasterEncoding::Tiff16, pp::RasterCompression::None, false,
+                    [&](int y, std::span<uint16_t> row) {
+        const auto* source = image.p.data() + size_t(y) * row.size();
+        for (size_t x = 0; x < row.size(); ++x)
+            row[x] = uint16_t(std::lround(std::clamp(source[x], 0.f, 1.f) * 65535.f));
+    });
+}
+#endif
 float sample(const Image& in,double x,double y){
     if(x<0||y<0||x>in.w-1||y>in.h-1)return 0;
     int ix=int(x),iy=int(y),jx=std::min(ix+1,in.w-1),jy=std::min(iy+1,in.h-1);float dx=float(x-ix),dy=float(y-iy);
@@ -115,7 +160,7 @@ static float sampleColor(const Image& in,double x,double y,int c){
 Image resize(const Image& in,int w,int h){
     if(in.w==w&&in.h==h)return in;Image out(w,h);
     if(in.color())out.rgb.resize(out.p.size()*3);
-    Concurrency::parallel_for(0,h,[&](int y){for(int x=0;x<w;++x){double sx=std::clamp((x+.5)*in.w/w-.5,0.,double(in.w-1)),sy=std::clamp((y+.5)*in.h/h-.5,0.,double(in.h-1));out.at(x,y)=sample(in,sx,sy);
+    parallelFor(0,h,[&](int y){for(int x=0;x<w;++x){double sx=std::clamp((x+.5)*in.w/w-.5,0.,double(in.w-1)),sy=std::clamp((y+.5)*in.h/h-.5,0.,double(in.h-1));out.at(x,y)=sample(in,sx,sy);
         if(in.color())for(int c=0;c<3;++c)out.rgb[(size_t(y)*w+x)*3+c]=sampleColor(in,sx,sy,c);
     }});return out;
 }
@@ -123,12 +168,12 @@ Image thumbnail(const Image& in,int maximum){double s=std::min(1.,double(maximum
 Image warp(const Image& in,int w,int h,const Transform& t){
     double det=t.a*t.d-t.b*t.c;if(std::abs(det)<1e-12)throw std::runtime_error("Invalid alignment transform");Image out(w,h);
     if(in.color())out.rgb.resize(out.p.size()*3);
-    Concurrency::parallel_for(0,h,[&](int y){for(int x=0;x<w;++x){double px=x-t.tx,py=y-t.ty,sx=(t.d*px-t.b*py)/det,sy=(-t.c*px+t.a*py)/det;out.at(x,y)=sample(in,sx,sy);
+    parallelFor(0,h,[&](int y){for(int x=0;x<w;++x){double px=x-t.tx,py=y-t.ty,sx=(t.d*px-t.b*py)/det,sy=(-t.c*px+t.a*py)/det;out.at(x,y)=sample(in,sx,sy);
         if(in.color())for(int c=0;c<3;++c)out.rgb[(size_t(y)*w+x)*3+c]=sampleColor(in,sx,sy,c);
     }});return out;
 }
 std::vector<uint32_t> bgra(const RGB& rgb,int maximum){
     double s=std::min(1.,double(maximum)/std::max(rgb.w,rgb.h));int w=std::max(1,int(std::round(rgb.w*s))),h=std::max(1,int(std::round(rgb.h*s)));
-    std::vector<uint32_t> pixels(size_t(w)*h);Concurrency::parallel_for(0,h,[&](int y){int sy=std::min(rgb.h-1,int(y/s));for(int x=0;x<w;++x){int sx=std::min(rgb.w-1,int(x/s));const auto* p=&rgb.p[(size_t(sy)*rgb.w+sx)*3];pixels[size_t(y)*w+x]=0xff000000u|((p[0]>>8)<<16)|((p[1]>>8)<<8)|(p[2]>>8);}});return pixels;
+    std::vector<uint32_t> pixels(size_t(w)*h);parallelFor(0,h,[&](int y){int sy=std::min(rgb.h-1,int(y/s));for(int x=0;x<w;++x){int sx=std::min(rgb.w-1,int(x/s));const auto* p=&rgb.p[(size_t(sy)*rgb.w+sx)*3];pixels[size_t(y)*w+x]=0xff000000u|((p[0]>>8)<<16)|((p[1]>>8)<<8)|(p[2]>>8);}});return pixels;
 }
 }

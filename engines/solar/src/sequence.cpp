@@ -1,6 +1,13 @@
 #include "solar.hpp"
+#include "native_paths.h"
+#include <QDateTime>
+#include <QSaveFile>
+#ifdef _WIN32
 #include <windows.h>
 #include <shlwapi.h>
+#else
+#include <QCollator>
+#endif
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -16,7 +23,7 @@ Sequence loadSequence(const fs::path& folder){
         return ext==L".tif"||ext==L".tiff"||ext==L".fit"||ext==L".fits"||ext==L".fts"||
             ext==L".png"||ext==L".jpg"||ext==L".jpeg"||ext==L".bmp";
     };
-    if(fs::is_regular_file(s.folder)&&_wcsicmp(s.folder.extension().c_str(),L".smslist")==0){
+    if(fs::is_regular_file(s.folder)&&pp::fileName(s.folder.extension()).compare(".smslist",Qt::CaseInsensitive)==0){
         std::ifstream list(s.folder,std::ios::binary);
         if(!list)throw std::runtime_error("Cannot open the ordered image list");
         std::string row;
@@ -32,7 +39,16 @@ Sequence loadSequence(const fs::path& folder){
     }else{
         for(const auto& entry:fs::directory_iterator(s.folder))
             if(entry.is_regular_file()&&image(entry.path()))s.frames.push_back(Frame{entry.path()});
+#ifdef _WIN32
         std::sort(s.frames.begin(),s.frames.end(),[](const Frame& a,const Frame& b){return StrCmpLogicalW(a.path.filename().c_str(),b.path.filename().c_str())<0;});
+#else
+        QCollator collator;
+        collator.setNumericMode(true);
+        collator.setCaseSensitivity(Qt::CaseInsensitive);
+        std::stable_sort(s.frames.begin(),s.frames.end(),[&](const Frame& a,const Frame& b){
+            return collator.compare(pp::fileName(a.path.filename()),pp::fileName(b.path.filename()))<0;
+        });
+#endif
     }
     if(s.frames.empty())throw std::runtime_error("No TIFF/FITS/PNG/JPEG/BMP images in the selected sequence");
     for(size_t i=0;i<s.frames.size();++i){try{Image first=readImage(s.frames[i].path);s.reference=i;s.w=first.w;s.h=first.h;s.profile=profile(first);return s;}catch(const std::exception& e){s.frames[i].enabled=false;s.frames[i].readable=false;s.frames[i].metrics.reason=e.what();}}
@@ -160,13 +176,16 @@ static void settingsRead(std::istream& in,Settings& s,int version){
     if(version>=4){in>>marker>>schema>>s.fps;if(!in||marker!="PLAYBACK"||schema!=1||!std::isfinite(s.fps)||s.fps<.01||s.fps>1000)throw std::runtime_error("Invalid playback FPS");}
 }
 void saveProject(const fs::path& path,const Sequence& s,const Settings& settings){
-    fs::path temp=path;temp+=L".tmp";std::ofstream out(temp,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("Cannot create project");
+    QSaveFile file(pp::fileName(path));
+    if(!file.open(QIODevice::WriteOnly))throw std::runtime_error("Cannot create project");
+    std::ostringstream out;
     out<<"SOLARTIMELAB_NATIVE 4\n"<<std::setprecision(17)<<s.reference<<' '<<s.frames.size()<<'\n';settingsWrite(out,settings);
     for(const auto& f:s.frames){std::error_code ec;auto relative=fs::relative(f.path,path.parent_path(),ec);if(ec||relative.empty())relative=f.path;
-        out<<std::quoted(utf8(relative.wstring()))<<' '<<fs::file_size(f.path)<<' '<<fs::last_write_time(f.path).time_since_epoch().count()<<' '<<f.enabled<<'\n';}
+        out<<std::quoted(utf8(relative.wstring()))<<' '<<fs::file_size(f.path)<<' '<<int64_t(fs::last_write_time(f.path).time_since_epoch().count())<<' '<<f.enabled<<'\n';}
     if(settings.hasStackRecipe){auto& options=settings.stackOptions;out<<"STACK 1 "<<int(options.mode)<<' '<<int(options.alignment)<<' '<<options.normalizeBrightness<<' '<<options.percentile<<' '<<options.trimPercent<<' '<<options.sigma<<' '<<options.trailThreshold<<' '<<settings.stackIndices.size();for(size_t index:settings.stackIndices)out<<' '<<index;out<<'\n';}
-    out.close();if(!out)throw std::runtime_error("Project write failed");
-    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Cannot commit project");
+    const auto bytes=std::move(out).str();
+    if(file.write(bytes.data(),qint64(bytes.size()))!=qint64(bytes.size())||!file.commit())
+        throw std::runtime_error("Cannot commit project");
 }
 void loadProject(const fs::path& path,Sequence& output,Settings& settings){
     std::ifstream in(path,std::ios::binary);std::string magic;int version;size_t reference,count;in>>magic>>version>>reference>>count;
@@ -197,10 +216,15 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
     if(format==ExportFormat::Gif&&fps>100)throw std::runtime_error("GIF 时间单位为 0.01 秒，帧率请设为 100 FPS 或以下；更高帧率请选择 MP4");
     if(s.frames.empty())throw std::runtime_error("No sequence loaded");if(!s.analyzed||s.signature!=analysisSignature(s,settings))throw std::runtime_error("Alignment or frame selection changed. Analyze the sequence before exporting.");
     if(maximumWidth<0||maximumWidth>50000)throw std::runtime_error("Invalid export width");fs::path base=canonicalOutput(output);
-    for(auto& f:s.frames){auto parent=fs::canonical(f.path.parent_path());if((fs::exists(base)&&fs::equivalent(parent,base))||_wcsicmp(parent.c_str(),base.c_str())==0)throw std::runtime_error("Output must be different from the source folder");}
+    for(auto& f:s.frames){
+        auto parent=fs::canonical(f.path.parent_path());
+        if(parent==base||(fs::exists(base)&&fs::equivalent(parent,base)))
+            throw std::runtime_error("Output must be different from the source folder");
+    }
     std::vector<size_t> enabled;for(size_t i=0;i<s.frames.size();++i)if(s.frames[i].enabled&&s.frames[i].readable)enabled.push_back(i);if(enabled.empty())throw std::runtime_error("No enabled frames");
-    fs::create_directories(base);SYSTEMTIME now;GetLocalTime(&now);wchar_t stamp[80];swprintf_s(stamp,L"SolarTimeLab_%04u%02u%02u_%02u%02u%02u_%03u",now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds);
-    fs::path run=base/stamp;for(int i=1;!fs::create_directory(run);++i)run=base/(std::wstring(stamp)+L"_"+std::to_wstring(i));
+    fs::create_directories(base);
+    const auto stamp=L"SolarTimeLab_"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz").toStdWString();
+    fs::path run=base/stamp;for(int i=1;!fs::create_directory(run);++i)run=base/(stamp+L"_"+std::to_wstring(i));
     Image reference=readImage(s.frames[s.reference].path);Profile p=profile(reference,settings.black,settings.white);
     const char* formatName=format==ExportFormat::Tiff16?"RGB16 TIFF":format==ExportFormat::Png?"RGB8 PNG":format==ExportFormat::Mp4?"H.264 MP4":"GIF";
     std::ofstream manifest(run/L"manifest.json",std::ios::binary);if(!manifest)throw std::runtime_error("Cannot create export manifest");manifest<<std::setprecision(10)<<"{\n  \"application\": \"SolarTimeLab Native 1.4\",\n  \"complete\": false,\n  \"format\": \""<<formatName<<"\",\n  \"fps\": "<<fps<<",\n  \"reference\": "<<jsonString(utf8(s.frames[s.reference].path.wstring()))<<",\n  \"settings_native\": ";std::ostringstream config;settingsWrite(config,settings);manifest<<jsonString(config.str())<<",\n  \"frames\": [\n";
@@ -214,10 +238,11 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
                 for(int c=0;c<3;++c){auto get=[&](int xx,int yy){return rgb.p[(size_t(yy)*rgb.w+xx)*3+c];};reduced.p[(size_t(y)*nw+x)*3+c]=uint16_t((get(ix,iy)*(1-dx)+get(jx,iy)*dx)*(1-dy)+(get(ix,jy)*(1-dx)+get(jx,jy)*dx)*dy+.5);}}
             rgb=std::move(reduced);
         }
-        wchar_t name[64];swprintf_s(name,L"frame_%06zu.%s",completed+1,tiff16?L"tif":L"png");fs::path target=run/name,temp=target;temp+=L".partial";
-        if(video){if(!writer)writer=std::make_unique<VideoWriter>(temporaryMovie,rgb.w,rgb.h,fps,format==ExportFormat::Gif,cancel);writer->write(rgb);wcscpy_s(name,movie.filename().c_str());}
+        auto name=QString("frame_%1.%2").arg(completed+1,6,10,QLatin1Char('0')).arg(tiff16?"tif":"png").toStdWString();
+        fs::path target=run/name,temp=target;temp+=L".partial";
+        if(video){if(!writer)writer=std::make_unique<VideoWriter>(temporaryMovie,rgb.w,rgb.h,fps,format==ExportFormat::Gif,cancel);writer->write(rgb);name=movie.filename().wstring();}
         else{writeRGB(temp,rgb,tiff16);checkCancel(cancel);fs::rename(temp,target);}
-        if(completed)manifest<<",\n";manifest<<"    {\"file\": "<<jsonString(utf8(name))<<", \"source\": "<<jsonString(utf8(f.path.wstring()))<<", \"source_bytes\": "<<fs::file_size(f.path)<<", \"source_mtime\": "<<fs::last_write_time(f.path).time_since_epoch().count()<<", \"gain\": "<<f.gain<<", \"score\": "<<f.metrics.score<<", \"confidence\": "<<f.confidence<<", \"transform\": ["<<f.transform.a<<','<<f.transform.b<<','<<f.transform.tx<<','<<f.transform.c<<','<<f.transform.d<<','<<f.transform.ty<<"]}";
+        if(completed)manifest<<",\n";manifest<<"    {\"file\": "<<jsonString(utf8(name))<<", \"source\": "<<jsonString(utf8(f.path.wstring()))<<", \"source_bytes\": "<<fs::file_size(f.path)<<", \"source_mtime\": "<<int64_t(fs::last_write_time(f.path).time_since_epoch().count())<<", \"gain\": "<<f.gain<<", \"score\": "<<f.metrics.score<<", \"confidence\": "<<f.confidence<<", \"transform\": ["<<f.transform.a<<','<<f.transform.b<<','<<f.transform.tx<<','<<f.transform.c<<','<<f.transform.d<<','<<f.transform.ty<<"]}";
         ++completed;if(progress)progress(completed,enabled.size(),L"处理与导出帧");
     }if(writer){if(progress)progress(0,0,L"完成动画编码");writer->finish();checkCancel(cancel);fs::rename(temporaryMovie,movie);}}catch(const std::exception& e){failure=e.what();}
     writer.reset();

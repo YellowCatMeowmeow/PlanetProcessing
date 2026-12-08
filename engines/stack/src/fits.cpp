@@ -4,7 +4,7 @@
 #include <map>
 #include <bit>
 #include <cstring>
-#include <intrin.h>
+#include <QtEndian>
 namespace sms {
 static std::string trim(std::string s){auto first=s.find_first_not_of(' '),last=s.find_last_not_of(' ');return first==s.npos?"":s.substr(first,last-first+1);}
 static std::map<std::string,std::string> readHeader(std::ifstream& file,uint64_t& cards,Observation* observation,
@@ -98,9 +98,9 @@ Image readFitsSampled(const fs::path& path,Observation* observation,RasterSize l
             }
         }
     };
-    auto u16=[](const uint8_t* p){uint16_t n;std::memcpy(&n,p,2);return _byteswap_ushort(n);};
-    auto u32=[](const uint8_t* p){uint32_t n;std::memcpy(&n,p,4);return uint32_t(_byteswap_ulong(n));};
-    auto u64=[](const uint8_t* p){uint64_t n;std::memcpy(&n,p,8);return _byteswap_uint64(n);};
+    auto u16=[](const uint8_t* p){return qFromBigEndian<uint16_t>(p);};
+    auto u32=[](const uint8_t* p){return qFromBigEndian<uint32_t>(p);};
+    auto u64=[](const uint8_t* p){return qFromBigEndian<uint64_t>(p);};
     if(bits==-32&&scale==1&&zero==0)scan([&](auto p){return std::bit_cast<float>(u32(p));});
     else if(bits==-32)scan([&](auto p){return scaled(std::bit_cast<float>(u32(p)));});
     else if(bits==-64)scan([&](auto p){return scaled(std::bit_cast<double>(u64(p)));});

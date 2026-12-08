@@ -154,4 +154,73 @@ ChannelAlignment refineChannelAlignment(const Image& reference,const Image& movi
         return fallback;
     return {{float(fit->dx),float(fit->dy),initial.confidence},float(1+fit->slope)};
 }
+
+std::array<ChannelAlignment,3> estimateCfaAlignment(const Image& raw,int color,Rect roi,bool coupled,
+                                                     const std::atomic<bool>* cancel){
+    std::array<ChannelAlignment,3> result{};
+    if(raw.c!=1||!isBayerColor(color)||std::min(raw.w,raw.h)<64)return result;
+
+    // Measure geometry on the four independent CFA lattices. A plane pixel
+    // is two input pixels apart, and each lattice has a different origin.
+    const int w=raw.w/2,h=raw.h/2;
+    std::array<Image,4> planes;
+    std::array<int,3> sites{};
+    std::array<int,2> greens{};
+    int greenCount=0;
+    for(int site=0;site<4;++site){
+        const int px=site%2,py=site/2;
+        const int channel=bayerChannel(color,px+roi.x,py+roi.y);
+        if(channel==1)greens[greenCount++]=site;else sites[channel]=site;
+        auto& plane=planes[site];
+        plane=Image(w,h);
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x)plane.at(x,y)=raw.at(2*x+px,2*y+py);
+    }
+
+    const float cx=(raw.w-1)*.5f,cy=(raw.h-1)*.5f;
+    const auto inputCoordinates=[&](ChannelAlignment a,int green,int site){
+        const float scale=a.scale;
+        a.shift.x=2*a.shift.x+site%2-scale*(green%2)+(1-scale)*(w-1-cx);
+        a.shift.y=2*a.shift.y+site/2-scale*(green/2)+(1-scale)*(h-1-cy);
+        return a;
+    };
+    std::array<std::array<ChannelAlignment,2>,3> translations{},fitted{};
+    std::array<bool,3> usable{true,false,true};
+    for(int g=0;g<2;++g){
+        const auto& reference=planes[greens[g]];
+        const GlobalRegistration matcher(reference,512,{},coupled);
+        for(int channel:{0,2}){
+            if(cancel&&cancel->load())throw std::runtime_error("Cancelled");
+            if(!usable[channel])continue;
+            const int site=sites[channel];
+            const auto& moving=planes[site];
+            const Shift shift=matcher.match(moving);
+            translations[channel][g]=inputCoordinates(ChannelAlignment{shift},greens[g],site);
+            const auto& initial=translations[channel][g].shift;
+            if(!(std::hypot(initial.x,initial.y)<12.f&&blurredMatch(reference,moving,shift,3)>=.85)){
+                usable[channel]=false;
+                continue;
+            }
+            fitted[channel][g]=inputCoordinates(refineChannelAlignment(reference,moving,shift,coupled),greens[g],site);
+        }
+    }
+
+    const float radius=std::hypot(cx,cy);
+    const auto agrees=[&](ChannelAlignment a,ChannelAlignment b){
+        // Require agreement throughout the ROI, including any scale difference.
+        return std::hypot(a.shift.x-b.shift.x,a.shift.y-b.shift.y)+radius*std::abs(a.scale-b.scale)<=.45f;
+    };
+    for(int channel:{0,2}){
+        if(!usable[channel])continue;
+        auto [a,b]=fitted[channel];
+        if(a.scale==1.f||b.scale==1.f||!agrees(a,b)){
+            a=translations[channel][0];b=translations[channel][1];
+            if(!agrees(a,b))continue;
+        }
+        const Shift shift{(a.shift.x+b.shift.x)*.5f,(a.shift.y+b.shift.y)*.5f};
+        const float scale=(a.scale+b.scale)*.5f;
+        if(std::hypot(shift.x,shift.y)<12.f&&(scale!=1.f||std::hypot(shift.x,shift.y)>=.05f))
+            result[channel]={shift,scale};
+    }
+    return result;
+}
 }

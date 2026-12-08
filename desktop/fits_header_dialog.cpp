@@ -23,7 +23,9 @@ void Workspace::showFitsHeader(const QString& path,int frame){
     table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);
     table->horizontalHeader()->setStretchLastSection(true);
     auto* rawView=new QPlainTextEdit;rawView->setReadOnly(true);rawView->setObjectName("fitsHeaderRawText");
-    rawView->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    QFont monospace;
+    monospace.setFamilies(QFontDatabase::systemFont(QFontDatabase::FixedFont).families());
+    rawView->setFont(monospace);
     stack->addWidget(table);stack->addWidget(rawView);
     auto* status=new QLabel("正在读取 FITS 头…");status->setTextFormat(Qt::PlainText);status->setWordWrap(true);
     layout->addWidget(status);

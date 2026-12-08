@@ -24,6 +24,8 @@ QString storedPath(const QDir& base,const QString& path,bool reading){
 QVariantMap mapParameters(const Tool& tool,QVariantMap params,const QDir& base,bool reading){
     for(const auto& f:tool.fields)if(f.file&&params.contains(f.key))params[f.key]=storedPath(base,params[f.key].toString(),reading);
     if(tool.id=="analyze"&&params.contains("ranking"))params["ranking"]=storedPath(base,params["ranking"].toString(),reading);
+    if(tool.id=="script-as4"&&params.contains("excluded-source"))
+        params["excluded-source"]=storedPath(base,params["excluded-source"].toString(),reading);
     if(tool.id=="image-container"){
         for(const auto* key:{"images","results"})if(params.contains(key)){
             auto items=params.value(key).toList();
@@ -183,7 +185,8 @@ bool Workspace::loadWorkspace(const QString& path,QString& message){
     }
     if(auto* doc=assetWindow(resolve(data["lastAsset"].toString())))lastAsset=doc;
     if(active)area->setActiveSubWindow(active);updateHistoryActions();
-    importPins(mapPins(data["pins"].toArray().toVariantList(),base,true));
+    if(bundledExamplePath.isEmpty()||QFileInfo(path).canonicalFilePath()!=bundledExamplePath)
+        importPins(mapPins(data["pins"].toArray().toVariantList(),base,true));
     message=QString("已打开工作区 · %1 个窗口").arg(opened);
     if(!missing.isEmpty())message+=QString("\n有 %1 个素材路径无法读取\n").arg(missing.size())+missing.join('\n');
     rememberWorkspace(path);

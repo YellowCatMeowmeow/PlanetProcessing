@@ -1,4 +1,5 @@
 #include "catalog.h"
+#include "native_paths.h"
 #include "core.h"
 #include <QCoreApplication>
 #include <QSize>
@@ -19,7 +20,7 @@
 static void require(bool ok,const QString& msg){if(!ok)throw std::runtime_error(msg.toStdString());}
 static QByteArray run(const QString& directory,const QString& program,const QStringList& args) {
     QProcess proc;
-    proc.start(QDir(directory).filePath(program+".exe"),args);
+    proc.start(QDir(directory).filePath(pp::executableName(program)),args);
     require(proc.waitForFinished(60000),program+" timed out");
     require(proc.exitStatus()==QProcess::NormalExit&&proc.exitCode()==0,
         program+" "+args.value(0)+" "+QString::fromUtf8(proc.readAllStandardError()).right(1200));

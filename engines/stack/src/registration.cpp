@@ -4,8 +4,75 @@
 #include <climits>
 #include <fstream>
 #include <sstream>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
+#define SMS_REGISTRATION_SSE2
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define SMS_REGISTRATION_NEON
+#endif
 namespace sms {
+namespace {
+// Match the same four double-precision accumulators and reduction order on
+// each architecture. Remainders from each row always accumulate in lane 0.
+struct PatchDotProduct {
+#if defined(SMS_REGISTRATION_SSE2)
+    __m128d low=_mm_setzero_pd(),high=_mm_setzero_pd();
+
+    void addFour(const float* reference,const float* moving,int step){
+        const __m128 a=_mm_loadu_ps(reference);
+        // Explicit gathers avoid reading past clipped or odd-width patches.
+        const __m128 b=step==1?_mm_loadu_ps(moving):_mm_set_ps(moving[6],moving[4],moving[2],moving[0]);
+        low=_mm_add_pd(low,_mm_mul_pd(_mm_cvtps_pd(a),_mm_cvtps_pd(b)));
+        high=_mm_add_pd(high,_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(a,a)),_mm_cvtps_pd(_mm_movehl_ps(b,b))));
+    }
+    void addOne(float reference,float moving){
+        low=_mm_add_sd(low,_mm_set_sd(double(reference)*moving));
+    }
+    double sum() const {
+        double l[2],h[2];_mm_storeu_pd(l,low);_mm_storeu_pd(h,high);
+        return (l[0]+l[1])+(h[0]+h[1]);
+    }
+#elif defined(SMS_REGISTRATION_NEON)
+    float64x2_t low=vdupq_n_f64(0),high=vdupq_n_f64(0);
+
+    void addFour(const float* reference,const float* moving,int step){
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const float32x4_t a=vld1q_f32(reference);
+        const float32x4_t b=step==1?vld1q_f32(moving):float32x4_t{moving[0],moving[2],moving[4],moving[6]};
+        low=vaddq_f64(low,vmulq_f64(vcvt_f64_f32(vget_low_f32(a)),vcvt_f64_f32(vget_low_f32(b))));
+        high=vaddq_f64(high,vmulq_f64(vcvt_high_f64_f32(a),vcvt_high_f64_f32(b)));
+    }
+    void addOne(float reference,float moving){
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        low=vsetq_lane_f64(vgetq_lane_f64(low,0)+double(reference)*moving,low,0);
+    }
+    double sum() const {
+        return (vgetq_lane_f64(low,0)+vgetq_lane_f64(low,1))+(vgetq_lane_f64(high,0)+vgetq_lane_f64(high,1));
+    }
+#else
+    std::array<double,4> lanes{};
+
+    void addFour(const float* reference,const float* moving,int step){
+        for(int lane=0;lane<4;++lane){
+            const double product=double(reference[lane])*moving[lane*step];
+            lanes[lane]+=product;
+        }
+    }
+    void addOne(float reference,float moving){
+        const double product=double(reference)*moving;
+        lanes[0]+=product;
+    }
+    double sum() const {
+        return (lanes[0]+lanes[1])+(lanes[2]+lanes[3]);
+    }
+#endif
+};
+}
 static float parabola(float a,float b,float c){
     float curvature=2*b-a-c;
     return curvature>1e-8f?std::clamp(.5f*(c-a)/curvature,-.75f,.75f):0;
@@ -60,26 +127,16 @@ Shift LocalRegistration::match(const Image& moving,Shift initial) const {
         int sx=dx+p.radius,sy=dy+p.radius;auto& stat=stats[size_t(sy%p.step)*p.step+sx%p.step];int left=sx/p.step,top=sy/p.step,nx=(p.x1-p.x0+p.step-1)/p.step,ny=(p.y1-p.y0+p.step-1)/p.step;
         auto rectangle=[&](const std::vector<double>& v){size_t a=size_t(top)*stat.stride+left,b=a+nx,c=a+size_t(ny)*stat.stride,d=c+nx;return v[d]-v[b]-v[c]+v[a];};
         double sb=rectangle(stat.sum),sbb=rectangle(stat.square);int i=0;
-        // SSE2 is part of the Windows x64 baseline. Keep four independent
-        // DOUBLE lanes in precisely the scalar reduction order: no float
-        // dot products, FMA, approximate reciprocals or AVX2 requirement.
-        __m128d low=_mm_setzero_pd(),high=_mm_setzero_pd();
+        PatchDotProduct dot;
         for(int y=p.y0;y<p.y1;y+=p.step){
             const float* row=base+size_t(y+dy-oy)*stride+p.x0+dx-ox;
             const float* ref=p.centered.data()+i;int x=0;
-            for(;x+3<nx;x+=4){
-                __m128 a=_mm_loadu_ps(ref+x);
-                // Explicit gathers avoid reading past clipped/odd patches.
-                __m128 b=p.step==1?_mm_loadu_ps(row+x):_mm_set_ps(row[(x+3)*2],row[(x+2)*2],row[(x+1)*2],row[x*2]);
-                low=_mm_add_pd(low,_mm_mul_pd(_mm_cvtps_pd(a),_mm_cvtps_pd(b)));
-                high=_mm_add_pd(high,_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(a,a)),_mm_cvtps_pd(_mm_movehl_ps(b,b))));
-            }
-            for(;x<nx;++x)low=_mm_add_sd(low,_mm_set_sd(double(ref[x])*row[x*p.step]));i+=nx;
+            for(;x+3<nx;x+=4)dot.addFour(ref+x,row+x*p.step,p.step);
+            for(;x<nx;++x)dot.addOne(ref[x],row[x*p.step]);
+            i+=nx;
         }
-        double l[2],h[2];_mm_storeu_pd(l,low);_mm_storeu_pd(h,high);
-        double dot=(l[0]+l[1])+(h[0]+h[1]);
         double vb=sbb-sb*sb/p.n;
-        cachedScore=vb>1e-16?float((dot-p.centeredSum*sb/p.n)/std::sqrt(p.variance*vb)):0;
+        cachedScore=vb>1e-16?float((dot.sum()-p.centeredSum*sb/p.n)/std::sqrt(p.variance*vb)):0;
         return cachedScore;
     };
     // Equal peaks prefer the smallest displacement, protecting featureless patches.

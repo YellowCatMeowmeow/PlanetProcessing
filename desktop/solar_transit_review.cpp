@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "native_paths.h"
 #include "processing_queue.h"
 #include "job_progress.h"
 #include <QtWidgets>
@@ -104,7 +105,7 @@ void Workspace::solarTransitReview(const QString& path){
         *pending=destination;*canceled=false;*saving=true;stream->clear();progress->start();
         const auto event=current();
         const auto cancel=[stop]{stop->click();};
-        const bool delayed=queueProcessing(*process,QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe"),{"solar-transit-clip",source,destination,
+        const bool delayed=queueProcessing(*process,pp::workerPath("pp_image"),{"solar-transit-clip",source,destination,
             "source-stamp",stamp,"first",QString::number(event["clip_first"].toInt()),"last",QString::number(event["clip_last"].toInt())},
             {"导出凌日片段",destination,cancel,cancel});
         status->setText(delayed?"正在排队…":"正在导出凌日片段…");update();

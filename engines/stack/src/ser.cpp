@@ -1,14 +1,22 @@
 #include "core.h"
 #include "sequence.h"
 #include "media.h"
+#include "output_file.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <cstring>
 #include <chrono>
 #include <fstream>
 namespace sms {
 struct SerReader::Mapping {
-    HANDLE file=INVALID_HANDLE_VALUE,map=nullptr;const uint8_t* data=nullptr;
+    const uint8_t* data=nullptr;
+#ifdef _WIN32
+    HANDLE file=INVALID_HANDLE_VALUE,map=nullptr;
     ~Mapping(){if(data)UnmapViewOfFile(data);if(map)CloseHandle(map);if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);}
+#else
+    QFile file;
+#endif
 };
 static uint32_t u32(const uint8_t* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 static uint64_t u64(const uint8_t* p){return u32(p)|(uint64_t(u32(p+4))<<32);}
@@ -21,12 +29,22 @@ SerReader::SerReader(const fs::path& path,std::atomic<bool>* cancel,SequenceMeta
         if(metadata==SequenceMetadata::Full&&!info.sourceStamp)info.sourceStamp=sourceFileStamp(path,info.fileBytes);
         return;
     }
-    auto& m=*mapping;m.file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
+    auto& m=*mapping;
+#ifdef _WIN32
+    m.file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_RANDOM_ACCESS,nullptr);
     if(m.file==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot open SER: "+utf8(path.wstring()));
     LARGE_INTEGER sz{};if(!GetFileSizeEx(m.file,&sz)||sz.QuadPart<178)throw std::runtime_error("Truncated SER header");
     info.fileBytes=uint64_t(sz.QuadPart);m.map=CreateFileMappingW(m.file,nullptr,PAGE_READONLY,0,0,nullptr);
-    info.sourceStamp=sourceFileStamp(path,info.fileBytes);
     if(!m.map)throw std::runtime_error("SER mapping failed");m.data=static_cast<const uint8_t*>(MapViewOfFile(m.map,FILE_MAP_READ,0,0,0));
+#else
+    m.file.setFileName(pp::fileName(path));
+    if(!m.file.open(QIODevice::ReadOnly))throw std::runtime_error("Cannot open SER: "+utf8(path.wstring()));
+    const auto bytes=m.file.size();
+    if(bytes<178)throw std::runtime_error("Truncated SER header");
+    info.fileBytes=uint64_t(bytes);
+    m.data=m.file.map(0,bytes);
+#endif
+    if(metadata!=SequenceMetadata::FormatOnly)info.sourceStamp=sourceFileStamp(path,info.fileBytes);
     if(!m.data)throw std::runtime_error("SER address mapping failed");const auto* p=m.data;
     if(std::memcmp(p,"LUCAM-RECORDER",14)!=0)throw std::runtime_error("Invalid SER signature");
     info.color=int(u32(p+18));info.endian=u32(p+22);info.w=int(u32(p+26));info.h=int(u32(p+30));info.bits=int(u32(p+34));info.frames=u32(p+38);
@@ -214,29 +232,24 @@ void SerReader::exportSer(const fs::path& destination,const std::vector<uint32_t
     if(!destination.parent_path().empty())fs::create_directories(destination.parent_path());
     static std::atomic<uint64_t> serial=0;
     auto staged=destination;
-    staged+=L".partial-"+std::to_wstring(GetCurrentProcessId())+L"-"+
-        std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count())+L"-"+std::to_wstring(++serial);
+    staged+=".partial-"+std::to_string(QCoreApplication::applicationPid())+"-"+
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+"-"+std::to_string(++serial);
     struct ExportFile {
         fs::path path;
-        HANDLE handle=INVALID_HANDLE_VALUE;
-        ~ExportFile(){
-            if(handle!=INVALID_HANDLE_VALUE)CloseHandle(handle);
-            if(!path.empty())DeleteFileW(path.c_str());
-        }
-    } output;
-    output.handle=CreateFileW(staged.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(output.handle==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot create SER output");
-    output.path=staged;
+        ~ExportFile(){if(!path.empty()){std::error_code ec;fs::remove(path,ec);}}
+    } cleanup;
+    QFile output(pp::fileName(staged));
+    if(!output.open(QIODevice::WriteOnly|QIODevice::NewOnly))throw std::runtime_error("Cannot create SER output");
+    cleanup.path=staged;
     auto write=[&](const void* pointer,uint64_t size){
         auto bytes=static_cast<const uint8_t*>(pointer);
         while(size){
             if(cancel&&cancel->load())throw std::runtime_error("Cancelled");
-            DWORD block=DWORD(std::min<uint64_t>(size,16*1024*1024));
-            DWORD count=0;
-            if(!WriteFile(output.handle,bytes,block,&count,nullptr)||count!=block)
+            const auto block=qint64(std::min<uint64_t>(size,16*1024*1024));
+            if(output.write(reinterpret_cast<const char*>(bytes),block)!=block)
                 throw std::runtime_error("Cannot write SER output");
-            bytes+=count;
-            size-=count;
+            bytes+=block;
+            size-=uint64_t(block);
         }
     };
     auto exported=info;
@@ -300,10 +313,10 @@ void SerReader::exportSer(const fs::path& destination,const std::vector<uint32_t
         }
         if(stamps.size()==indices.size())write(stamps.data(),stamps.size()*sizeof(uint64_t));
     }
-    CloseHandle(output.handle);
-    output.handle=INVALID_HANDLE_VALUE;
-    if(!MoveFileExW(staged.c_str(),destination.c_str(),0))throw std::runtime_error("Cannot commit SER output; destination may already exist");
-    output.path.clear();
+    if(!output.flush())throw std::runtime_error("Cannot finish SER output");
+    output.close();
+    if(!commitNewFile(staged,destination))throw std::runtime_error("Cannot commit SER output; destination may already exist");
+    cleanup.path.clear();
     if(progress)progress(indices.size(),indices.size());
 }
 }

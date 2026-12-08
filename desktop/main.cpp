@@ -1,6 +1,5 @@
 #include "workspace.h"
 #include "appearance.h"
-#include "display_font.h"
 #include <QApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -12,8 +11,7 @@ int main(int argc,char** argv) {
     app.setOrganizationName("PlanetProcessing");
     app.setApplicationName("PlanetProcessing");
     app.setApplicationVersion(PP_VERSION_STRING);
-    applyWorkspaceTheme(app);
-    app.setFont(displayFont(9));
+    initializeWorkspaceAppearance(app);
     const bool test = app.arguments().value(1)=="--smoke";
     QTemporaryDir temporary;
     if(test && !temporary.isValid()) return 2;

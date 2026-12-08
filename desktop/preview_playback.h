@@ -20,10 +20,11 @@ public:
     explicit PreviewPlayback(QWidget* parent);
     ~PreviewPlayback() override;
     QWidget* controls() const {return row;}
-    void open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease={});
+    void open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease={},std::optional<int> previewColor={});
     bool matches(const QString& path) const;
     bool active() const {return bool(session);}
     void seek(int index);
+    void seek(int index,std::optional<int> previewColor);
     void configure(bool inspect,QRect region,bool native);
     void close();
     std::function<void(QImage,QSize,int,const QJsonObject&)> frameReady;
@@ -34,6 +35,7 @@ private:
         int index=0;
         bool native=false,inspect=false;
         QRect region;
+        std::optional<int> color;
         bool operator==(const Request&) const=default;
     };
     void updatePosition(int index);
@@ -53,6 +55,7 @@ private:
     std::shared_ptr<Session> session;
     quint64 generation=0;
     std::optional<Request> presented;
+    std::optional<int> color;
     int desired=0,count=0,delayMs=67;
     bool playing=false,busy=false,inspect=false,native=false;
     QRect region;

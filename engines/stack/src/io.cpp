@@ -1,9 +1,14 @@
 #include "core.h"
 #include "observation.h"
 #include "capture_metadata.h"
+#include "output_file.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#else
+#include "mac_raster.h"
+#endif
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -11,6 +16,7 @@
 #include <bit>
 #include <cwctype>
 namespace sms {
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
 static void check(HRESULT hr,const char* what){if(FAILED(hr)){std::ostringstream s;s<<what<<" (0x"<<std::hex<<uint32_t(hr)<<")";throw std::runtime_error(s.str());}}
 struct ComScope{
@@ -32,11 +38,15 @@ static IWICImagingFactory* imageCodec(){
 }
 std::string utf8(const std::wstring& w){if(w.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);std::string s(n,0);WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr);return s;}
 std::wstring wide(const std::string& s){if(s.empty())return {};int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);std::wstring w(n,0);MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);return w;}
+#else
+std::string utf8(const std::wstring& text) { return QString::fromStdWString(text).toUtf8().toStdString(); }
+std::wstring wide(const std::string& text) { return QString::fromUtf8(text).toStdWString(); }
+#endif
 std::string jsonEscape(const std::string& s){std::string b;for(unsigned char c:s){if(c=='"'||c=='\\'){b+='\\';b+=c;}else if(c=='\n')b+="\\n";else if(c=='\r')b+="\\r";else if(c=='\t')b+="\\t";else if(c<32){const char* h="0123456789abcdef";b+="\\u00";b+=h[c>>4];b+=h[c&15];}else b+=c;}return b;}
 uint64_t sourceFileStamp(const fs::path& p,uint64_t bytes,uint64_t previous){
     auto mix=[&](uint64_t n){previous=(previous^n)*1099511628211ull;};
     const auto normalized=fs::absolute(p).lexically_normal();
-    for(wchar_t c:normalized.native())mix(std::towlower(c));
+    for(wchar_t c:normalized.wstring())mix(std::towlower(c));
     mix(0);mix(bytes);mix(uint64_t(fs::last_write_time(p).time_since_epoch().count()));
     return previous;
 }
@@ -44,6 +54,7 @@ Image readImage(const fs::path& path){return readImage(path,nullptr);}
 Image readImage(const fs::path& path,Observation* observation){
     RasterSize original;return readImageSampled(path,observation,{},original);
 }
+#ifdef _WIN32
 struct WicFrame {
     ComPtr<IWICBitmapFrameDecode> frame;
     UINT w,h;int channels,storageChannels;bool floating;
@@ -143,6 +154,55 @@ static void writeWic(const fs::path& path,const Image& im,bool png,TiffCompressi
 }
 void writeTiff(const fs::path& p,const Image& a,TiffCompression compression){writeWic(p,a,false,compression);}
 void writePng(const fs::path& p,const Image& a){writeWic(p,a,true);}
+#else
+RasterInfo inspectRaster(const fs::path& path) {
+    if (isFitsPath(path))
+        return inspectFits(path);
+    const auto [width, height, channels] = pp::RasterReader(path).geometry();
+    return {width, height, channels};
+}
+
+Image readImageSampled(const fs::path& path, Observation* observation, RasterSize limit, RasterSize& original) {
+    if (isFitsPath(path))
+        return readFitsSampled(path, observation, limit, original);
+    if (observation)
+        *observation = {};
+    pp::RasterReader reader(path);
+    const auto [width, height, channels] = reader.geometry();
+    original = {width, height};
+    const auto size = original.fit(limit);
+    Image image;
+    image.w = size.w;
+    image.h = size.h;
+    image.c = channels;
+    image.p = reader.read(size.w, size.h);
+    return image;
+}
+
+static void writeNativeRaster(const fs::path& path, const Image& image, pp::RasterEncoding format,
+                              pp::RasterCompression compression) {
+    if (image.empty())
+        throw std::runtime_error("Cannot save empty image");
+    if (!path.parent_path().empty())
+        fs::create_directories(path.parent_path());
+    pp::writeRaster(path, {image.w, image.h, image.c}, format, compression, true,
+        [&](int y, std::span<uint16_t> pixels) {
+            const auto* source = image.p.data() + size_t(y) * pixels.size();
+            for (size_t x = 0; x < pixels.size(); ++x)
+                pixels[x] = uint16_t(std::lround(std::clamp(source[x], 0.f, 1.f) * 65535.f));
+        });
+}
+
+void writeTiff(const fs::path& path, const Image& image, TiffCompression compression) {
+    const auto method = compression == TiffCompression::Lzw ? pp::RasterCompression::Lzw :
+        compression == TiffCompression::Zip ? pp::RasterCompression::Zip : pp::RasterCompression::None;
+    writeNativeRaster(path, image, pp::RasterEncoding::Tiff16, method);
+}
+
+void writePng(const fs::path& path, const Image& image) {
+    writeNativeRaster(path, image, pp::RasterEncoding::Png16, pp::RasterCompression::None);
+}
+#endif
 void writeFits(const fs::path& path,const Image& im){
     writeFits(path,im,Observation{});
 }
@@ -166,10 +226,16 @@ void writeFits(const fs::path& path,const Image& im,const Observation& observati
     }
     size_t bytes=im.p.size()*4,pad=(2880-bytes%2880)%2880;std::string zeros(pad,'\0');f.write(zeros.data(),zeros.size());if(!f)throw std::runtime_error("FITS write failed");
 }
+static fs::path reportStagingPath(fs::path path) {
+    static std::atomic<uint64_t> serial = 0;
+    path += "." + std::to_string(QCoreApplication::applicationPid()) + "." + std::to_string(++serial) + ".tmp";
+    return path;
+}
+
 static void writeRanking(const fs::path& report,const Analysis& a,const SerInfo& s){
     auto dest=report;dest.replace_extension(".pprank");
     if(fs::exists(dest))throw std::runtime_error("Quality ranking already exists");
-    auto temp=dest;temp+=L"."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetCurrentThreadId())+L".tmp";
+    const auto temp=reportStagingPath(dest);
     struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove(p,ec);}} cleanup{temp};
     std::ofstream file(temp,std::ios::binary);
     const auto valid=std::count_if(a.frames.begin(),a.frames.end(),[](const auto& f){return f.valid&&std::isfinite(f.quality);});
@@ -182,12 +248,12 @@ static void writeRanking(const fs::path& report,const Analysis& a,const SerInfo&
         if(block.size()==block.capacity()){file.write(reinterpret_cast<const char*>(block.data()),std::streamsize(block.size()*4));block.clear();}
     }
     if(!block.empty())file.write(reinterpret_cast<const char*>(block.data()),std::streamsize(block.size()*4));
-    file.close();if(!file)throw std::runtime_error("Cannot finish quality ranking");fs::rename(temp,dest);
+    file.close();if(!file||!commitNewFile(temp,dest))throw std::runtime_error("Cannot finish quality ranking");
 }
 void writeAnalysis(const fs::path& path,const Analysis& a,const Options& o,const SerInfo& s){
     auto side=path;side.replace_extension(".pprank");
     if(fs::exists(path)||fs::exists(side))throw std::runtime_error("Analysis output already exists; choose a new output folder");
-    auto temp=path;temp+=L"."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetCurrentThreadId())+L".tmp";
+    const auto temp=reportStagingPath(path);
     struct Cleanup{fs::path path;~Cleanup(){std::error_code ec;fs::remove(path,ec);}} cleanup{temp};
     std::ofstream f(temp);if(!f)throw std::runtime_error("Cannot write analysis report");
     f<<std::setprecision(9)<<"{\n\"version\":\""<<version<<"\",\"source\":\""<<jsonEscape(utf8(s.source.wstring()))<<"\",\"width\":"<<s.w<<",\"height\":"<<s.h<<",\"bits\":"<<s.bits<<",\"color\":"<<s.color<<",\"source_frames\":"<<s.frames<<",\"analysis_seconds\":"<<a.seconds<<",\n";
@@ -214,7 +280,7 @@ void writeAnalysis(const fs::path& path,const Analysis& a,const Options& o,const
     for(size_t i=0;i<a.aps.size();++i){auto p=a.aps[i];if(i)f<<",";f<<"["<<p.x<<","<<p.y<<","<<p.size<<"]";}f<<"],\n\"frames\":[\n";
     for(size_t i=0;i<a.frames.size();++i){auto r=a.frames[i];if(i)f<<",\n";f<<"{\"index\":"<<r.index<<",\"quality\":"<<r.quality<<",\"dx\":"<<r.shift.x<<",\"dy\":"<<r.shift.y<<",\"confidence\":"<<r.shift.confidence<<",\"rotation_degrees\":"<<r.angle<<",\"valid\":"<<(r.valid?"true":"false")<<"}";}f<<"\n],\"tracking_cache\":{\"frames\":"<<a.trackingCache.size()<<",\"bytes\":"<<a.trackingCacheBytes<<",\"limit_bytes\":268435456}}\n";
     f.close();if(!f)throw std::runtime_error("Cannot finish analysis report");
-    fs::rename(temp,path);
+    if(!commitNewFile(temp,path))throw std::runtime_error("Cannot commit analysis report");
     try{writeRanking(path,a,s);}
     catch(...){std::error_code ec;fs::remove(path,ec);throw;}
 }
@@ -232,6 +298,15 @@ void writeStackReport(const fs::path& path,const StackResult& r){
         f<<",\"drizzle\":{\"method\":\"astrodrizzle-studio\",\"kernel\":\""<<(d->gaussian?"gaussian":"square")
          <<"\",\"parameter\":"<<d->parameter<<",\"raw_bayer\":"<<(r.drizzleBayer?"true":"false")
          <<",\"phase_weight_cv\":"<<d->weightCv<<",\"phase_min_relative_weight\":"<<d->minimumRelativeWeight<<"}";
+    if(const auto& alignment=r.cfaAlignment){
+        f<<",\"cfa_rgb_alignment\":{\"coordinates\":\"ROI-centered input pixels\"";
+        for(int ch:{0,2}){
+            const auto& a=(*alignment)[ch];
+            f<<",\""<<(ch==0?"R":"B")<<"\":{\"offset_x\":"<<a.shift.x<<",\"offset_y\":"<<a.shift.y
+             <<",\"scale_relative_to_green\":"<<a.scale<<"}";
+        }
+        f<<"}";
+    }
     f<<",\"tracking_cache_hits\":"<<r.trackingCacheHits<<",\"tracking_cache_misses\":"<<r.trackingCacheMisses<<",\"timing\":{\"read_seconds\":"<<r.readSeconds<<",\"local_match_seconds\":"<<r.matchSeconds<<",\"accumulation_seconds\":"<<r.accumulationSeconds<<",\"speckle_seconds\":"<<r.speckleSeconds<<",\"fourier_seconds\":"<<r.fourierSeconds<<"}}\n";
 }
 }

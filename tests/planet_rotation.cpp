@@ -1,4 +1,5 @@
 #include "core.h"
+#include "native_paths.h"
 #include "observation.h"
 #include "media.h"
 #include <QtCore>
@@ -8,7 +9,7 @@
 namespace {
 void check(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
 QJsonObject run(QString op,QString in,QString out,QStringList fields={},bool fail=false){
-    QProcess p;p.start(QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe"),
+    QProcess p;p.start(pp::workerPath("pp_image"),
         QStringList{op,in,out}+fields);
     check(p.waitForFinished(45000),"planet worker timeout");
     if(fail){check(p.exitCode()!=0 && !QFileInfo::exists(out),"invalid input published a result");return {};}
@@ -33,7 +34,9 @@ double error(const sms::Image& a,const sms::Image& b,int ch=0){
 }
 void writeSer(const QString& path,const std::vector<sms::Image>& frames,std::vector<int> seconds){
     sms::SerInfo info;info.w=info.h=side;info.color=0;info.bits=16;info.frames=uint32_t(frames.size());info.utcTicks=638950000000000000ull;
-    auto header=sms::serHeader(info);std::ofstream f(path.toStdWString(),std::ios::binary);f.write((const char*)header.data(),header.size());
+    auto header=sms::serHeader(info);
+    std::ofstream f(sms::fs::path(path.toStdWString()),std::ios::binary);
+    f.write(reinterpret_cast<const char*>(header.data()),std::streamsize(header.size()));
     for(const auto& im:frames)for(float v:im.p){auto raw=uint16_t(std::lround(v*65535));f.put(char(raw));f.put(char(raw>>8));}
     for(auto s:seconds){const uint64_t stamp=info.utcTicks+uint64_t(s)*10000000ull;for(int b=0;b<8;++b)f.put(char(stamp>>(8*b)));}
     check(bool(f),"SER fixture");

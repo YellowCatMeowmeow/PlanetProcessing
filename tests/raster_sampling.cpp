@@ -27,8 +27,10 @@ static void fits(const QString& path,int bits,bool bad=false){
         f.write(reinterpret_cast<char*>(bytes),std::abs(bits)/8);
     }
 }
-static void compare(const QString& path,sms::RasterSize bounds){
+static void compare(const QString& path,sms::RasterSize bounds,const sms::Image* expected=nullptr){
     sms::Observation obs;const auto full=sms::readImage(path.toStdWString(),&obs);sms::RasterSize original;sms::Observation sampledObs;
+    if(expected)check(full.w==expected->w&&full.h==expected->h&&full.c==expected->c&&full.p==expected->p,
+                      "16-bit raster round trip altered pixels or channels");
     const auto thumb=sms::readImageSampled(path.toStdWString(),&sampledObs,bounds,original);
     const QSize native(full.w,full.h),qt=native.scaled(bounds.w,bounds.h,Qt::KeepAspectRatio).boundedTo(native).expandedTo(QSize(1,1));
     check(original.w==full.w&&original.h==full.h&&QSize(thumb.w,thumb.h)==qt&&thumb.c==full.c,"sampling dimensions changed");
@@ -68,7 +70,7 @@ int main(){
             for(bool png:{false,true}){
                 const auto path=dir.filePath(QString("%1-%2.").arg(mono).arg(png)+(png?"png":"tif"));
                 if(png)sms::writePng(path.toStdWString(),image);else sms::writeTiff(path.toStdWString(),image);
-                compare(path,{601,409});compare(path,{2000,1000});
+                compare(path,{601,409},&image);compare(path,{2000,1000});
             }
         }
         for(int w=1;w<=65;++w)for(int h=1;h<=71;++h){

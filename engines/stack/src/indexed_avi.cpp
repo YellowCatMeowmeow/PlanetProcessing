@@ -28,9 +28,12 @@ void IndexedAvi::read(uint64_t at,void* dst,size_t bytes){
     file.seekg(std::streamoff(at));
     if(!file.read(static_cast<char*>(dst),std::streamsize(bytes)))throw std::runtime_error("Cannot read indexed AVI");
 }
-std::unique_ptr<IndexedAvi> IndexedAvi::open(const fs::path& p){
+std::unique_ptr<IndexedAvi> IndexedAvi::open(const fs::path& p,std::vector<uint8_t>* fallbackBitmap){
     auto index=std::unique_ptr<IndexedAvi>(new IndexedAvi(p));
-    if(index->fileSize<12||!index->load())return {};
+    if(index->fileSize<12||!index->load()){
+        if(fallbackBitmap)*fallbackBitmap=std::move(index->format);
+        return {};
+    }
     return index;
 }
 bool IndexedAvi::load(){
@@ -60,25 +63,33 @@ bool IndexedAvi::load(){
 }
 bool IndexedAvi::loadStream(const uint8_t* data,size_t size){
     std::span<const uint8_t> chunks(data,size),index,formatChunk;
+    bool paletteChanges=false;
     Chunk part;
     while(next(chunks,part)){
         const auto* p=part.data.data();
         if(tag(part.id,"strh")&&part.data.size()>=36){
             if(word(p+20))fps=double(word(p+24))/word(p+20);
+            constexpr uint32_t videoPaletteChanges=0x00010000;
+            paletteChanges=(word(p+8)&videoPaletteChanges)!=0;
         }else if(tag(part.id,"strf"))formatChunk=part.data;
         else if(tag(part.id,"indx"))index=part.data;
     }
-    if(index.empty()||formatChunk.size()<40)return false;
+    if(formatChunk.size()<40)return false;
     const auto* p=formatChunk.data();
     const int32_t w=int32_t(word(p+4)),h=int32_t(word(p+8));
     const unsigned bits=p[14]+256u*p[15];
     if(word(p+16)!=0 || (bits!=8&&bits!=24&&bits!=32))return false;
-    if(w<=0||h==0||h==INT32_MIN||uint64_t(w)*std::abs(h)*3>2000000000ULL)throw std::runtime_error("Invalid OpenDML dimensions");
+    if(bits==8&&paletteChanges)return false;
+    const bool validDimensions=w>0&&h!=0&&h!=INT32_MIN&&uint64_t(w)*std::abs(h)*3<=2000000000ULL;
     const uint64_t palette=bits==8&&!word(p+32)?256:word(p+32);
-    if(word(p)<40||uint64_t(word(p))+palette*4>formatChunk.size())throw std::runtime_error("Invalid OpenDML DIB format");
+    const uint64_t formatSize=uint64_t(word(p))+palette*4;
+    const bool validFormat=word(p)>=40&&formatSize<=formatChunk.size();
+    if(index.empty()&&(!validDimensions||!validFormat))return false;
+    if(!validDimensions)throw std::runtime_error("Invalid OpenDML dimensions");
+    if(!validFormat)throw std::runtime_error("Invalid OpenDML DIB format");
     frameSize=((uint64_t(w)*bits+31)/32)*4*std::abs(h);
     format.assign(formatChunk.begin(),formatChunk.end());
-    return loadIndex(index.data(),index.size());
+    return !index.empty()&&loadIndex(index.data(),index.size());
 }
 bool IndexedAvi::loadIndex(const uint8_t* data,size_t size){
     if(size<24||data[0]!=4||data[1]||data[2]||data[3])return false;

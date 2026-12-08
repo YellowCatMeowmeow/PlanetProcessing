@@ -1,4 +1,5 @@
 #include "preview_client.h"
+#include "native_paths.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QJsonDocument>
@@ -30,7 +31,7 @@ PreviewClient::~PreviewClient() {
 bool PreviewClient::ensureStarted(QString& error) {
     if (process.state() == QProcess::Running || process.state() == QProcess::Starting) return true;
     stdoutBuffer.clear();
-    const auto program = QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe");
+    const auto program = pp::workerPath("pp_image");
     process.start(program, {"--serve"});
     if (!process.waitForStarted(3000)) {
         error = "无法启动预览服务：" + process.errorString();

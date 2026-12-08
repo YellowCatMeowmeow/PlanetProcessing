@@ -708,7 +708,7 @@ struct RotationInput {
 };
 
 QString imageStamp(const QString& path){
-    return QString::number(sms::fs::last_write_time(path.toStdWString()).time_since_epoch().count());
+    return QString::number(qlonglong(sms::fs::last_write_time(path.toStdWString()).time_since_epoch().count()));
 }
 
 std::vector<RotationInput> rotationInputs(const QString& source,const Params& p){

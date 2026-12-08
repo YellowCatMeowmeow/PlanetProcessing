@@ -121,8 +121,9 @@ void Workspace::showMeasurementTable(const QString& path){
     QStringList rows{columns.join('\t')};
     for(int c=0;c<channels.size();++c){
         QStringList row;
+        const auto values=channels[c].toObject();
         if(!drift&&!single&&!profile)row<< (channels.size()==1?QString("单色"):QStringList{"R","G","B"}[c]);
-        for(const auto& key:keys){const auto value=channels[c].toObject()[key];row<<(value.isDouble()?QString::number(value.toDouble(),'g',9):QString("—"));}
+        for(const auto& key:keys){const auto value=values.value(key);row<<(value.isDouble()?QString::number(value.toDouble(),'g',9):QString("—"));}
         for(int i=0;i<row.size();++i)table->setItem(c,i,new QTableWidgetItem(row[i]));
         rows<<row.join('\t');
     }

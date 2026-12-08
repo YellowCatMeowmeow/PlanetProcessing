@@ -8,7 +8,9 @@ QVariantMap parametersFor(const Tool& tool,const QVariantMap& settings){
 }
 }
 QVariantMap scriptAnalysisParameters(const QVariantMap& params){
-    return parametersFor(*findTool("analyze"),params);
+    auto analysis=parametersFor(*findTool("analyze"),params);
+    if(params.contains("color"))analysis["color"]=params.value("color");
+    return analysis;
 }
 QVector<WorkflowStage> workflowStages(const ProcessStep& step){
     if(step.tool->engine!=Engine::Script)return {{step}};
@@ -53,14 +55,22 @@ QVector<WorkflowStage> workflowStages(const ProcessStep& step){
     const QString scale=settings["scale"].toString();
     const auto* stack=findTool(scale=="1"?"stack":"drizzle");
     auto stacking=parametersFor(*stack,settings);
+    stacking["color"]=settings["color"];
+    const auto forwardExclusions=[&](QVariantMap& values){
+        if(!step.values.contains("excluded"))return;
+        values["excluded"]=step.values.value("excluded");
+        if(step.values.contains("excluded-source"))values["excluded-source"]=step.values.value("excluded-source");
+    };
     QVector<WorkflowStage> stages;
     if(settings["selection"]=="全局排名选帧"){
         if(settings["ranking"].toString().isEmpty())
             stages.push_back({{findTool("analyze"),scriptAnalysisParameters(settings)},"ranking"});
-        stages.push_back({{findTool("ranked-export"),{{"ranking",settings["ranking"]},{"percent",settings["percent"]},{"top",settings["top"]}}}});
+        QVariantMap selection{{"ranking",settings["ranking"]},{"percent",settings["percent"]},{"top",settings["top"]}};
+        forwardExclusions(selection);
+        stages.push_back({{findTool("ranked-export"),selection}});
         // The intermediate SER already contains just the selected source frames.
         stacking["percent"]=100;stacking["first"]=0;stacking["last"]=-1;stacking["step"]=1;
-    }
+    }else forwardExclusions(stacking);
     if(scale!="1")stacking["drizzle"]=scale;
     stages.push_back({{stack,stacking}});
     return stages;

@@ -1,5 +1,5 @@
 #include "solar.hpp"
-#include <windows.h>
+#include <QTemporaryFile>
 #include <chrono>
 
 namespace solar {
@@ -37,46 +37,39 @@ PreviewPixels renderPreview(const Image& source,const Image& reference,const Pro
 }
 
 struct PlaybackCache::Impl {
-    HANDLE file=INVALID_HANDLE_VALUE;
+    QTemporaryFile file;
     int width=0,height=0;
     size_t written=0;
     uint64_t bytesPerFrame=0;
     std::vector<size_t> indices;
-    ~Impl(){if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);}
 };
 PlaybackCache::PlaybackCache(int width,int height,std::vector<size_t> indices):impl(std::make_unique<Impl>()){
     if(width<1||height<1||indices.empty())throw std::runtime_error("Invalid playback cache dimensions");
     impl->width=width;impl->height=height;impl->indices=std::move(indices);
     impl->bytesPerFrame=uint64_t(width)*height*4;
-    wchar_t folder[MAX_PATH+1],name[MAX_PATH+1];
-    if(!GetTempPathW(MAX_PATH,folder)||!GetTempFileNameW(folder,L"SLP",0,name))
-        throw std::runtime_error("Cannot create playback cache in TEMP");
-    impl->file=CreateFileW(name,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
-                         FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
-    if(impl->file==INVALID_HANDLE_VALUE){DeleteFileW(name);throw std::runtime_error("Cannot open playback cache");}
-    ULARGE_INTEGER freeSpace{};
-    if(GetDiskFreeSpaceExW(folder,&freeSpace,nullptr,nullptr)&&
-       freeSpace.QuadPart<impl->bytesPerFrame*impl->indices.size()+64*1024*1024)
+    std::error_code error;
+    const auto space=fs::space(fs::temp_directory_path(),error);
+    if(!error&&space.available<impl->bytesPerFrame*impl->indices.size()+64*1024*1024)
         throw std::runtime_error("Not enough TEMP disk space for playback cache; select a lower preview resolution");
+    if(!impl->file.open())
+        throw std::runtime_error("Cannot create playback cache in TEMP");
 }
 PlaybackCache::~PlaybackCache()=default;
 void PlaybackCache::append(const PreviewPixels& frame){
     if(frame.w!=impl->width||frame.h!=impl->height||frame.pixels.size()*4!=impl->bytesPerFrame||impl->written>=impl->indices.size())
         throw std::runtime_error("Playback cache frame mismatch");
-    LARGE_INTEGER offset;offset.QuadPart=LONGLONG(impl->written*impl->bytesPerFrame);
-    if(!SetFilePointerEx(impl->file,offset,nullptr,FILE_BEGIN))throw std::runtime_error("Cannot seek playback cache");
-    DWORD bytes=0;
-    if(!WriteFile(impl->file,frame.pixels.data(),DWORD(impl->bytesPerFrame),&bytes,nullptr)||bytes!=impl->bytesPerFrame)
+    if(!impl->file.seek(qint64(impl->written*impl->bytesPerFrame)))throw std::runtime_error("Cannot seek playback cache");
+    const auto bytes=qint64(impl->bytesPerFrame);
+    if(impl->file.write(reinterpret_cast<const char*>(frame.pixels.data()),bytes)!=bytes)
         throw std::runtime_error("Cannot write playback cache (disk space or I/O error)");
     ++impl->written;
 }
 PreviewPixels PlaybackCache::read(size_t slot)const{
     if(slot>=impl->written)throw std::runtime_error("Playback cache frame not prepared");
     PreviewPixels result{impl->width,impl->height,std::vector<uint32_t>(size_t(impl->width)*impl->height)};
-    LARGE_INTEGER offset;offset.QuadPart=LONGLONG(slot*impl->bytesPerFrame);
-    if(!SetFilePointerEx(impl->file,offset,nullptr,FILE_BEGIN))throw std::runtime_error("Cannot seek playback cache");
-    DWORD bytes=0;
-    if(!ReadFile(impl->file,result.pixels.data(),DWORD(impl->bytesPerFrame),&bytes,nullptr)||bytes!=impl->bytesPerFrame)
+    if(!impl->file.seek(qint64(slot*impl->bytesPerFrame)))throw std::runtime_error("Cannot seek playback cache");
+    const auto bytes=qint64(impl->bytesPerFrame);
+    if(impl->file.read(reinterpret_cast<char*>(result.pixels.data()),bytes)!=bytes)
         throw std::runtime_error("Cannot read playback cache");
     return result;
 }

@@ -1,6 +1,7 @@
 #include "solar.hpp"
-#include <windows.h>
-#include <ppl.h>
+#include <QDateTime>
+#include <QTemporaryFile>
+#include "parallel.h"
 #include <fstream>
 #include <iomanip>
 #include <numeric>
@@ -71,23 +72,30 @@ struct Accumulator {
     }
 };
 class FloatStore {
-    HANDLE file=INVALID_HANDLE_VALUE;uint64_t pixels=0;size_t frames=0;
+    QTemporaryFile file;
+    uint64_t pixels=0;
+    size_t frames=0;
 public:
     FloatStore(size_t pixelCount,size_t frameCount):pixels(pixelCount){
-        wchar_t folder[MAX_PATH+1],name[MAX_PATH+1];if(!GetTempPathW(MAX_PATH,folder))throw std::runtime_error("Cannot locate stack TEMP directory");
-        ULARGE_INTEGER free{};if(GetDiskFreeSpaceExW(folder,&free,nullptr,nullptr)&&free.QuadPart<uint64_t(pixelCount)*frameCount*4+64*1024*1024)throw std::runtime_error("Not enough TEMP disk space for statistical stacking; select fewer frames or a streaming mode such as minimum/maximum/mean");
-        if(!GetTempFileNameW(folder,L"SST",0,name))throw std::runtime_error("Cannot create stack TEMP file");
-        file=CreateFileW(name,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
-        if(file==INVALID_HANDLE_VALUE){DeleteFileW(name);throw std::runtime_error("Cannot open stack TEMP file");}
+        std::error_code error;
+        const auto space=fs::space(fs::temp_directory_path(),error);
+        if(!error&&space.available<uint64_t(pixelCount)*frameCount*sizeof(float)+64*1024*1024)
+            throw std::runtime_error("Not enough TEMP disk space for statistical stacking; select fewer frames or a streaming mode such as minimum/maximum/mean");
+        if(!file.open())throw std::runtime_error("Cannot create stack TEMP file");
     }
-    ~FloatStore(){if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);}
     void append(std::span<const float> values){
-        if(values.size()!=pixels||pixels*4>MAXDWORD)throw std::runtime_error("Stack frame is too large");LARGE_INTEGER offset;offset.QuadPart=LONGLONG(frames*pixels*4);
-        DWORD wrote=0;if(!SetFilePointerEx(file,offset,nullptr,FILE_BEGIN)||!WriteFile(file,values.data(),DWORD(pixels*4),&wrote,nullptr)||wrote!=pixels*4)throw std::runtime_error("Cannot write statistical stack cache");++frames;
+        if(values.size()!=pixels)throw std::runtime_error("Stack frame has incorrect size");
+        const auto bytes=qint64(values.size_bytes());
+        if(!file.seek(qint64(frames)*bytes)||file.write(reinterpret_cast<const char*>(values.data()),bytes)!=bytes)
+            throw std::runtime_error("Cannot write statistical stack cache");
+        ++frames;
     }
     void read(size_t frame,size_t first,size_t count,float* data){
-        LARGE_INTEGER offset;offset.QuadPart=LONGLONG((uint64_t(frame)*pixels+first)*4);DWORD got=0;
-        if(frame>=frames||first+count>pixels||count*4>MAXDWORD||!SetFilePointerEx(file,offset,nullptr,FILE_BEGIN)||!ReadFile(file,data,DWORD(count*4),&got,nullptr)||got!=count*4)throw std::runtime_error("Cannot read statistical stack cache");
+        const auto bytes=qint64(count*sizeof(float));
+        if(frame>=frames||first>pixels||count>pixels-first||
+           !file.seek(qint64((uint64_t(frame)*pixels+first)*sizeof(float)))||
+           file.read(reinterpret_cast<char*>(data),bytes)!=bytes)
+            throw std::runtime_error("Cannot read statistical stack cache");
     }
 };
 void writeFits(const fs::path& path,const Image& image){
@@ -98,7 +106,7 @@ void writeFits(const fs::path& path,const Image& image){
     if(image.color())dimension("NAXIS3  ",3);
     card("BSCALE  =                  1.0");card("BZERO   =                  0.0");card("COMMENT Linear stack; RGB planes R,G,B if NAXIS3=3; before postprocessing");card("END");
     std::string pad((2880-cards*80%2880)%2880,' ');out.write(pad.data(),std::streamsize(pad.size()));
-    int channels=image.color()?3:1;std::vector<unsigned char> row(size_t(image.w)*4);for(int c=0;c<channels;++c)for(int y=image.h-1;y>=0;--y){for(int x=0;x<image.w;++x){auto value=std::bit_cast<uint32_t>(channels==3?image.rgb[(size_t(y)*image.w+x)*3+c]:image.at(x,y));for(int b=0;b<4;++b)row[size_t(x)*4+b]=BYTE(value>>(24-8*b));}out.write(reinterpret_cast<const char*>(row.data()),std::streamsize(row.size()));}
+    int channels=image.color()?3:1;std::vector<unsigned char> row(size_t(image.w)*4);for(int c=0;c<channels;++c)for(int y=image.h-1;y>=0;--y){for(int x=0;x<image.w;++x){auto value=std::bit_cast<uint32_t>(channels==3?image.rgb[(size_t(y)*image.w+x)*3+c]:image.at(x,y));for(int b=0;b<4;++b)row[size_t(x)*4+b]=uint8_t(value>>(24-8*b));}out.write(reinterpret_cast<const char*>(row.data()),std::streamsize(row.size()));}
     pad.assign((2880-image.p.size()*4*channels%2880)%2880,'\0');out.write(pad.data(),std::streamsize(pad.size()));out.close();if(!out)throw std::runtime_error("Cannot finish linear stack FITS");
 }
 }
@@ -136,7 +144,7 @@ StackResult stackSequence(const Sequence& sequence,const Settings& settings,cons
         Image work=warp(input,ref.w,ref.h,transform);if(settings.cloud>.001)work=correctCloud(work,ref,p,settings.cloud,settings.cloudScale);
         auto& values=channels==3?work.rgb:work.p;
         double det=transform.a*transform.d-transform.b*transform.c;
-        Concurrency::parallel_for(0,work.h,[&](int y){for(int x=0;x<work.w;++x){size_t i=size_t(y)*work.w+x;double dx=x-transform.tx,dy=y-transform.ty,sx=(transform.d*dx-transform.b*dy)/det,sy=(-transform.c*dx+transform.a*dy)/det;
+        parallelFor(0,work.h,[&](int y){for(int x=0;x<work.w;++x){size_t i=size_t(y)*work.w+x;double dx=x-transform.tx,dy=y-transform.ty,sx=(transform.d*dx-transform.b*dy)/det,sy=(-transform.c*dx+transform.a*dy)/det;
             bool valid=sx>=0&&sy>=0&&sx<=input.w-1&&sy<=input.h-1;
             for(int c=0;c<channels;++c){size_t j=i*channels+c;float value=valid?float((values[j]*record.gain-p.low)/span):std::numeric_limits<float>::quiet_NaN();
                 if(cached)values[j]=value;else if(std::isfinite(value))accumulators[j].add(value,options.mode);}
@@ -150,12 +158,12 @@ StackResult stackSequence(const Sequence& sequence,const Settings& settings,cons
         size_t block=std::max<size_t>(1,std::min(pixelCount,48*1024*1024/(indices.size()*sizeof(float))));
         for(size_t first=0;first<pixelCount;first+=block){checkCancel(cancel);size_t count=std::min(block,pixelCount-first);std::vector<float> data(indices.size()*count);
             for(size_t frame=0;frame<indices.size();++frame){checkCancel(cancel);store->read(frame,first,count,data.data()+frame*count);}
-            size_t chunks=(count+255)/256;Concurrency::parallel_for(size_t(0),chunks,[&](size_t chunk){checkCancel(cancel);std::vector<float> values;values.reserve(indices.size());
+            size_t chunks=(count+255)/256;parallelFor(size_t(0),chunks,[&](size_t chunk){checkCancel(cancel);std::vector<float> values;values.reserve(indices.size());
                 for(size_t j=chunk*256;j<std::min(count,(chunk+1)*256);++j){values.clear();for(size_t frame=0;frame<indices.size();++frame){float x=data[frame*count+j];if(std::isfinite(x))values.push_back(x);}float v=combine(values,options);output[first+j]=std::isfinite(v)?float(p.low+span*v):0;}
             });
             if(progress)progress(first+count,pixelCount,L"统计合成");
         }
-    }else{Concurrency::parallel_for(size_t(0),pixelCount,[&](size_t i){float v=accumulators[i].finish(options.mode);output[i]=std::isfinite(v)?float(p.low+span*v):0;});}
+    }else{parallelFor(size_t(0),pixelCount,[&](size_t i){float v=accumulators[i].finish(options.mode);output[i]=std::isfinite(v)?float(p.low+span*v):0;});}
     result.image.updateLuminance();checkCancel(cancel);return result;
 }
 RGB renderStack(const StackResult& result,const Settings& settings,bool preview){
@@ -165,8 +173,9 @@ RGB renderStack(const StackResult& result,const Settings& settings,bool preview)
 fs::path exportStack(const StackResult& result,const Settings& settings,const fs::path& folder,Progress progress,const std::atomic_bool* cancel){
     if(result.sources.empty()||result.image.empty())throw std::runtime_error("Generate a stack before exporting");checkCancel(cancel);
     auto base=fs::weakly_canonical(fs::absolute(folder));for(auto& source:result.sources){auto parent=fs::canonical(source.path.parent_path());if(base==parent||(fs::exists(base)&&fs::equivalent(base,parent)))throw std::runtime_error("Stack output must be different from the source folder");if(fs::file_size(source.path)!=source.bytes||fs::last_write_time(source.path).time_since_epoch().count()!=source.writeTicks)throw std::runtime_error("Stack input changed; regenerate the composite");}
-    fs::create_directories(base);SYSTEMTIME now;GetLocalTime(&now);wchar_t stamp[80];swprintf_s(stamp,L"SolarStack_%04u%02u%02u_%02u%02u%02u_%03u",now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds);
-    auto run=base/stamp;for(int i=1;!fs::create_directory(run);++i)run=base/(std::wstring(stamp)+L"_"+std::to_wstring(i));
+    fs::create_directories(base);
+    const auto stamp=L"SolarStack_"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz").toStdWString();
+    auto run=base/stamp;for(int i=1;!fs::create_directory(run);++i)run=base/(stamp+L"_"+std::to_wstring(i));
     std::ofstream manifest(run/L"stack.json",std::ios::binary);if(!manifest)throw std::runtime_error("Cannot create stack manifest");
     auto writeManifest=[&](bool complete,const std::string& error){manifest.seekp(0);manifest<<std::setprecision(17)<<"{\n\"application\":\"SolarTimeLab Native 1.4\",\n\"complete\":"<<(complete?"true":"false")<<",\n\"mode\":"<<jsonString(stackModeName(result.options.mode))<<",\n\"alignment\":"<<int(result.options.alignment)<<",\n\"normalize_brightness\":"<<(result.options.normalizeBrightness?"true":"false")<<",\n\"percentile\":"<<result.options.percentile<<",\n\"trim_percent\":"<<result.options.trimPercent<<",\n\"sigma\":"<<result.options.sigma<<",\n\"trail_threshold\":"<<result.options.trailThreshold<<",\n\"width\":"<<result.image.w<<",\n\"height\":"<<result.image.h<<",\n\"reference\":"<<jsonString(utf8(result.referencePath.wstring()))<<",\n\"stf_export\":"<<(settings.stfEnabled&&settings.stfExport?"true":"false")<<",\n\"north_up\":"<<(settings.northCalibrated&&settings.northUp?"true":"false")<<",\n\"error\":"<<jsonString(error)<<",\n\"frames\":[";
         for(size_t i=0;i<result.sources.size();++i){auto& f=result.sources[i];if(i)manifest<<',';manifest<<"\n{\"index\":"<<f.index+1<<",\"path\":"<<jsonString(utf8(f.path.wstring()))<<",\"bytes\":"<<f.bytes<<",\"write_ticks\":"<<f.writeTicks<<",\"gain\":"<<f.gain<<",\"transform\":["<<f.transform.a<<','<<f.transform.b<<','<<f.transform.c<<','<<f.transform.d<<','<<f.transform.tx<<','<<f.transform.ty<<"]}";}manifest<<"\n]}\n";manifest.flush();};

@@ -1,5 +1,5 @@
 #include "solar.hpp"
-#include <windows.h>
+#include <QCoreApplication>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -16,10 +16,11 @@ static Image synthetic(){
 }
 static double mae(const Image& a,const Image& b){double sum=0;for(size_t i=0;i<a.p.size();++i)sum+=std::abs(a.p[i]-b.p[i]);return sum/a.p.size();}
 int main(int argc,char** argv){
+    QCoreApplication application(argc,argv);
     const auto temp=fs::temp_directory_path();
-    const auto prefix=L"太阳 Native 测试_"+std::to_wstring(GetCurrentProcessId());
+    const auto prefix=L"太阳 Native 测试_"+std::to_wstring(QCoreApplication::applicationPid());
     fs::path root=temp/prefix;
-    // A previous run may have left a directory for this recycled Windows PID.
+    // A previous run may have left a directory for this recycled PID.
     for(unsigned suffix=1;!fs::create_directory(root);++suffix)
         root=temp/(prefix+L"_"+std::to_wstring(suffix));
     int passed=0,failed=0;

@@ -1,3 +1,6 @@
+#ifndef _WIN32
+#include "cli_arguments.h"
+#endif
 #include "core.h"
 #include <fstream>
 #include <iostream>
@@ -6,7 +9,7 @@
 #include <cstring>
 #include <chrono>
 using namespace sms;
-int wmain(int argc,wchar_t** argv){try{
+static int run(int argc,wchar_t** argv){try{
     fs::path out=argc>1?fs::path(argv[1]):fs::path("test-output")/("grid-precision-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));int count=argc>2?std::stoi(argv[2]):50000;fs::create_directories(out);
     auto path=out/L"constant_rgb.ser";std::vector<uint8_t> header(178);std::memcpy(header.data(),"LUCAM-RECORDER",14);auto put=[&](int offset,uint32_t value){for(int i=0;i<4;++i)header[offset+i]=uint8_t(value>>(8*i));};put(18,100);put(26,16);put(30,12);put(34,16);put(38,1);
     {std::ofstream f(path,std::ios::binary);f.write(reinterpret_cast<char*>(header.data()),header.size());for(int i=0;i<16*12;++i)for(float v:{.23f,.51f,.73f}){uint16_t q=uint16_t(std::round(v*65535));f.put(char(q));f.put(char(q>>8));}}
@@ -18,3 +21,11 @@ int wmain(int argc,wchar_t** argv){try{
     std::cout<<std::setprecision(17)<<"{\"frames\":"<<count<<",\"maximum_constant_field_error\":"<<error<<",\"period3_peak_to_peak\":"<<phaseError<<",\"stack_seconds\":"<<r.seconds<<"}\n";
     if(error>2e-7||phaseError>2e-7)throw std::runtime_error("Large-stack accumulation introduced a phase-dependent error into a constant RGB field");return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}
+
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv){
+    return run(argc,argv);
+}
+#else
+int main(int argc,char** argv){return pp::runWithWideArguments(argc,argv,run);}
+#endif

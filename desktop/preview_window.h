@@ -10,6 +10,7 @@
 #include <QTimer>
 #include <functional>
 #include <memory>
+#include <optional>
 class ImageView;
 class ContainerRun;
 class PreviewClient;
@@ -29,6 +30,7 @@ public:
     explicit PreviewWindow(PreviewClient* service=nullptr);
     ~PreviewWindow() override;
     void request(const QString& path,const Tool* tool,const QVariantMap& params,QWidget* source,bool debounce,int sequenceFrame=-1);
+    void requestSequenceFrame(const QString& path,int colorOverride,QWidget* source,int initialFrame=-1);
     void requestJob(const QString& path,const QVector<ProcessStep>& steps,QWidget* source,bool debounce,bool alignment=false);
     void requestAlignmentPoints(const QString& path,const ProcessStep& step,QWidget* source,
                                 std::function<QString(const QVector<QRect>*)> save);
@@ -41,6 +43,7 @@ public:
     std::function<void(int,int)> moveStep;
     std::function<void(int)> removeStep;
     std::function<void()> dismissed;
+    std::function<void(int)> sequenceFrameShown;
     std::function<QString(const QString&)> assetName;
     std::function<void(const QString&,QRect,QWidget*)> cropRequested;
     void editPoints(QWidget* source,const QVector<QRect>& boxes,std::function<void(QPoint,Qt::MouseButton)> picked);
@@ -49,13 +52,15 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override;
 private:
+    void requestPreview(const QString& path,const Tool* tool,const QVariantMap& params,QWidget* source,bool debounce,
+                        int sequenceFrame,std::optional<int> sequenceColor);
     void startPending();
     void startJob();
     void clearJob();
     void presentJob(const Tool&,const QString& output,const QByteArray& reply);
     void selectJobOutput(int row);
     void presentText(const QString& text);
-    void presentMedia(const QString& path,int frame,std::shared_ptr<QTemporaryDir> lease={});
+    void presentMedia(const QString& path,int frame,std::shared_ptr<QTemporaryDir> lease={},std::optional<int> sequenceColor={});
     void updateComparison();
     void rerender();
     void resetAlignment();

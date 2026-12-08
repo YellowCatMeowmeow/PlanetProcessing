@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "native_paths.h"
 #include "workspace_state.h"
 #include "process_job.h"
 #include "workspace_support.h"
@@ -95,13 +96,28 @@ QString stackFramesSummary(const QString& result,bool globallyRanked){
 }
 QString drizzleSummary(const QString& result){
     if(result.isEmpty())return {};
-    const auto drizzle=stackReport(result)["drizzle"].toObject();
+    const auto report=stackReport(result);
+    const auto drizzle=report["drizzle"].toObject();
     if(drizzle.isEmpty())return {};
-    return QString("\n%1 = %2%3 · 相位权重 CV %4")
+    const auto mode=drizzle["raw_bayer"].toBool()?"Bayer Drizzle":report["channels"].toInt()==1?"单通道 Drizzle":"RGB Drizzle";
+    auto summary=QString("\n%1 · %2 = %3 · 相位权重 CV %4")
+        .arg(mode)
         .arg(drizzle["kernel"]=="gaussian"?"高斯 σ":"方形 pixfrac")
         .arg(drizzle["parameter"].toDouble(),0,'f',2)
-        .arg(drizzle["raw_bayer"].toBool()?" · 原始 Bayer":"")
         .arg(drizzle["phase_weight_cv"].toDouble(),0,'f',2);
+    const auto alignment=report["cfa_rgb_alignment"].toObject();
+    if(alignment.isEmpty())return summary;
+    QStringList corrected;
+    for(const auto* channel:{"R","B"}){
+        const auto measure=alignment[channel].toObject();
+        const auto scale=measure["scale_relative_to_green"].toDouble(1);
+        const auto x=measure["offset_x"].toDouble(),y=measure["offset_y"].toDouble();
+        if(scale!=1||x!=0||y!=0)
+            corrected<<QString("%1 %2×  (%3, %4) px").arg(channel).arg(scale,0,'f',5).arg(x,0,'f',2).arg(y,0,'f',2);
+    }
+    summary+="\n"+(corrected.isEmpty()?QString("Bayer 色差校正 · 保留原始通道几何"):
+        QString("相对 G 的色差测量 · ")+corrected.join("  ·  "));
+    return summary;
 }
 namespace {
 QString resultTime(const QString& path,const QJsonObject& report){
@@ -179,7 +195,7 @@ void Workspace::compareStackResults(const QString& left,const QString& right){
             job->deleteLater();
         });
         connect(job,&QProcess::errorOccurred,pane,[job,status](QProcess::ProcessError error){if(error==QProcess::FailedToStart){status->setText(job->errorString());job->deleteLater();}});
-        job->start(executable("pp_image"),{"preview",path,target,"native","1"});
+        job->start(pp::workerPath("pp_image"),{"preview",path,target,"native","1"});
     }
     auto syncing=std::make_shared<bool>(false);
     for(int i=0;i<2;++i){

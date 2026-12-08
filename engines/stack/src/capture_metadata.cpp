@@ -1,7 +1,7 @@
 #include "capture_metadata.h"
-#include <windows.h>
-#include <roapi.h>
-#include <winrt/Windows.Data.Json.h>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStringDecoder>
 #include <cwctype>
 #include <fstream>
 #include <iomanip>
@@ -17,17 +17,14 @@ std::wstring trim(std::wstring text){
 std::wstring decode(std::string bytes){
     if(bytes.starts_with("\xef\xbb\xbf"))bytes.erase(0,3);
     if(bytes.starts_with("\xff\xfe")&&bytes.size()%2==0){
-        std::wstring text;
-        for(size_t i=2;i<bytes.size();i+=2)
-            text.push_back(wchar_t(uint8_t(bytes[i])|(uint16_t(uint8_t(bytes[i+1]))<<8)));
-        return text;
+        QStringDecoder decoder(QStringDecoder::Utf16LE, QStringDecoder::Flag::Stateless);
+        const QString text=decoder(QByteArrayView(bytes.data()+2,qsizetype(bytes.size()-2)));
+        return text.toStdWString();
     }
-    if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),int(bytes.size()),nullptr,0))
-        return wide(bytes);
-    int size=MultiByteToWideChar(CP_ACP,0,bytes.data(),int(bytes.size()),nullptr,0);
-    std::wstring text(size,L'\0');
-    MultiByteToWideChar(CP_ACP,0,bytes.data(),int(bytes.size()),text.data(),size);
-    return text;
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
+    const QByteArrayView input(bytes.data(),qsizetype(bytes.size()));
+    const QString text=decoder(input);
+    return (decoder.hasError()?QString::fromLocal8Bit(input):text).toStdWString();
 }
 std::optional<double> leadingNumber(const std::wstring& text){
     wchar_t* end=nullptr;
@@ -39,37 +36,23 @@ int dimension(double value){return value>=1&&value<=100000&&std::floor(value)==v
 uint32_t frameCount(double value){return value>=1&&value<=UINT32_MAX&&std::floor(value)==value?uint32_t(value):0;}
 
 bool readJson(const std::wstring& text,CaptureMetadata& data){
-    using namespace winrt::Windows::Data::Json;
-    // Keep a single apartment alive across repeated sidecar and WIC calls on
-    // this thread. Tearing it down between clips invalidates WinRT factory caches.
-    struct Apartment {
-        HRESULT status=RoInitialize(RO_INIT_MULTITHREADED);
-        ~Apartment(){if(SUCCEEDED(status))RoUninitialize();}
+    const auto document=QJsonDocument::fromJson(QString::fromStdWString(text).toUtf8());
+    if(!document.isObject())return false;
+    const auto object=document.object();
+    auto string=[&](const char* key){return object.value(QLatin1String(key)).toString().toStdWString();};
+    auto number=[&](const char* key)->std::optional<double>{
+        const auto value=object.value(QLatin1String(key));
+        if(value.isDouble()&&std::isfinite(value.toDouble()))return value.toDouble();
+        return {};
     };
-    thread_local Apartment apartment;
-    if(FAILED(apartment.status)&&apartment.status!=RPC_E_CHANGED_MODE)return false;
-    try{
-        JsonObject object{nullptr};
-        if(!JsonObject::TryParse(winrt::hstring(text),object))return false;
-        auto string=[&](const wchar_t* key){
-            auto value=object.GetNamedValue(key,nullptr);
-            return value&&value.ValueType()==JsonValueType::String?std::wstring(value.GetString()):std::wstring{};
-        };
-        auto number=[&](const wchar_t* key)->std::optional<double>{
-            auto value=object.GetNamedValue(key,nullptr);
-            if(value&&value.ValueType()==JsonValueType::Number&&std::isfinite(value.GetNumber()))
-                return value.GetNumber();
-            return {};
-        };
-        data.target=string(L"target");data.camera=string(L"camera");data.filter=string(L"filter");
-        data.start=string(L"startedUtc");data.end=string(L"endedUtc");
-        data.fps=number(L"requestedFps");data.gain=number(L"gain");
-        data.scale=number(L"scientificImageScaleArcsecondsPerPixel");
-        if(auto exposure=number(L"exposureMicroseconds"))data.exposureMs=*exposure/1000;
-        data.width=dimension(number(L"width").value_or(0));
-        data.height=dimension(number(L"height").value_or(0));
-        data.frames=frameCount(number(L"recordedFrames").value_or(0));
-    }catch(const winrt::hresult_error&){return false;}
+    data.target=string("target");data.camera=string("camera");data.filter=string("filter");
+    data.start=string("startedUtc");data.end=string("endedUtc");
+    data.fps=number("requestedFps");data.gain=number("gain");
+    data.scale=number("scientificImageScaleArcsecondsPerPixel");
+    if(auto exposure=number("exposureMicroseconds"))data.exposureMs=*exposure/1000;
+    data.width=dimension(number("width").value_or(0));
+    data.height=dimension(number("height").value_or(0));
+    data.frames=frameCount(number("recordedFrames").value_or(0));
     return true;
 }
 void readText(const std::wstring& text,CaptureMetadata& data){

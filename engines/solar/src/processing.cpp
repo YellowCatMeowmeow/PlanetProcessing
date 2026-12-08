@@ -1,6 +1,6 @@
 #include "solar.hpp"
 #include "fourier.hpp"
-#include <ppl.h>
+#include "parallel.h"
 #include <complex>
 #include <numeric>
 #include <numbers>
@@ -8,9 +8,9 @@
 namespace solar {
 static Image box(const Image& in,int r){
     if(r<1)return in;Image temp(in.w,in.h),out(in.w,in.h);float div=1.f/(2*r+1);
-    Concurrency::parallel_for(0,in.h,[&](int y){double sum=0;for(int k=-r;k<=r;++k)sum+=in.at(std::clamp(k,0,in.w-1),y);
+    parallelFor(0,in.h,[&](int y){double sum=0;for(int k=-r;k<=r;++k)sum+=in.at(std::clamp(k,0,in.w-1),y);
         for(int x=0;x<in.w;++x){temp.at(x,y)=float(sum*div);sum+=in.at(std::clamp(x+r+1,0,in.w-1),y)-in.at(std::clamp(x-r,0,in.w-1),y);}});
-    Concurrency::parallel_for(0,in.w,[&](int x){double sum=0;for(int k=-r;k<=r;++k)sum+=temp.at(x,std::clamp(k,0,in.h-1));
+    parallelFor(0,in.w,[&](int x){double sum=0;for(int k=-r;k<=r;++k)sum+=temp.at(x,std::clamp(k,0,in.h-1));
         for(int y=0;y<in.h;++y){out.at(x,y)=float(sum*div);sum+=temp.at(x,std::clamp(y+r+1,0,in.h-1))-temp.at(x,std::clamp(y-r,0,in.h-1));}});return out;
 }
 Image blur(const Image& in,double sigma){
@@ -22,8 +22,8 @@ Image blur(const Image& in,double sigma){
     int radius=std::max(1,int(std::ceil(sigma*3)));std::vector<float> kernel(2*radius+1);double sum=0;
     for(int i=-radius;i<=radius;++i){kernel[i+radius]=float(std::exp(-i*i/(2*sigma*sigma)));sum+=kernel[i+radius];}for(auto& k:kernel)k/=float(sum);
     Image temp(in.w,in.h),out(in.w,in.h);
-    Concurrency::parallel_for(0,in.h,[&](int y){for(int x=0;x<in.w;++x){float v=0;for(int k=-radius;k<=radius;++k)v+=in.at(std::clamp(x+k,0,in.w-1),y)*kernel[k+radius];temp.at(x,y)=v;}});
-    Concurrency::parallel_for(0,in.h,[&](int y){for(int x=0;x<in.w;++x){float v=0;for(int k=-radius;k<=radius;++k)v+=temp.at(x,std::clamp(y+k,0,in.h-1))*kernel[k+radius];out.at(x,y)=v;}});return out;
+    parallelFor(0,in.h,[&](int y){for(int x=0;x<in.w;++x){float v=0;for(int k=-radius;k<=radius;++k)v+=in.at(std::clamp(x+k,0,in.w-1),y)*kernel[k+radius];temp.at(x,y)=v;}});
+    parallelFor(0,in.h,[&](int y){for(int x=0;x<in.w;++x){float v=0;for(int k=-radius;k<=radius;++k)v+=temp.at(x,std::clamp(y+k,0,in.h-1))*kernel[k+radius];out.at(x,y)=v;}});return out;
 }
 static double percentile(std::vector<float> values,double p){
     if(values.empty())return 0;size_t i=size_t(std::clamp(p/100.,0.,1.)*(values.size()-1));std::nth_element(values.begin(),values.begin()+i,values.end());return values[i];
@@ -80,7 +80,7 @@ static void fft(std::vector<Complex>& a,bool inverse){
 void fft2(std::vector<Complex>& a,int w,int h,bool inverse,bool parallel){
     auto row=[&](int y){std::vector<Complex> line(w);std::copy_n(a.begin()+size_t(y)*w,w,line.begin());fft(line,inverse);std::copy(line.begin(),line.end(),a.begin()+size_t(y)*w);};
     auto column=[&](int x){std::vector<Complex> line(h);for(int y=0;y<h;++y)line[y]=a[size_t(y)*w+x];fft(line,inverse);for(int y=0;y<h;++y)a[size_t(y)*w+x]=line[y];};
-    if(parallel){Concurrency::parallel_for(0,h,row);Concurrency::parallel_for(0,w,column);}
+    if(parallel){parallelFor(0,h,row);parallelFor(0,w,column);}
     else{for(int y=0;y<h;++y)row(y);for(int x=0;x<w;++x)column(x);}
 }
 Shift phaseShift(const Image& reference,const Image& source){
@@ -119,7 +119,7 @@ Image correctCloud(const Image& in,const Image& ref,const Profile& p,double amou
     double sigma=std::max(3.,r*scale);mask=blur(mask,sigma);ratio=blur(ratio,sigma);Image field(a.w,a.h);std::vector<float> central;
     for(size_t i=0;i<field.p.size();++i)field.p[i]=ratio.p[i]/std::max(.001f,mask.p[i]);
     for(int y=0;y<a.h;++y)for(int x=0;x<a.w;++x)if(std::hypot(x-cx,y-cy)<r*.7)central.push_back(field.at(x,y));double offset=percentile(central,50);
-    Image out=in;Concurrency::parallel_for(0,in.h,[&](int y){for(int x=0;x<in.w;++x){double dist=std::hypot(x-p.disk.x,y-p.disk.y)/p.disk.r;double feather=std::clamp((.98-dist)/.16,0.,1.);feather=feather*feather*(3-2*feather);
+    Image out=in;parallelFor(0,in.h,[&](int y){for(int x=0;x<in.w;++x){double dist=std::hypot(x-p.disk.x,y-p.disk.y)/p.disk.r;double feather=std::clamp((.98-dist)/.16,0.,1.);feather=feather*feather*(3-2*feather);
         double logGain=std::clamp(double(sample(field,std::min(x/sx,double(field.w-1)),std::min(y/sy,double(field.h-1))))-offset,-.65,.65);float gain=float(std::exp(-logGain*amount*feather));out.at(x,y)*=gain;
         if(out.color())for(int c=0;c<3;++c)out.rgb[(size_t(y)*out.w+x)*3+c]*=gain;
     }});return out;
@@ -129,11 +129,11 @@ RGB process(const Image& in,const Image& reference,const Profile& p,const Settin
     if(settings.palette==Palette::Original&&work.color()){chroma.w=work.w;chroma.h=work.h;chroma.p=work.p;chroma.rgb=std::move(work.rgb);}else work.rgb.clear();
     work=correctCloud(work,reference,p,settings.cloud,settings.cloudScale);
     double multiplier=(1-settings.match)+std::clamp(gain,.35,2.85)*settings.match,span=std::max(1e-8,p.high-p.low),exposure=std::exp2(settings.exposure);
-    Concurrency::parallel_for(size_t(0),work.p.size(),[&](size_t i){double v=std::clamp((work.p[i]*multiplier-p.low)/span,0.,1.);work.p[i]=float(std::clamp((v*exposure-.5)*settings.contrast+.5,0.,1.));});
+    parallelFor(size_t(0),work.p.size(),[&](size_t i){double v=std::clamp((work.p[i]*multiplier-p.low)/span,0.,1.);work.p[i]=float(std::clamp((v*exposure-.5)*settings.contrast+.5,0.,1.));});
     if(settings.denoise>.001){Image filtered(work.w,work.h);double range=.025+settings.denoise*.10;
-        Concurrency::parallel_for(0,work.h,[&](int y){for(int x=0;x<work.w;++x){double sum=0,weight=0,centre=work.at(x,y);for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){double v=work.at(std::clamp(x+dx,0,work.w-1),std::clamp(y+dy,0,work.h-1)),d=v-centre,k=std::exp(-(dx*dx+dy*dy)/8.-d*d/(2*range*range));sum+=v*k;weight+=k;}filtered.at(x,y)=float(centre*(1-settings.denoise)+sum/weight*settings.denoise);}});work=std::move(filtered);}
+        parallelFor(0,work.h,[&](int y){for(int x=0;x<work.w;++x){double sum=0,weight=0,centre=work.at(x,y);for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){double v=work.at(std::clamp(x+dx,0,work.w-1),std::clamp(y+dy,0,work.h-1)),d=v-centre,k=std::exp(-(dx*dx+dy*dy)/8.-d*d/(2*range*range));sum+=v*k;weight+=k;}filtered.at(x,y)=float(centre*(1-settings.denoise)+sum/weight*settings.denoise);}});work=std::move(filtered);}
     if(settings.localContrast>.001){Image low=blur(work,24);for(size_t i=0;i<work.p.size();++i)work.p[i]=float(std::clamp(work.p[i]+settings.localContrast*.6*(work.p[i]-low.p[i]),0.,1.));}
-    if(settings.prominence>.001&&p.disk.valid){Concurrency::parallel_for(0,work.h,[&](int y){for(int x=0;x<work.w;++x){double f=std::clamp((std::hypot(x-p.disk.x,y-p.disk.y)/p.disk.r-.94)/.1,0.,1.);f=f*f*(3-2*f);work.at(x,y)*=float(1+settings.prominence*f);}});}
+    if(settings.prominence>.001&&p.disk.valid){parallelFor(0,work.h,[&](int y){for(int x=0;x<work.w;++x){double f=std::clamp((std::hypot(x-p.disk.x,y-p.disk.y)/p.disk.r-.94)/.1,0.,1.);f=f*f*(3-2*f);work.at(x,y)*=float(1+settings.prominence*f);}});}
     work=enhance(work,settings);
     if(settings.northUp&&settings.northCalibrated){Disk center=p.disk.valid?p.disk:Disk{(work.w-1)/2.,(work.h-1)/2.,0,true};auto north=northTransform(center,settings.northAngle,settings.solarMirror);work=warp(work,work.w,work.h,north);if(chroma.color())chroma=warp(chroma,work.w,work.h,north);}
     std::vector<std::array<uint16_t,3>> lut(65536);auto curve=settings.curve;std::sort(curve.begin(),curve.end());
@@ -144,7 +144,7 @@ RGB process(const Image& in,const Image& reference,const Profile& p,const Settin
         double gray=.2126*r+.7152*g+.0722*b;lut[i]={uint16_t(std::clamp(gray+(r-gray)*settings.saturation,0.,1.)*65535+.5),uint16_t(std::clamp(gray+(g-gray)*settings.saturation,0.,1.)*65535+.5),uint16_t(std::clamp(gray+(b-gray)*settings.saturation,0.,1.)*65535+.5)};
     }
     RGB out{work.w,work.h,std::vector<uint16_t>(work.p.size()*3)};
-    Concurrency::parallel_for(size_t(0),work.p.size(),[&](size_t i){auto color=lut[size_t(std::clamp(work.p[i],0.f,1.f)*65535.f+.5f)];
+    parallelFor(size_t(0),work.p.size(),[&](size_t i){auto color=lut[size_t(std::clamp(work.p[i],0.f,1.f)*65535.f+.5f)];
         if(chroma.color()&&chroma.p[i]>1e-10f){
             // Process luminance once, then scale RGB together into gamut.
             // A stretched solar disk must retain its source hue even at white.

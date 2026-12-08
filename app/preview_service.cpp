@@ -21,7 +21,11 @@
 #include <mutex>
 #include <thread>
 #include <fcntl.h>
+#ifdef _WIN32
 #include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 std::vector<PreviewStep> parsePreviewSteps(const QJsonArray& array) {
     std::vector<PreviewStep> steps;
@@ -100,7 +104,7 @@ QJsonArray fileStamp(const QString& path) {
     std::error_code error;
     const auto mtime=sms::fs::last_write_time(path.toStdWString(),error);
     return {file.absoluteFilePath(),file.exists(),file.size(),
-            error?QString():QString::number(mtime.time_since_epoch().count())};
+            error?QString():QString::number(qlonglong(mtime.time_since_epoch().count()))};
 }
 
 QJsonArray coordinates(const sms::Rect& rect) {
@@ -139,6 +143,8 @@ struct SourceFrame {
     PreviewState state;
     qint64 frames=1;
     int sourceChannels=0;
+    int sourceColor=-1;
+    int sourceBits=0;
     bool hasFrameUtc=false;
 };
 
@@ -150,6 +156,8 @@ SourceFrame decode(SourceReference& source) {
         auto& reader=*source.reader;
         result.frames=reader.info.frames;
         result.sourceChannels=reader.info.channels();
+        result.sourceColor=reader.info.color;
+        result.sourceBits=reader.info.bits;
         result.hasFrameUtc=reader.info.hasTimestamps;
         if(!source.imagePath.isEmpty()){
             auto& image=result.state.image;
@@ -453,7 +461,8 @@ public:
         if(!output.open(QIODevice::WriteOnly)||!bitmap.save(&output,"BMP"))throw std::runtime_error("Cannot encode preview");
         const auto& obs=state->observation;
         QJsonObject result{{"width",image.w},{"height",image.h},{"channels",image.c},{"frames",input->frames},
-            {"source_channels",input->sourceChannels},{"has_frame_utc",input->hasFrameUtc},
+            {"source_channels",input->sourceChannels},{"source_color",input->sourceColor},{"source_bits",input->sourceBits},
+            {"has_frame_utc",input->hasFrameUtc},
             {"frame",qint64(source.frame)},{"preview_width",size.width()},{"preview_height",size.height()},
             {"full_width",fullSize.width()},{"full_height",fullSize.height()},
             {"source_cache_hit",hit},{"reused_steps",reused},{"format","bmp"},
@@ -478,6 +487,7 @@ QByteArray requestKey(const QJsonValue& id) {
 std::unique_ptr<FILE,decltype(&std::fclose)> protocolOutput() {
     std::cout.flush();
     std::fflush(stdout);
+#ifdef _WIN32
     const int pipe=_dup(_fileno(stdout));
     if(pipe<0)throw std::runtime_error("Cannot open preview response pipe");
     auto* stream=_fdopen(pipe,"wb");
@@ -488,6 +498,18 @@ std::unique_ptr<FILE,decltype(&std::fclose)> protocolOutput() {
     std::unique_ptr<FILE,decltype(&std::fclose)> result(stream,std::fclose);
     if(_dup2(_fileno(stderr),_fileno(stdout))!=0||_setmode(_fileno(stdin),_O_BINARY)<0)
         throw std::runtime_error("Cannot configure preview pipes");
+#else
+    const int pipe=fcntl(STDOUT_FILENO,F_DUPFD_CLOEXEC,3);
+    if(pipe<0)throw std::runtime_error("Cannot open preview response pipe");
+    auto* stream=fdopen(pipe,"wb");
+    if(!stream){
+        close(pipe);
+        throw std::runtime_error("Cannot open preview response pipe");
+    }
+    std::unique_ptr<FILE,decltype(&std::fclose)> result(stream,std::fclose);
+    if(dup2(STDERR_FILENO,STDOUT_FILENO)<0)
+        throw std::runtime_error("Cannot configure preview pipes");
+#endif
     return result;
 }
 

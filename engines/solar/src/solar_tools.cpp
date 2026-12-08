@@ -1,6 +1,13 @@
 #include "solar.hpp"
+#include "native_paths.h"
+#include <QSaveFile>
+#include <QUrl>
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include <curl/curl.h>
+#endif
 #include <chrono>
 #include <fstream>
 #include <iomanip>
@@ -77,6 +84,7 @@ SolarEphemeris solarEphemeris(int64_t utc){
     result.l0Degrees=std::fmod(deg(std::atan2(-std::sin(fromNode)*std::cos(inclination),-std::cos(fromNode)))-(jd-2398220.)*360/25.38,360.);if(result.l0Degrees<0)result.l0Degrees+=360;return result;
 }
 namespace {
+#ifdef _WIN32
 struct Internet {HINTERNET h=nullptr;~Internet(){if(h)WinHttpCloseHandle(h);}operator HINTERNET()const{return h;}};
 std::string get(const std::wstring& path,size_t limit,const std::atomic_bool* cancel){
     checkCancel(cancel);Internet session{WinHttpOpen(L"SolarTimeLab/1.2",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0)};
@@ -89,14 +97,75 @@ std::string get(const std::wstring& path,size_t limit,const std::atomic_bool* ca
     if(status!=200)throw std::runtime_error("GONG server returned HTTP "+std::to_string(status));
     std::string data;for(;;){checkCancel(cancel);char block[32768];DWORD read=0;if(!WinHttpReadData(request,block,sizeof(block),&read))throw std::runtime_error("GONG download interrupted");if(!read)break;if(data.size()+read>limit)throw std::runtime_error("GONG response exceeds size limit");data.append(block,read);}return data;
 }
+#else
+std::string get(const std::wstring& path,size_t limit,const std::atomic_bool* cancel) {
+    checkCancel(cancel);
+    static const auto curlReady=curl_global_init(CURL_GLOBAL_DEFAULT);
+    if(curlReady!=CURLE_OK)throw std::runtime_error("Cannot initialize HTTPS");
+    std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> request(curl_easy_init(),&curl_easy_cleanup);
+    if(!request)throw std::runtime_error("Cannot create HTTPS request");
+
+    struct Response {
+        std::string body;
+        size_t limit;
+        bool overflow=false;
+        static size_t append(char* bytes,size_t size,size_t count,void* target) noexcept {
+            auto& response=*static_cast<Response*>(target);
+            if(size&&count>(response.limit-response.body.size())/size){
+                response.overflow=true;
+                return 0;
+            }
+            try {
+                response.body.append(bytes,size*count);
+                return size*count;
+            } catch(...) {
+                return 0;
+            }
+        }
+        static int progress(void* context,curl_off_t,curl_off_t,curl_off_t,curl_off_t) noexcept {
+            const auto* cancelled=static_cast<const std::atomic_bool*>(context);
+            return cancelled&&cancelled->load()?1:0;
+        }
+    } response{{},limit};
+
+    const auto url=QUrl("https://api.helioviewer.org"+QString::fromStdWString(path)).toEncoded();
+    auto* handle=request.get();
+    curl_easy_setopt(handle,CURLOPT_URL,url.constData());
+    curl_easy_setopt(handle,CURLOPT_USERAGENT,"SolarTimeLab/1.2");
+    curl_easy_setopt(handle,CURLOPT_NOSIGNAL,1L);
+    curl_easy_setopt(handle,CURLOPT_CONNECTTIMEOUT,8L);
+    curl_easy_setopt(handle,CURLOPT_TIMEOUT,30L);
+    curl_easy_setopt(handle,CURLOPT_FOLLOWLOCATION,1L);
+    curl_easy_setopt(handle,CURLOPT_MAXREDIRS,4L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(handle,CURLOPT_REDIR_PROTOCOLS_STR,"https");
+#else
+    curl_easy_setopt(handle,CURLOPT_REDIR_PROTOCOLS,long(CURLPROTO_HTTPS));
+#endif
+    curl_easy_setopt(handle,CURLOPT_WRITEFUNCTION,&Response::append);
+    curl_easy_setopt(handle,CURLOPT_WRITEDATA,&response);
+    curl_easy_setopt(handle,CURLOPT_NOPROGRESS,0L);
+    curl_easy_setopt(handle,CURLOPT_XFERINFOFUNCTION,&Response::progress);
+    curl_easy_setopt(handle,CURLOPT_XFERINFODATA,const_cast<std::atomic_bool*>(cancel));
+    const auto result=curl_easy_perform(handle);
+    checkCancel(cancel);
+    if(response.overflow)throw std::runtime_error("GONG response exceeds size limit");
+    if(result!=CURLE_OK)throw std::runtime_error(std::string("GONG HTTPS request failed: ")+curl_easy_strerror(result));
+    long status=0;
+    curl_easy_getinfo(handle,CURLINFO_RESPONSE_CODE,&status);
+    if(status!=200)throw std::runtime_error("GONG server returned HTTP "+std::to_string(status));
+    return std::move(response.body);
+}
+#endif
 std::string field(const std::string& json,const char* key){
     std::regex expression(std::string("\"")+key+R"json("\s*:\s*(?:"([^"\\]*)"|([-+0-9.eE]+)))json");std::smatch m;
     if(!std::regex_search(json,m,expression))return {};return m[1].matched?m[1].str():m[2].str();
 }
 double number(const std::string& json,const char* key,double fallback){auto s=field(json,key);if(s.empty())return fallback;double v=std::stod(s);return std::isfinite(v)?v:fallback;}
 void commit(const fs::path& path,const std::string& bytes){
-    auto temp=path;temp+=L".part";std::ofstream out(temp,std::ios::binary|std::ios::trunc);out.write(bytes.data(),std::streamsize(bytes.size()));out.close();if(!out)throw std::runtime_error("Cannot save GONG cache");
-    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Cannot finish GONG cache");
+    QSaveFile file(pp::fileName(path));
+    if(!file.open(QIODevice::WriteOnly)||file.write(bytes.data(),qint64(bytes.size()))!=qint64(bytes.size())||!file.commit())
+        throw std::runtime_error("Cannot save GONG cache");
 }
 }
 GongReference fetchGong(const std::string& utc,const fs::path& cache,Progress progress,const std::atomic_bool* cancel){

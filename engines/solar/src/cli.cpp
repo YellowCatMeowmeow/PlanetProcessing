@@ -1,7 +1,12 @@
 #include "solar.hpp"
 #include "work_progress.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include "cli_arguments.h"
+#include <sys/resource.h>
+#endif
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -10,8 +15,16 @@
 using namespace solar;
 using Clock=std::chrono::steady_clock;
 static double seconds(Clock::time_point start){return std::chrono::duration<double>(Clock::now()-start).count();}
-int wmain(int argc,wchar_t** argv){
-    SetConsoleOutputCP(CP_UTF8);
+static double peakWorkingSetMB(){
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS memory{};
+    return GetProcessMemoryInfo(GetCurrentProcess(),&memory,sizeof(memory))?memory.PeakWorkingSetSize/1048576.:0;
+#else
+    rusage memory{};
+    return getrusage(RUSAGE_SELF,&memory)==0?memory.ru_maxrss/1048576.:0;
+#endif
+}
+static int run(int argc,wchar_t** argv){
     try{
         fs::path input,output,report,project,gongCache=L"data/gong";std::string gongUTC;bool stfAuto=false;std::optional<OrientationResult> orientation;Settings settings;int limit=0,stride=1,width=0;double fps=15;size_t reference=0;double threshold=-1;bool benchmark=false,explicitReference=false;ExportFormat format=ExportFormat::Tiff16;
         bool doStack=false;StackOptions stackOptions;size_t stackFirst=1,stackLast=0,stackStep=1,stackCount=0;std::vector<size_t> stackIndices;
@@ -81,7 +94,7 @@ int wmain(int argc,wchar_t** argv){
         if(doStack){
             if(stackIndices.empty()){if(!stackFirst)throw std::runtime_error("Stack first frame is 1-based");stackIndices=stackCount?stackFrameCount(seq.frames.size(),stackFirst-1,stackLast?stackLast-1:seq.frames.size()-1,stackCount):stackFrameRange(seq.frames.size(),stackFirst-1,stackLast?stackLast-1:seq.frames.size()-1,stackStep);}
             auto composite=stackSequence(seq,settings,stackIndices,stackOptions,progress);fs::path exported;if(!output.empty())exported=exportStack(composite,settings,output,progress);
-            PROCESS_MEMORY_COUNTERS memory{};GetProcessMemoryInfo(GetCurrentProcess(),&memory,sizeof(memory));std::ostringstream summary;summary<<std::setprecision(10)<<"{\n\"version\":\"1.4-native\",\n\"mode\":"<<jsonString(stackModeName(stackOptions.mode))<<",\n\"available_frames\":"<<available<<",\n\"stacked_frames\":"<<composite.sources.size()<<",\n\"size\":["<<composite.image.w<<','<<composite.image.h<<"],\n\"elapsed_seconds\":"<<seconds(start)<<",\n\"peak_working_set_mb\":"<<memory.PeakWorkingSetSize/1048576.<<",\n\"output\":"<<jsonString(utf8(exported.wstring()))<<",\n\"selected_frames_1based\":[";
+            std::ostringstream summary;summary<<std::setprecision(10)<<"{\n\"version\":\"1.4-native\",\n\"mode\":"<<jsonString(stackModeName(stackOptions.mode))<<",\n\"available_frames\":"<<available<<",\n\"stacked_frames\":"<<composite.sources.size()<<",\n\"size\":["<<composite.image.w<<','<<composite.image.h<<"],\n\"elapsed_seconds\":"<<seconds(start)<<",\n\"peak_working_set_mb\":"<<peakWorkingSetMB()<<",\n\"output\":"<<jsonString(utf8(exported.wstring()))<<",\n\"selected_frames_1based\":[";
             for(size_t i=0;i<stackIndices.size();++i){if(i)summary<<',';summary<<stackIndices[i]+1;}summary<<"]\n}\n";std::cout<<summary.str();if(!report.empty()){std::ofstream out(report);out<<summary.str();if(!out)throw std::runtime_error("Cannot write stack report");}
             if(!project.empty()){settings.hasStackRecipe=true;settings.stackOptions=stackOptions;settings.stackIndices=stackIndices;saveProject(project,seq,settings);}return 0;
         }
@@ -99,10 +112,19 @@ int wmain(int argc,wchar_t** argv){
             exported=exportSequence(seq,settings,output,format,format==ExportFormat::Gif&&width==0?960:width,fps,progress);
             exportSeconds=seconds(timer);
         }
-        PROCESS_MEMORY_COUNTERS counters{};GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof(counters));size_t readable=0,enabled=0,disks=0,reliable=0;std::vector<double> scores;
+        size_t readable=0,enabled=0,disks=0,reliable=0;std::vector<double> scores;
         for(auto& f:seq.frames){readable+=f.readable;enabled+=f.enabled;disks+=f.metrics.disk.valid;reliable+=f.confidence>.15;scores.push_back(f.metrics.score);}std::sort(scores.begin(),scores.end());
-        std::ostringstream json;json<<std::setprecision(10)<<"{\n  \"version\": \"1.4-native\",\n  \"input\": "<<jsonString(utf8(seq.folder.wstring()))<<",\n  \"available_frames\": "<<available<<",\n  \"selected_frames\": "<<seq.frames.size()<<",\n  \"readable_frames\": "<<readable<<",\n  \"enabled_frames\": "<<enabled<<",\n  \"disk_frames\": "<<disks<<",\n  \"confident_alignment_frames\": "<<reliable<<",\n  \"reference_size\": ["<<seq.w<<','<<seq.h<<"],\n  \"analysis_seconds\": "<<analysisSeconds<<",\n  \"read_seconds\": "<<readSeconds<<",\n  \"processing_seconds\": "<<processingSeconds<<",\n  \"processing_megapixels_per_second\": "<<(processingSeconds>0?pixels/processingSeconds/1e6:0)<<",\n  \"export_seconds\": "<<exportSeconds<<",\n  \"elapsed_seconds\": "<<seconds(start)<<",\n  \"peak_working_set_mb\": "<<double(counters.PeakWorkingSetSize)/1048576<<",\n  \"quality_min_median_max\": ["<<scores.front()<<','<<scores[scores.size()/2]<<','<<scores.back()<<"],\n  \"output\": "<<jsonString(utf8(exported.wstring()))<<",\n  \"checksum\": "<<checksum<<"\n}\n";
+        std::ostringstream json;json<<std::setprecision(10)<<"{\n  \"version\": \"1.4-native\",\n  \"input\": "<<jsonString(utf8(seq.folder.wstring()))<<",\n  \"available_frames\": "<<available<<",\n  \"selected_frames\": "<<seq.frames.size()<<",\n  \"readable_frames\": "<<readable<<",\n  \"enabled_frames\": "<<enabled<<",\n  \"disk_frames\": "<<disks<<",\n  \"confident_alignment_frames\": "<<reliable<<",\n  \"reference_size\": ["<<seq.w<<','<<seq.h<<"],\n  \"analysis_seconds\": "<<analysisSeconds<<",\n  \"read_seconds\": "<<readSeconds<<",\n  \"processing_seconds\": "<<processingSeconds<<",\n  \"processing_megapixels_per_second\": "<<(processingSeconds>0?pixels/processingSeconds/1e6:0)<<",\n  \"export_seconds\": "<<exportSeconds<<",\n  \"elapsed_seconds\": "<<seconds(start)<<",\n  \"peak_working_set_mb\": "<<peakWorkingSetMB()<<",\n  \"quality_min_median_max\": ["<<scores.front()<<','<<scores[scores.size()/2]<<','<<scores.back()<<"],\n  \"output\": "<<jsonString(utf8(exported.wstring()))<<",\n  \"checksum\": "<<checksum<<"\n}\n";
         std::string reportText=json.str();auto end=reportText.rfind("\n}");if(end!=std::string::npos){std::ostringstream solarReport;solarReport<<",\n  \"stf_enabled\": "<<(settings.stfEnabled?"true":"false")<<",\n  \"stf_export\": "<<(settings.stfExport?"true":"false")<<",\n  \"stf\": ["<<settings.stfShadows<<','<<settings.stfMidtones<<','<<settings.stfHighlights<<"],\n  \"solar_north_calibrated\": "<<(settings.northCalibrated?"true":"false")<<",\n  \"north_up\": "<<(settings.northUp?"true":"false")<<",\n  \"north_angle\": "<<settings.northAngle<<",\n  \"solar_mirror\": "<<(settings.solarMirror?"true":"false")<<",\n  \"gong_utc\": "<<jsonString(settings.gongUtc)<<",\n  \"gong_id\": "<<jsonString(settings.gongId);if(orientation)solarReport<<",\n  \"orientation_score\": "<<orientation->score<<",\n  \"orientation_anchors\": "<<orientation->matchedAnchorCount<<",\n  \"orientation_residual\": "<<orientation->anchorResidual<<",\n  \"orientation_uniqueness\": "<<orientation->anchorUniqueness;solarReport<<'\n';reportText.insert(end,solarReport.str());}
         std::cout<<reportText;if(!report.empty()){std::ofstream f(report,std::ios::binary);f<<reportText;if(!f)throw std::runtime_error("Cannot write benchmark report");auto csv=report;csv.replace_extension(L".csv");qualityCSV(csv,seq);}if(!project.empty())saveProject(project,seq,settings);return 0;
     }catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }
+
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv){
+    SetConsoleOutputCP(CP_UTF8);
+    return run(argc,argv);
+}
+#else
+int main(int argc,char** argv){return pp::runWithWideArguments(argc,argv,run);}
+#endif

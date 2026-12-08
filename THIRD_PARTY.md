@@ -1,8 +1,10 @@
 # Runtime and source notices
 
-PlanetProcessing uses Qt Core, Gui, Widgets and QPA platform plugins from Qt 6.8.3. Copyright The Qt Company Ltd. and other contributors. The application loads the shared Qt libraries at runtime. The Qt build is available from the [Qt 6.8.3 source archive](https://download.qt.io/archive/qt/6.8/6.8.3/single/). See the accompanying files in `licenses` and the [Qt licensing documentation](https://doc.qt.io/qt-6/licensing.html).
+PlanetProcessing uses shared Qt Core, Gui, Widgets, Concurrent and QPA plugins. Copyright The Qt Company Ltd. and other contributors. The Windows release uses Qt 6.8.3. The macOS application uses the Qt installation selected at build time. See the accompanying files in `licenses`, the [Qt source archives](https://download.qt.io/archive/qt/) and the [Qt licensing documentation](https://doc.qt.io/qt-6/licensing.html).
 
 The Windows build uses Microsoft Visual C++, OpenMP, DirectX shader compiler runtime components, Windows Imaging Component and Windows SDK interfaces. The redistributable components are subject to their respective Microsoft terms.
+
+The macOS build uses the LLVM OpenMP runtime and libtiff. The packaging script copies their license texts from the Homebrew installations into the application bundle's `Resources/licenses` directory.
 
 Hot-pixel detection and its frame types come from PlanetCapture. Copyright (c) 2026 PlanetCapture contributors. The original MIT notice is included in `licenses/PlanetCapture-MIT.txt`. Stacking and enhancement algorithms were migrated from the local SunMoonPlanetStack and SolarTimeLab projects. The stack project's original algorithm references are retained in its source directory.
 
@@ -22,4 +24,4 @@ The script processor embeds Lua 5.4.8. See [Lua](https://www.lua.org/) and `lice
 
 The Drizzle kernel reconstruction and subpixel phase-coverage recommendation are adapted from [AstroDrizzle Studio](https://github.com/Fluorine7/AstroDrizzle-Studio/blob/1e3857a09c58ec51e65f26236f1755784f00cad8/core/drizzle.py). Copyright (c) 2026 Fluorine7. The original MIT notice is included in `licenses/AstroDrizzle-Studio-MIT.txt`.
 
-The RGB translation and magnification fit adapts AstroDrizzle Studio's [local channel displacement model](https://github.com/Fluorine7/AstroDrizzle-Studio/blob/2e38ab4b1bbe69e47bfecb18a3f27bd656465f42/core/chromatic.py). The same MIT notice applies.
+The RGB translation and magnification fit and the raw Bayer lattice alignment adapt AstroDrizzle Studio's [local channel displacement model](https://github.com/Fluorine7/AstroDrizzle-Studio/blob/2e38ab4b1bbe69e47bfecb18a3f27bd656465f42/core/chromatic.py). The same MIT notice applies.

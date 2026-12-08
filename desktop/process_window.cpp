@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "native_paths.h"
 #include "workspace_state.h"
 #include "workspace_support.h"
 #include "catalog_consolidation.h"
@@ -23,6 +24,10 @@
 
 static const QString imageFilter="图像 (*.tif *.tiff *.fit *.fits *.fts *.png *.bmp *.jpg *.jpeg)";
 static const QString sequenceFilter="录像与序列 (*.ser *.avi *.smslist *.mp4 *.mov *.mkv *.m4v *.mpg *.mpeg *.wmv *.webm)";
+struct InlineStackAnalysis {
+    QString report;
+    QVariantMap settings,pending;
+};
 
 static QToolButton* presetButton(QWidget* parent,QSettings& settings,const Tool& tool,
                                 std::function<QVariantMap()> capture,std::function<void(const QVariantMap&)> load){
@@ -84,6 +89,8 @@ QString Workspace::targetProblem(const Tool& tool,const QString& path,QMdiSubWin
     return {};
 }
 QString Workspace::recordProblem(const ProcessStep& step,const QString& path) const{
+    const auto exclusionSource=step.values.value("excluded-source").toString();
+    if(!exclusionSource.isEmpty()&&QFileInfo(exclusionSource)!=QFileInfo(path))return "剔除帧属于另一份素材";
     if(step.tool->engine==Engine::Script&&step.values.value("selection")=="对齐点局部择优")return {};
     if(step.tool->id=="extract-channel"){
         const auto selected=step.values.value("channel","亮度").toString();
@@ -100,7 +107,7 @@ static QWidget* fileField(FileParameter*& edit,const Field& field,Workspace* hos
     auto* row=new QWidget;auto* box=new QHBoxLayout(row);box->setContentsMargins(0,0,0,0);
     edit=new FileParameter(field,[host](const QString& path){return host->assetName(path);});
     QObject::connect(host,&Workspace::assetSelectionChanged,edit,&FileParameter::refreshName);
-    box->addWidget(edit);auto* browse=new QPushButton("…");browse->setFixedWidth(32);box->addWidget(browse);
+    box->addWidget(edit);auto* browse=new QPushButton("…");browse->setMinimumWidth(32);box->addWidget(browse);
     browse->setToolTip("浏览文件");browse->setAccessibleName(field.label+" · 浏览文件");
     QObject::connect(browse,&QPushButton::clicked,row,[edit,row,field]{auto p=QFileDialog::getOpenFileName(row,field.label,edit->path(),field.fileFilter.isEmpty()?(field.sequenceFile?mediaFileFilter():imageFilter):field.fileFilter);if(!p.isEmpty())edit->setPath(p);});
     if(field.fileFilter.isEmpty()){
@@ -154,8 +161,63 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     }
     if(tool.id=="observation-planner"||tool.id=="surface-atlas"||tool.id=="satellite-view")return openObserving(tool,preset,target);
     if(tool.command.isEmpty())return openContainer(tool,preset,target);
-    auto* pane=new ProcessPane;auto* layout=new QVBoxLayout(pane);layout->setContentsMargins(15,12,15,12);
+    auto* pane=new ProcessPane;
+    QWidget* settingsPane=pane;
+    PreviewWindow* stackPreview=nullptr;
+    QPushButton *stackRaw=nullptr,*stackAlignment=nullptr,*stackTrial=nullptr,*stackResult=nullptr;
+    if(tool.id=="script-as4"){
+        pane->setProperty("documentPreview",true);
+        auto* surface=new QVBoxLayout(pane);
+        surface->setContentsMargins(0,0,0,0);
+        auto* splitter=new QSplitter(Qt::Horizontal,pane);
+        splitter->setObjectName("stackWorkspaceSplit");
+        splitter->setChildrenCollapsible(false);
+        surface->addWidget(splitter);
+        auto* viewer=new QWidget;
+        auto* viewing=new QVBoxLayout(viewer);
+        viewing->setSizeConstraint(QLayout::SetNoConstraint);
+        viewing->setContentsMargins(6,7,4,4);
+        viewing->setSpacing(5);
+        viewer->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Expanding);
+        viewer->setMinimumWidth(290);
+        auto* views=new QHBoxLayout;
+        views->setSpacing(4);
+        auto viewButton=[views](const QString& label,const QString& name){
+            auto* button=new QPushButton(label);
+            button->setObjectName(name);
+            button->setProperty("stackView",true);
+            button->setCheckable(true);
+            views->addWidget(button);
+            return button;
+        };
+        stackRaw=viewButton("单帧验色","stackRawView");
+        stackRaw->setToolTip("在当前帧比较像素排列，使用右侧当前选择显示颜色");
+        stackAlignment=viewButton("对齐点","previewAutomaticAp");
+        stackTrial=viewButton("叠加预览","previewButton");
+        stackResult=viewButton("正式结果","stackResultView");
+        stackResult->hide();
+        views->addStretch();
+        viewing->addLayout(views);
+        stackPreview=new PreviewWindow(previewClient);
+        stackPreview->setObjectName("stackPreview");
+        stackPreview->setProperty("inlineStackView",true);
+        stackPreview->setWindowFlags(Qt::Widget|Qt::FramelessWindowHint);
+        stackPreview->assetName=[this](const QString& path){return assetName(path);};
+        viewing->addWidget(stackPreview,1);
+        settingsPane=new QWidget;
+        settingsPane->setObjectName("stackSettings");
+        splitter->addWidget(viewer);
+        splitter->addWidget(settingsPane);
+        splitter->setStretchFactor(0,1);
+        splitter->setStretchFactor(1,0);
+        splitter->setSizes({650,440});
+    }
+    auto* layout=new QVBoxLayout(settingsPane);layout->setContentsMargins(16,13,16,12);
+    layout->setSpacing(9);
     auto* form=new QFormLayout;
+    form->setHorizontalSpacing(12);
+    form->setVerticalSpacing(8);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     QFormLayout* analysisForm=nullptr;
     QFormLayout* advancedForm=nullptr;
     QWidget* advancedBox=nullptr;
@@ -209,10 +271,12 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         container->addStretch();
         scroll->setWidget(fields);layout->addWidget(scroll,1);
     }else layout->addLayout(form);
+    auto* stackReview=scriptPanel?scriptPanel->review:nullptr;
     auto* input=new AssetInput(tool,[this](const QString& path){return assetName(path);});
-    const auto current=target.isEmpty()?selectedAsset():target;
+    const auto storedSource=preset.value("excluded-source").toString();
+    const auto current=target.isEmpty()?(accepts(tool,storedSource)?storedSource:selectedAsset()):target;
     input->updateAssets(assets(),selectedAsset());
-    if(accepts(tool,current))input->setPath(current);
+    if(accepts(tool,current))input->setPath(current,stackPreview!=nullptr);
     connect(this,&Workspace::assetSelectionChanged,input,&AssetInput::updateAssets);
     auto* inputRowWidget=new QWidget;auto* inputRow=new QHBoxLayout(inputRowWidget);inputRow->setContentsMargins(0,0,0,0);inputRow->setSpacing(6);
     inputRow->addWidget(input,1);
@@ -344,7 +408,30 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         if(scale)connect(scale,&ParameterControl::valueChanged,pane,updateKernel);
         updateKernel();
     }
-    auto values=[&tool,getters]{QVariantMap data;for(int i=0;i<getters.size();++i)data[tool.fields[i].key]=getters[i]();return data;};
+    auto* stackRanking=scriptPanel?pane->findChild<FileParameter*>("file_ranking"):nullptr;
+    auto stackAnalysis=std::make_shared<InlineStackAnalysis>();
+    if(stackReview){
+        const auto exclusionSource=preset.value("excluded-source").toString();
+        if(!input->path().isEmpty()&&(exclusionSource.isEmpty()||QFileInfo(exclusionSource)==QFileInfo(input->path())))
+            stackReview->setExcludedFrames(preset.value("excluded").toList());
+        if(preset.contains("analysis-settings")){
+            stackAnalysis->report=stackRanking->path();stackAnalysis->settings=preset.value("analysis-settings").toMap();
+        }
+    }
+    auto values=[&tool,getters,stackReview,stackAnalysis,input]{
+        QVariantMap data;
+        for(int i=0;i<getters.size();++i)data[tool.fields[i].key]=getters[i]();
+        if(stackReview){
+            const auto excluded=stackReview->excludedFrames();
+            if(!excluded.isEmpty()){
+                data["excluded"]=excluded;
+                data["excluded-source"]=QFileInfo(input->path()).absoluteFilePath();
+            }
+            if(!stackAnalysis->report.isEmpty()&&stackAnalysis->report==data.value("ranking"))
+                data["analysis-settings"]=stackAnalysis->settings;
+        }
+        return data;
+    };
     if(auto* variant=fieldControls.value(variantControl(tool.id))){
         auto update=[id=tool.id,variant,fieldRows,fieldForms]{
             const auto mode=variant->value().toString();
@@ -378,20 +465,30 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     if (auto* control = fieldControls.value("expand")) {
         control->setToolTip("保留稳像后各帧在原画幅外的有效像素。多通道分开叠加再合成时，使用原尺寸可统一画幅。");
     }
-    auto setParameters=[setters](const QVariantMap& params){
+    auto setParameters=[setters,stackReview,stackAnalysis,stackRanking,input](const QVariantMap& params){
         for(auto it=params.cbegin();it!=params.cend();++it){
             const auto setter=setters.constFind(it.key());if(setter!=setters.cend())setter.value()(it.value());
         }
+        if(stackReview&&params.contains("analysis-settings")&&params.value("ranking")==stackRanking->path()){
+            stackAnalysis->report=stackRanking->path();stackAnalysis->settings=params.value("analysis-settings").toMap();
+        }
+        if(stackReview&&params.contains("excluded")){
+            const auto source=params.value("excluded-source").toString();
+            stackReview->setExcludedFrames(source.isEmpty()||QFileInfo(source)==QFileInfo(input->path())?
+                params.value("excluded").toList():QVariantList{});
+            if(stackReview->exclusionsChanged)stackReview->exclusionsChanged();
+        }
     };
     if(auto* outputFormat=fieldControls.value("stack-output")){
+        auto* outputForm=scriptPanel?scriptPanel->section("stack-output"):form;
         auto* useUtc=new QPushButton(pane);
         useUtc->setObjectName("stackUtcHint");
         useUtc->setToolTip("使用浮点 FITS 保留有效的拍摄中点，方便随后自转校正。没有 UTC 的素材不会被补写时间。");
-        form->addRow("",useUtc);
+        outputForm->addRow("",useUtc);
         auto timed=std::make_shared<bool>(false);
         auto updateHint=[=]{
             const bool fits=outputFormat->value()=="浮点 FITS（含可用 UTC）";
-            form->setRowVisible(useUtc,*timed);
+            outputForm->setRowVisible(useUtc,*timed);
             useUtc->setText(fits?"检测到 UTC · FITS 将保存拍摄中点":"检测到 UTC · 改用 FITS 保留拍摄中点");
             useUtc->setEnabled(!fits);
         };
@@ -412,39 +509,104 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         connect(useUtc,&QPushButton::clicked,pane,[=]{outputFormat->setValue("浮点 FITS（含可用 UTC）");});
         inspectTime(input->path());
     }
+    std::function<void()> refreshStackControls;
     if(scriptPanel){
         scriptPanel->loadPreset=setParameters;
         auto* selection=fieldControls.value("selection");
-        auto* ranking=pane->findChild<FileParameter*>("file_ranking");
         auto* top=fieldControls.value("top");
         auto* percent=fieldControls.value("percent");
         auto* selectionHint=new QLabel;
         selectionHint->setObjectName("stackSelectionHint");
         selectionHint->setWordWrap(true);
         scriptPanel->section("percent")->addRow(selectionHint);
-        auto updateStages=[=]{
+        fieldControls.value("scale")->setToolTip("1× 沿用素材分辨率。选择更高倍率时使用 Drizzle 重建。");
+        fieldControls.value("stack-output")->setToolTip("TIFF 适合常规查看和后期。FITS 保留浮点像素和可用拍摄时间。");
+        selection->setToolTip("全局模式按整帧质量选帧。局部模式由每个对齐点独立选帧。");
+        auto updateStages=[=,&tool]{
             const bool global=selection->value()=="全局排名选帧";
-            auto* rankingRow=ranking->parentWidget();rankingRow->setEnabled(global);
+            auto* rankingRow=stackRanking->parentWidget();
             const bool fixedCount=global&&top->value().toInt()>0;
-            top->setEnabled(global);
-            percent->setEnabled(!fixedCount);
-            selectionHint->setText(!global?
-                "比例应用于每个 AP 点。全图处理帧数是各点入选帧与全局兜底帧去重后的合计。":
-                fixedCount?"正按指定帧数全局筛选。将指定帧数设为 0 后，才会使用保留比例。":
-                "先按全局质量排名保留指定比例的有效帧。后面的配准与叠加只用已入选的录像片段。");
-            const bool useRange=!global||ranking->path().isEmpty();
-            for(const auto* key:{"first","last","step"}){
-                fieldControls.value(QString::fromLatin1(key))->setEnabled(useRange);
-            }
-            rankingRow->setToolTip("使用已有记录时，选帧范围取自该记录");
+            const bool awaitingScores=scriptPanel->isSelectingFrames()&&!stackReview->matchesSource(input->path());
+            top->setEnabled(global&&!awaitingScores);percent->setEnabled(!fixedCount&&!awaitingScores);
+            selectionHint->setVisible(fixedCount);
+            selectionHint->setText(fixedCount?"正按指定帧数全局筛选。将指定帧数设为 0 后，才会使用保留比例。":QString());
+            const auto report=stackRanking->path();
+            const bool imported=!report.isEmpty()&&report!=stackAnalysis->report;
+            for(const auto* key:{"first","last","step"})fieldControls.value(key)->setEnabled(!global||!imported);
+            rankingRow->setToolTip("全局择优时，导入的质量记录决定候选帧范围");
+            stackReview->setStackRetention(percent->value().toDouble(),fixedCount?top->value().toInt():0,!global);
+            scriptPanel->analyze->setText(report.isEmpty()?"分析帧质量":"重新分析");
+            const bool hasSource=accepts(tool,input->path());
+            scriptPanel->analyze->setEnabled(hasSource);
+            scriptPanel->reviewAlignment->setEnabled(hasSource);scriptPanel->tryStack->setEnabled(hasSource);
         };
+        refreshStackControls=updateStages;
+        auto loadStackRanking=[=]{
+            const auto report=stackRanking->path();
+            if(report!=stackAnalysis->report){stackAnalysis->report.clear();stackAnalysis->settings.clear();}
+            if(QFileInfo(report).isFile())stackReview->load(report);
+            else{
+                stackReview->clear();
+                if(!report.isEmpty())stackReview->setAnalysisStatus("质量记录不可用。可点「重新分析」生成曲线。");
+            }
+            updateStages();
+        };
+        auto invalidateAnalysis=[=]{
+            if(!stackAnalysis->report.isEmpty()&&scriptAnalysisParameters(values())!=stackAnalysis->settings)
+                stackRanking->setPath({});
+        };
+        for(const auto* key:{"color","target","quality","noise","first","last","step"})
+            connect(fieldControls.value(key),&ParameterControl::valueChanged,pane,invalidateAnalysis);
+        auto suggestTarget=[=,autoTarget=!preset.contains("target"),autoSelection=!preset.contains("selection")](const QString& path){
+            if(!autoTarget||path.isEmpty())return;
+            const auto name=QFileInfo(path).completeBaseName();const auto body=observationBody(name);
+            if(body=="Moon"||body=="Sun"||name=="月亮"){
+                fieldControls.value("target")->setValue("surface");
+                if(autoSelection)selection->setValue("对齐点局部择优");
+            }
+        };
+        connect(input,&AssetInput::pathChanged,pane,[=](const QString& path){
+            if(!stackAnalysis->report.isEmpty())stackRanking->setPath({});
+            else loadStackRanking();
+            stackReview->setExcludedFrames({});suggestTarget(path);
+        });
         connect(selection,&ParameterControl::valueChanged,pane,updateStages);
         connect(top,&ParameterControl::valueChanged,pane,updateStages);
-        connect(ranking,&FileParameter::pathChanged,pane,updateStages);updateStages();
-        connect(scriptPanel->analyze,&QPushButton::clicked,pane,[=,this]{
-            auto* analysis=openTool(*findTool("analyze"),scriptAnalysisParameters(values()),input->path());
-            analysis->findChild<QPushButton*>("run")->click();
+        connect(percent,&ParameterControl::valueChanged,pane,updateStages);
+        connect(stackRanking,&FileParameter::pathChanged,pane,loadStackRanking);
+        connect(scriptPanel,&StackScriptPanel::frameSelectionChanged,pane,[=](bool active){
+            if(active)stackReview->showQualityCurve();
+            updateStages();
         });
+        connect(scriptPanel->reviewAlignment,&QPushButton::clicked,stackAlignment,&QPushButton::click);
+        connect(scriptPanel->tryStack,&QPushButton::clicked,stackTrial,[stackTrial]{if(!stackTrial->isChecked())stackTrial->click();});
+        auto updateStackMethod=[=,&tool]{
+            const auto path=input->path();
+            const auto stages=workflowStages({&tool,values()});
+            scriptPanel->describeStack(accepts(tool,path)?path:QString(),stages.back().process);
+        };
+        auto* cfaAlignment=fieldControls.value("cfa-rgb-align");
+        auto* cfaChoices=cfaAlignment->findChild<QButtonGroup*>("value_cfa-rgb-align");
+        const auto* scale=fieldControls.value("scale");
+        auto updateCfaAlignment=[=]{
+            const bool supported=scriptPanel->isBayerDrizzle();
+            const bool requested=cfaAlignment->value()=="启用"&&scale->value().toDouble()>1;
+            setFieldVisible("cfa-rgb-align",supported||requested);
+            cfaChoices->button(1)->setEnabled(supported);
+            cfaAlignment->setToolTip(supported?QString("在原始感光点投影时，把 R、B 的位置和大小校正到 G。"):
+                QString("此校正需要原始 Bayer Drizzle。可调整素材设置，或关闭此校正。"));
+        };
+        connect(scriptPanel,&StackScriptPanel::bayerDrizzleChanged,pane,updateCfaAlignment);
+        connect(cfaAlignment,&ParameterControl::valueChanged,pane,updateCfaAlignment);
+        connect(scale,&ParameterControl::valueChanged,pane,updateCfaAlignment);
+        updateCfaAlignment();
+        connect(scriptPanel,&StackScriptPanel::alignmentActivated,pane,updateStackMethod);
+        connect(input,&AssetInput::pathChanged,pane,updateStackMethod);
+        for(const auto* key:{"scale","color","drizzle-kernel","blur-x","blur-y","row-noise","column-noise","background-adu"})
+            if(auto* control=fieldControls.value(key))connect(control,&ParameterControl::valueChanged,pane,updateStackMethod);
+        for(auto* file:fileControls)if(file->objectName()=="file_dark"||file->objectName()=="file_flat")
+            connect(file,&FileParameter::pathChanged,pane,updateStackMethod);
+        suggestTarget(input->path());loadStackRanking();
     }
     auto* state=new QLabel("就绪");state->setTextFormat(Qt::PlainText);state->setWordWrap(true);state->setTextInteractionFlags(Qt::TextSelectableByMouse);
     if(tool.id=="extract-channel"){
@@ -579,35 +741,51 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         sampler("white","框选白点…");
         sampler("background","框选背景…");
     }
-    if(auto* points=pane->findChild<FileParameter*>("file_aps")){
+    if(auto* points=pane->findChild<FileParameter*>("file_aps");points&&!stackPreview){
         auto* edit=new QPushButton("在预览上选对齐点…");edit->setObjectName("editAlignmentPoints");choose->addWidget(edit);
         connect(edit,&QPushButton::clicked,pane,[=,this]{
             const auto source=input->path();if(!accepts(*findTool("stack"),source)){state->setText("请选择录像或图像序列");return;}
             editSamplePoints(source,values()["ap-size"].toInt(),points,false,fieldControls.value("edge-aps"));
         });
     }
+    std::function<void()> refreshAlignment;
     if(auto* threshold=fieldControls.value("ap-center-brightness");
        threshold&&(tool.command=="stack"||tool.engine==Engine::Script)){
         auto* points=pane->findChild<FileParameter*>("file_aps");
         Q_ASSERT(points);
         auto* anchor=scriptPanel?threshold:fieldControls.value("ap-size",threshold);
         auto* section=scriptPanel?scriptPanel->section("ap-size"):fieldForms.value("ap-size",form);
-        auto* button=new QPushButton("预览与编辑 AP");
-        button->setObjectName("previewAutomaticAp");
-        int row=0;QFormLayout::ItemRole role;
-        section->getWidgetPosition(anchor,&row,&role);
-        section->insertRow(row+1,QString(),button);
+        auto* button=stackAlignment;
+        if(!button){
+            button=new QPushButton("预览与编辑 AP");
+            button->setObjectName("previewAutomaticAp");
+            int row=0;QFormLayout::ItemRole role;
+            section->getWidgetPosition(anchor,&row,&role);
+            section->insertRow(row+1,QString(),button);
+        }
         auto update=[=,this,&tool](bool open){
-            if(!open&&(!preview||!preview->followsAlignment(pane)))return;
+            auto* view=stackPreview?stackPreview:preview.data();
+            if(!open&&(!view||!view->followsAlignment(pane)))return;
             if(!button->isEnabled()){
-                if(preview&&preview->followsAlignment(pane))preview->close();
+                if(view&&view->followsAlignment(pane)){if(stackRaw)stackRaw->click();else view->close();}
                 return;
             }
-            if(preparePreview(pane,!open))preview->requestAlignmentPoints(input->path(),{&tool,values()},pane,
+            if(stackPreview){
+                if(open){
+                    leaveJointPreview();
+                    stackRaw->setChecked(false);stackResult->setChecked(false);stackAlignment->setChecked(true);
+                    scriptPanel->showAlignmentSettings();
+                }
+            }else{
+                if(!preparePreview(pane,!open))return;
+                view=preview;
+            }
+            view->requestAlignmentPoints(input->path(),{&tool,values()},pane,
                 [this,points](const QVector<QRect>* boxes){return storeAlignmentPoints(points,boxes);});
         };
         connect(button,&QPushButton::clicked,pane,[update]{update(true);});
         auto refresh=[update]{update(false);};
+        refreshAlignment=refresh;
         connect(input,&AssetInput::pathChanged,pane,refresh);
         for(auto* control:fieldControls)connect(control,&ParameterControl::valueChanged,pane,refresh);
         for(auto* control:fileControls)connect(control,&FileParameter::pathChanged,pane,refresh);
@@ -675,7 +853,13 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     }
     state->setObjectName("processState");
     layout->addWidget(state);if(tool.fields.size()<=7&&!qualityReview&&!useAdvancedGroup)layout->addStretch();
-    auto* applyRow=new QHBoxLayout;layout->addLayout(applyRow);
+    auto* footer=new QFrame(pane);
+    footer->setObjectName("processActions");
+    auto* footerLayout=new QVBoxLayout(footer);
+    footerLayout->setContentsMargins(0,8,0,0);
+    footerLayout->setSpacing(7);
+    layout->addWidget(footer);
+    auto* applyRow=new QHBoxLayout;footerLayout->addLayout(applyRow);
     auto* handle=new ProcessHandle(pane);handle->setIcon(glyph(tool));applyRow->addWidget(handle);
     auto* copy=new QCheckBox("生成副本");copy->setObjectName("createCopy");
     copy->setChecked(preset.value("createCopy",true).toBool());
@@ -684,7 +868,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
                              "勾选时打开新的结果窗口；取消时在目标窗口继续处理，磁盘原图保留");
     if(qualityReview)copy->setToolTip("用于择优帧导出。质量分析会单独显示参考图，录像窗口继续保留原素材。");
     applyRow->addStretch();applyRow->addWidget(copy);
-    auto* actions=new QHBoxLayout;layout->addLayout(actions);
+    auto* actions=new QHBoxLayout;footerLayout->addLayout(actions);
     auto* save=new QPushButton("保存为桌面图标…");
     auto* reset=new QPushButton("重置");reset->setObjectName("resetParameters");reset->setToolTip("将所有参数恢复为默认值");
     auto* run=new QPushButton("运行");auto* stop=new QPushButton("停止");
@@ -697,17 +881,83 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         state->setText("已载入预设");
     }));
     actions->addStretch();actions->addWidget(stop);actions->addWidget(run);
-    connect(reset,&QPushButton::clicked,pane,[&tool,setParameters,state]{
+    connect(reset,&QPushButton::clicked,pane,[&tool,setParameters,state,stackReview]{
         QVariantMap defaults;
         for(const auto& f:tool.fields)defaults.insert(f.key,f.initial);
+        if(stackReview)defaults.insert("excluded",QVariantList{});
         setParameters(defaults);
         state->setText("已恢复默认参数");
     });
     if(scriptPanel)run->setText("开始叠加");
     if(qualityReview)run->setText("分析帧质量");
-    QPushButton* join=nullptr;
-    join=new QPushButton("预览");join->setObjectName("previewButton");actions->insertWidget(actions->indexOf(stop),join);
-    bindPreviewButton(join,tool,input,values);
+    auto* join=stackTrial;
+    if(!join){
+        join=new QPushButton("预览");join->setObjectName("previewButton");actions->insertWidget(actions->indexOf(stop),join);
+    }
+    bindPreviewButton(join,tool,input,values,stackPreview);
+    if(stackPreview){
+        auto* color=fieldControls.value("color");
+        color->setToolTip("切换后立即用当前帧验色。自动模式按素材标注解码，未标注的单通道录像可选择拍摄时的 Bayer 排列。");
+        auto showRaw=[=,this,&tool](int frame=-1){
+            const auto path=input->path();
+            const bool sameView=stackRaw->isChecked()&&stackPreview->property("source")==path;
+            stackRaw->setChecked(true);stackAlignment->setChecked(false);stackResult->setChecked(false);
+            if(!accepts(tool,path)){stackPreview->requestJob({}, {},pane,false);return;}
+            if(frame<0&&!sameView)
+                frame=pane->property("lastVerifiedSource")==path?pane->property("lastVerifiedFrame").toInt():frameForPreview(path);
+            const auto pattern=color->value().toString();
+            const auto index=QStringList{"rggb","grbg","gbrg","bggr"}.indexOf(pattern);
+            const int overrideColor=index>=0?8+int(index):pattern=="mono"?0:-1;
+            stackPreview->requestSequenceFrame(path,overrideColor,pane,frame);
+        };
+        connect(stackRaw,&QPushButton::clicked,pane,[=]{
+            if(join->isChecked())join->setChecked(false);else showRaw();
+        });
+        connect(color,&ParameterControl::valueChanged,pane,[=,this,&tool]{
+            if(!accepts(tool,input->path()))return;
+            if(join->isChecked())leaveJointPreview();
+            showRaw();
+        });
+        connect(join,&QPushButton::toggled,pane,[=](bool on){
+            if(on){stackRaw->setChecked(false);stackAlignment->setChecked(false);stackResult->setChecked(false);}
+            else showRaw();
+        });
+        connect(stackResult,&QPushButton::clicked,pane,[=,this]{
+            const auto path=stackResult->property("path").toString();
+            if(path.isEmpty())return;
+            leaveJointPreview();
+            stackRaw->setChecked(false);stackAlignment->setChecked(false);stackResult->setChecked(true);
+            stackPreview->request(path,nullptr,{},pane,false);
+        });
+        connect(input,&AssetInput::pathChanged,pane,[=]{
+            const bool wasShowingResult=stackResult->isChecked();
+            stackResult->setProperty("path",{});
+            stackResult->hide();
+            if(stackRaw->isChecked()||wasShowingResult)showRaw();
+        });
+        stackPreview->sequenceFrameShown=[=](int frame){
+            if(!stackRaw->isChecked())return;
+            pane->setProperty("lastVerifiedSource",input->path());pane->setProperty("lastVerifiedFrame",frame);
+            stackReview->selectSourceFrame(frame);
+        };
+        stackReview->preview=[=,this](const QualityRanking& ranking,int frame){
+            if(QFileInfo(ranking.source)!=QFileInfo(input->path()))return;
+            if(join->isChecked())leaveJointPreview();
+            showRaw(frame);
+        };
+        stackReview->ready=[=,this](const QString& report,const QualityRanking& ranking){
+            recordSources.insert(report,ranking.source);recordSources.insert(ranking.path,ranking.source);
+            if(!input->path().isEmpty()&&QFileInfo(ranking.source)!=QFileInfo(input->path())){
+                if(report==stackAnalysis->report)stackRanking->setPath({});else stackReview->clear();
+                stackReview->setAnalysisStatus("质量记录属于另一份素材。可点「重新分析」读取当前素材。");
+                state->setText("这份质量记录属于另一份素材。");return;
+            }
+            if(pane->property("lastVerifiedSource")==input->path()&&pane->property("lastVerifiedFrame").isValid())
+                stackReview->selectSourceFrame(pane->property("lastVerifiedFrame").toInt());
+            refreshStackControls();
+        };
+        QTimer::singleShot(0,pane,[=]{if(!join->isChecked()&&!stackAlignment->isChecked())showRaw();});
+    }
     QPushButton* qualityExport=nullptr;
     if(qualityReview){
         qualityExport=new QPushButton("导出择优帧");qualityExport->setObjectName("qualityExport");
@@ -734,18 +984,28 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         if(edited){auto p=values();p["createCopy"]=copy->isChecked();edited(p);}
         if(join&&join->isChecked())updatePreviewStep(join,values());
     };
+    if(stackReview)stackReview->exclusionsChanged=[changed,refreshAlignment]{
+        changed();if(refreshAlignment)refreshAlignment();
+    };
     for(auto* control:fieldControls)connect(control,&ParameterControl::valueChanged,pane,changed);
     for(auto* edit:fileControls)connect(edit,&FileParameter::pathChanged,pane,changed);
     connect(copy,&QCheckBox::toggled,pane,changed);
     connect(input,&AssetInput::pathChanged,pane,[=,this,&tool]{
-        if (!join->isChecked() || previewSteps.isEmpty() || !preview) return;
+        auto* view=jointPreview();
+        if (!join->isChecked() || previewSteps.isEmpty() || !view) return;
         if ((previewSteps.front().input == input || tool.id == "rgb-combine") &&
-            preview->property("source") != input->path()) {
+            view->property("source") != input->path()) {
             refreshJointPreview();
         }
     });
-    auto* window=openSubWindow(pane,tool.name,qualityReview?QSize(635,490):derotation?QSize(625,635):
+    const auto available=area->viewport()->size();
+    const QSize splitSize(qBound(700,available.width()-16,1320),qBound(470,available.height()-16,820));
+    auto* window=openSubWindow(pane,tool.name,stackPreview?splitSize:qualityReview?QSize(635,490):derotation?QSize(625,635):
         QSize(tool.fields.size()>7?540:480,qBound(260,220+(useAdvancedGroup?basicCount+1:int(tool.fields.size()))*36,600)));
+    if(stackPreview){
+        window->setProperty("stackWorkspace",true);
+        window->move(8,8);
+    }
     auto loadRanking=[=](const QString& path){
         window->setProperty("loaded",false);window->setProperty("rankingReport",QFileInfo(path).absoluteFilePath());
         window->setProperty("rankingFile",QVariant());
@@ -771,9 +1031,11 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     QComboBox* modes=nullptr;
     if(const auto* family=modesFor(tool.id);family&&!edited){
         modes=new QComboBox;modes->setObjectName("processMode");
+        modes->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        modes->setMinimumContentsLength(14);
         for(const auto& id:family->ids)if(const auto* mode=findTool(id))modes->addItem(mode->name,id);
         modes->setCurrentIndex(modes->findData(tool.id));form->insertRow(0,"处理模式",modes);
-        window->setWindowTitle(family->title+" · "+tool.name);
+        if (family->title!=tool.name) window->setWindowTitle(family->title+" · "+tool.name);
         connect(modes,&QComboBox::activated,pane,[=,this,&tool](int row){
             const auto* next=findTool(modes->itemData(row).toString());if(!next||next->id==tool.id)return;
             auto saved=window->property("modeParameters").toMap();saved[tool.id]=values();
@@ -813,21 +1075,76 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     auto progressStream=std::make_shared<ProgressStream>();
     ProgressStream::enable(*proc);
     auto* scriptRunner=tool.engine==Engine::Script?new ContainerRun(pane):nullptr;
+    auto setScriptBusy=[=](bool busy){
+        run->setEnabled(!busy);handle->setEnabled(!busy);stop->setEnabled(busy);
+        if(scriptPanel){scriptPanel->setEnabled(!busy);inputRowWidget->setEnabled(!busy);reset->setEnabled(!busy);}
+    };
     if(scriptRunner){
         scriptRunner->setProgressPanel(jobProgress);
         scriptRunner->progress=[=,this](const QString& text){state->setText(text);note(text);};
-        scriptRunner->publish=[this,window](const JobTarget& target,const Tool& step,const QString& output,const QByteArray& bytes,bool makeCopy){
+        scriptRunner->publish=[=,this](const JobTarget& target,const Tool& step,const QString& output,const QByteArray& bytes,bool makeCopy){
+            if(stackReview&&step.id=="analyze"){
+                if(QFileInfo(input->path())==QFileInfo(target.path)&&scriptAnalysisParameters(values())==stackAnalysis->pending){
+                    stackAnalysis->report=QDir(output).filePath("analysis.json");
+                    stackAnalysis->settings=stackAnalysis->pending;
+                    stackRanking->setPath(stackAnalysis->report);
+                }
+                return;
+            }
             addResult(step,output,bytes,target.window,target.path,makeCopy);
             const auto result=productPaths(step,output,bytes).value(0);
             window->setProperty("stackSummary",stackFramesSummary(result,window->property("globallyRanked").toBool())+drizzleSummary(result));
+            if(stackResult&&isImage(result)){
+                stackResult->setProperty("path",result);
+                stackResult->show();
+                stackResult->click();
+                area->setActiveSubWindow(window);
+                window->raise();
+            }
         };
-        scriptRunner->finished=[=](int,int errors,bool cancelled){
-            window->setProperty("completed",!errors&&!cancelled);stop->setEnabled(false);
-            run->setEnabled(true);handle->setEnabled(true);if(scriptPanel)scriptPanel->setEnabled(true);
-            if(cancelled)state->setText("已停止。");
+        scriptRunner->finished=[=,this](int,int errors,bool cancelled){
+            const bool wasAnalysis=!stackAnalysis->pending.isEmpty();stackAnalysis->pending.clear();
+            if(!wasAnalysis)window->setProperty("completed",!errors&&!cancelled);
+            setScriptBusy(false);
+            if(cancelled){
+                if(wasAnalysis)stackReview->setAnalysisStatus("分析已停止。可点「分析帧质量」重试。");
+                state->setText("已停止。");
+            }
+            else if(wasAnalysis&&!errors){
+                jobProgress->reset();state->setText("点击曲线或帧列表验看。");note("帧质量分析完成");
+            }
+            else if(wasAnalysis)stackReview->setAnalysisStatus("分析未完成。检查下方消息后可重试。");
             else if(!errors)state->setText(scriptPanel?"叠加完成。"+window->property("stackSummary").toString():QString("流程完成。"));
         };
         connect(stop,&QPushButton::clicked,scriptRunner,&ContainerRun::cancel);
+        if(scriptPanel){
+            auto* analyzeDelay=new QTimer(pane);analyzeDelay->setSingleShot(true);analyzeDelay->setInterval(180);
+            auto queueAnalysis=[=,&tool]{
+                analyzeDelay->stop();
+                if(!scriptPanel->isSelectingFrames()||scriptRunner->busy()||!stackRanking->path().isEmpty()||!accepts(tool,input->path()))return;
+                stackReview->setAnalysisStatus("正在准备帧质量分析…");analyzeDelay->start();
+            };
+            connect(scriptPanel,&StackScriptPanel::frameSelectionChanged,pane,queueAnalysis);
+            connect(input,&AssetInput::pathChanged,pane,queueAnalysis);
+            connect(stackRanking,&FileParameter::pathChanged,pane,queueAnalysis);
+            connect(analyzeDelay,&QTimer::timeout,scriptPanel->analyze,&QPushButton::click);
+            connect(scriptPanel->analyze,&QPushButton::clicked,pane,[=,this]{
+                analyzeDelay->stop();
+                if(scriptRunner->busy())return;
+                const auto* analyze=findTool("analyze");
+                const auto path=input->path();auto parameters=scriptAnalysisParameters(values());
+                auto error=targetProblem(*analyze,path,assetWindow(path));
+                if(error.isEmpty())error=parameterProblem(*analyze,parameters);
+                if(!error.isEmpty()){state->setText(error);stackReview->setAnalysisStatus(error);return;}
+                input->setPath(path,true);
+                if(!stackRaw->isChecked())stackRaw->click();
+                stackAnalysis->pending=parameters;
+                setScriptBusy(true);
+                stackReview->setAnalysisStatus("正在分析帧质量…");
+                scriptPanel->showFrameSelection();analyzeDelay->stop();
+                scriptRunner->start({{path,{}}},{{analyze,std::move(parameters)}},true,resultsDir);
+            });
+        }
     }
     if(modes)connect(proc,&QProcess::stateChanged,modes,[modes](QProcess::ProcessState state){modes->setEnabled(state==QProcess::NotRunning);});
     auto* folderResult=fileOnly?new QPushButton("打开输出目录",pane):nullptr;
@@ -880,13 +1197,13 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         auto reason=targetProblem(jobTool,path,targetWindow);
         if(reason.isEmpty())reason=recordProblem({&jobTool,params},path);
         if(!reason.isEmpty()){state->setText(reason);return;}
-        if(input->path()!=path)input->setPath(path,input->hasHeldPath());
+        if(input->path()!=path||scriptPanel)input->setPath(path,scriptPanel||input->hasHeldPath());
         if(scriptRunner){
             const auto error=parameterProblem(jobTool,params);if(!error.isEmpty()){state->setText(error);return;}
             window->setProperty("globallyRanked",params.value("selection")=="全局排名选帧");
             window->setProperty("stackSummary",QVariant());
-            window->setProperty("completed",false);run->setEnabled(false);handle->setEnabled(false);
-            stop->setEnabled(true);if(scriptPanel)scriptPanel->setEnabled(false);
+            window->setProperty("completed",false);setScriptBusy(true);
+            if(scriptPanel)scriptPanel->showAlignmentSettings();
             scriptRunner->start({{path,targetWindow}},{{&jobTool,params,createCopy}},createCopy,resultsDir);return;
         }
         QString job,output;const auto error=prepareJob(jobTool,path,params,createCopy,resultsDir,job,output);
@@ -903,7 +1220,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         proc->setWorkingDirectory(job);
         if(modes)modes->setEnabled(false);
         const auto cancel=[stop]{stop->click();};
-        if(queueProcessing(*proc,executable(engineName(jobTool.engine)),args,{jobTool.name,path,cancel,cancel})){
+        if(queueProcessing(*proc,pp::workerPath(engineName(jobTool.engine)),args,{jobTool.name,path,cancel,cancel})){
             state->setText("正在排队…");jobProgress->updateProgress({"等待处理任务"});
         }
         note(jobTool.name+"  ·  "+QFileInfo(path).fileName());
@@ -939,7 +1256,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
             if(field.file&&result->values.contains(field.key)&&!QFileInfo(result->values[field.key].toString()).isFile())return false;
         }
         if(submit){
-            if(!result->input.isEmpty())input->setPath(result->input);
+            if(!result->input.isEmpty())input->setPath(result->input,scriptPanel!=nullptr);
             if(scriptPanel&&result->values.contains("ranking"))setParameters({{"selection","全局排名选帧"}});
             setParameters(result->values);
             if(qualityReview&&result->values.contains("ranking")){

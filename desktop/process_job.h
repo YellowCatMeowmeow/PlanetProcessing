@@ -19,6 +19,11 @@ struct ChannelIdentity {
 };
 ChannelIdentity channelIdentity(const QString& path);
 
+struct ImageExportSource {
+    QString originalPath, baseName;
+};
+ImageExportSource imageExportSource(const QString& path);
+
 struct JobTarget {
     QString path;
     QPointer<QMdiSubWindow> window;

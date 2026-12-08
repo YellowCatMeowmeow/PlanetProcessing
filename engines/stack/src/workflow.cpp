@@ -1,5 +1,6 @@
 #include "workflow.h"
 #include "media.h"
+#include "native_paths.h"
 #include <iomanip>
 #include <cwctype>
 #include <sstream>
@@ -92,7 +93,12 @@ std::wstring renderOutputName(const std::wstring& pattern,const SerInfo& info,co
 }
 uint32_t exportForDeTeCt(const SerReader& source,const Options& options,const fs::path& program,
                         const fs::path& directory,std::atomic<bool>* cancel){
-    if(program.empty()||!fs::is_regular_file(program)||_wcsicmp(program.extension().c_str(),L".exe"))
+    const QFileInfo executable(pp::fileName(program));
+#ifdef _WIN32
+    if(!executable.isFile()||executable.suffix().compare("exe",Qt::CaseInsensitive)!=0)
+#else
+    if(!executable.isFile()||!executable.isExecutable())
+#endif
         throw std::runtime_error("Select the DeTeCt executable first");
     auto frames=frameIndices(source.info,options);
     auto folder=fs::absolute(directory);

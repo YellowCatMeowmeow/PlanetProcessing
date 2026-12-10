@@ -1,6 +1,6 @@
 # PlanetProcessing · 行星后期工作台
 
-**1.1.0 · Windows x64**。可运行 Release 提供的 EXE 安装程序，或直接运行发布目录中的 `PlanetProcessing.exe`。工作台可浏览行星、月面和日面素材，完成序列预处理、叠加、锐化、颜色校准和去自转。
+**1.1.0 · Windows x64**。下载并解压 Release 的 ZIP，运行解压目录中的 `PlanetProcessing.exe`。工作台可浏览行星、月面和日面素材，完成序列预处理、叠加、锐化、颜色校准和去自转。
 
 本项目采用 [MIT 许可证](LICENSE)。第三方组件的许可和署名见 [第三方声明](THIRD_PARTY.md)。
 

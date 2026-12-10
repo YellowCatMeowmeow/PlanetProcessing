@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/pp-core", "crates/pp-compute", "crates/pp-ffi"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+pp-core = { path = "crates/pp-core" }
+pp-compute = { path = "crates/pp-compute" }
+tempfile = "3"

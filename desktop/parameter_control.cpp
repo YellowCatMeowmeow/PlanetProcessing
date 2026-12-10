@@ -1,4 +1,5 @@
 #include "parameter_control.h"
+#include "gradient_map_control.h"
 #include <QEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -32,21 +33,57 @@ void guardUnfocusedWheel(QWidget* widget) {
     widget->setFocusPolicy(Qt::StrongFocus);
     widget->installEventFilter(new UnfocusedWheelFilter(widget));
 }
+using CurvePoints=QList<QPair<double,double>>;
+CurvePoints readCurve(const QString& json){
+    CurvePoints result;
+    for(const auto& node:QJsonDocument::fromJson(json.toUtf8()).array()){
+        const auto pair=node.toArray();
+        if(pair.size()==2&&pair[0].isDouble()&&pair[1].isDouble())result.append({pair[0].toDouble(),pair[1].toDouble()});
+    }
+    std::sort(result.begin(),result.end());
+    return result;
+}
+QString writeCurve(const CurvePoints& points){
+    if(points.size()<2||points.front().first!=0||points.back().first!=1)return {};
+    QJsonArray result;
+    double previous=-1;
+    for(const auto& [x,y]:points){
+        if(x<=previous||y<0||y>1)return {};
+        result.append(QJsonArray{x,y});previous=x;
+    }
+    return QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact));
+}
 class ToneCurveCanvas final : public QWidget {
 public:
-    QList<QPair<double,double>> points;
-    std::function<void(const QList<QPair<double,double>>&)> edited;
+    CurvePoints points;
+    std::function<void(const CurvePoints&)> edited;
+    std::function<void()> selectionChanged;
     ToneCurveCanvas(QWidget* parent=nullptr):QWidget(parent){
         setObjectName("toneCurveCanvas");
         setMinimumSize(270,250);
         setMouseTracking(true);
-        setToolTip("左击空白加点，拖动控制点调整曲线，右击中间点删除");
+        setFocusPolicy(Qt::StrongFocus);
+        setToolTip("单击空白处加点，拖动调整。选择中间点后按 Delete 删除，也可右击删除。");
     }
     void setPoints(QList<QPair<double,double>> pts){
         points=std::move(pts);
         std::sort(points.begin(),points.end());
         if(active>=points.size())active=-1;
         update();
+        if(selectionChanged)selectionChanged();
+    }
+    void setSmooth(bool value){smooth=value;update();}
+    int selectedPoint() const{return active;}
+    void selectPoint(int index){
+        if(active==index)return;
+        active=index;update();if(selectionChanged)selectionChanged();
+    }
+    bool canRemove() const{return active>0&&active+1<points.size();}
+    void removeSelected(){
+        if(!canRemove())return;
+        points.removeAt(active);dragging=false;hovered=-1;
+        selectPoint(-1);
+        if(edited)edited(points);
     }
 protected:
     QRectF plotRect() const {return QRectF(rect()).adjusted(26,12,-12,-24);}
@@ -93,13 +130,17 @@ protected:
                 const double dx=std::max(1e-9,p2.first-p1.first);
                 const double t=std::clamp((x-p1.first)/dx,0.,1.);
                 double y=p1.second+t*(p2.second-p1.second);
-                if(points.size()>=3){
-                    const auto& p0=points[std::max(0,seg-1)];
-                    const auto& p3=points[std::min(int(points.size())-1,seg+2)];
-                    const double m1=(seg==0)?(p2.second-p1.second)/dx:
-                        (p2.second-p0.second)/std::max(1e-9,p2.first-p0.first);
-                    const double m2=(seg+1==points.size()-1)?(p2.second-p1.second)/dx:
-                        (p3.second-p1.second)/std::max(1e-9,p3.first-p1.first);
+                if(smooth&&points.size()>=3){
+                    auto secant=[this](int i){
+                        return (points[i+1].second-points[i].second)/std::max(1e-9,points[i+1].first-points[i].first);
+                    };
+                    auto slope=[&](int i){
+                        if(i==0)return secant(0);
+                        if(i==points.size()-1)return secant(i-1);
+                        const double left=secant(i-1),right=secant(i);
+                        return left*right>0?2*left*right/(left+right):0.;
+                    };
+                    const double m1=slope(seg),m2=slope(seg+1);
                     const double t2=t*t,t3=t2*t;
                     y=(2*t3-3*t2+1)*p1.second+(t3-2*t2+t)*dx*m1+(-2*t3+3*t2)*p2.second+(t3-t2)*dx*m2;
                     y=std::clamp(y,0.,1.);
@@ -130,20 +171,18 @@ protected:
     void mousePressEvent(QMouseEvent* e) override {
         const int hit=hitPoint(e->position());
         if(e->button()==Qt::RightButton){
-            if(hit>0&&hit+1<points.size()){
-                points.removeAt(hit);active=-1;update();
-                if(edited)edited(points);
-            }
+            if(hit>=0){selectPoint(hit);removeSelected();}
             return;
         }
         if(e->button()==Qt::LeftButton){
-            if(hit>=0){active=hit;dragging=true;update();return;}
+            setFocus(Qt::MouseFocusReason);
+            if(hit>=0){selectPoint(hit);dragging=true;return;}
             if(!plotRect().contains(e->position()))return;
             auto pt=fromScreen(e->position());
             pt.first=std::clamp(pt.first,0.005,0.995);
-            for(const auto& existing:points)if(std::abs(existing.first-pt.first)<0.005)return;
+            for(const auto& existing:points)if(std::abs(existing.first-pt.first)<0.005-1e-9)return;
             points.append(pt);std::sort(points.begin(),points.end());
-            active=int(points.indexOf(pt));dragging=true;update();
+            selectPoint(int(points.indexOf(pt)));dragging=true;update();
             if(edited)edited(points);
         }
     }
@@ -158,7 +197,7 @@ protected:
         else if(active==points.size()-1)pt.first=1.;
         else{
             const double lo=points[active-1].first+0.005,hi=points[active+1].first-0.005;
-            pt.first=std::clamp(pt.first,lo,hi);
+            pt.first=lo<=hi?std::clamp(pt.first,lo,hi):points[active].first;
         }
         points[active]=pt;update();
         if(edited)edited(points);
@@ -166,9 +205,13 @@ protected:
     void mouseReleaseEvent(QMouseEvent* e) override {
         if(e->button()==Qt::LeftButton&&dragging){dragging=false;update();}
     }
+    void keyPressEvent(QKeyEvent* e) override {
+        if(e->key()==Qt::Key_Delete||e->key()==Qt::Key_Backspace){removeSelected();e->accept();}
+        else QWidget::keyPressEvent(e);
+    }
 private:
     int active=-1,hovered=-1;
-    bool dragging=false;
+    bool dragging=false,smooth=false;
 };
 class ParameterSlider final : public QSlider {
 public:
@@ -200,7 +243,7 @@ QVector<qint64> coarseStops(qint64 lo,qint64 hi) {
 }
 }
 
-ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QWidget* parent):QWidget(parent) {
+ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QWidget* parent,bool inlineCurve):QWidget(parent) {
     auto* layout=new QHBoxLayout(this);layout->setContentsMargins(0,0,0,0);layout->setSpacing(8);
     if(field.key=="more-records"){
         auto* stored=new QLineEdit(initial.toString(),this);stored->hide();stored->setObjectName("value_"+field.key);auto* pick=new QPushButton;layout->addWidget(pick);
@@ -213,34 +256,66 @@ ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QW
             if(!files.isEmpty())stored->setText(QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(files)).toJson(QJsonDocument::Compact)));
         });read=[stored]{return stored->text();};write=[stored](const QVariant& v){stored->setText(v.toString());};return;
     }
+    if(field.key=="gradient-stops"){
+        auto* editor=new GradientMapControl(this);
+        editor->setValue(initial.toString());layout->addWidget(editor,1);
+        connect(editor,&GradientMapControl::valueChanged,this,&ParameterControl::valueChanged);
+        read=[editor]{return editor->value();};
+        write=[editor](const QVariant& value){editor->setValue(value.toString());};
+        return;
+    }
+    if(field.key=="curve-points"&&inlineCurve){
+        auto* content=new QWidget(this);auto* column=new QVBoxLayout(content);column->setContentsMargins(0,0,0,0);
+        auto* canvas=new ToneCurveCanvas(content);column->addWidget(canvas);
+        auto* buttons=new QHBoxLayout;column->addLayout(buttons);
+        buttons->addWidget(new QLabel("单击加点、拖动调整",content));buttons->addStretch();
+        auto* remove=new QPushButton("删除选中点",content);remove->setObjectName("removeCurvePoint");buttons->addWidget(remove);
+        layout->addWidget(content,1);
+        canvas->selectionChanged=[=]{remove->setEnabled(canvas->canRemove());};
+        canvas->edited=[this](const CurvePoints&){emit valueChanged();};
+        connect(remove,&QPushButton::clicked,canvas,[=]{canvas->removeSelected();canvas->setFocus();});
+        read=[canvas]{return writeCurve(canvas->points);};
+        write=[this,canvas](const QVariant& value){
+            auto points=readCurve(value.toString());
+            if(writeCurve(points).isEmpty()||points==canvas->points)return;
+            canvas->selectPoint(-1);canvas->setPoints(std::move(points));emit valueChanged();
+        };
+        curveSmooth=[canvas](bool smooth){canvas->setSmooth(smooth);};
+        canvas->setPoints({{0,0},{1,1}});write(initial);
+        return;
+    }
     if(field.key=="curve-points"||field.key=="track-points"){
         const bool track=field.key=="track-points";
+        if(!track)curveSmooth=[this](bool smooth){setProperty("smoothCurve",smooth);};
         auto* stored=new QLineEdit(initial.toString(),this);stored->hide();stored->setObjectName("value_"+field.key);
         connect(stored,&QLineEdit::textChanged,this,&ParameterControl::valueChanged);
         auto* edit=new QPushButton(this);layout->addWidget(edit);
         auto caption=[=]{edit->setText((track?QString("编辑观测 · %1 个测量点…"):QString("编辑曲线 · %1 个控制点…")).arg(QJsonDocument::fromJson(stored->text().toUtf8()).array().size()));};
         caption();connect(stored,&QLineEdit::textChanged,this,caption);
         connect(edit,&QPushButton::clicked,this,[=,this]{
+            const auto previousValue=stored->text();
             QDialog dialog(this);dialog.setWindowTitle(track?"同一特征的时间与经度":"交互式色调曲线");dialog.resize(track?620:760,track?380:430);
             auto* column=new QVBoxLayout(&dialog);
             auto* body=new QHBoxLayout;column->addLayout(body,1);
             ToneCurveCanvas* canvas=nullptr;
             if(!track){
                 auto* left=new QVBoxLayout;body->addLayout(left,1);
-                canvas=new ToneCurveCanvas(&dialog);left->addWidget(canvas,1);
+                canvas=new ToneCurveCanvas(&dialog);canvas->setSmooth(property("smoothCurve").toBool());left->addWidget(canvas,1);
                 auto* presets=new QHBoxLayout;left->addLayout(presets);
                 presets->setSpacing(4);
                 canvas->setProperty("presetsLayout",QVariant::fromValue(static_cast<QObject*>(presets)));
             }
             auto* right=new QVBoxLayout;body->addLayout(right,1);
             auto* grid=new QTableWidget(0,2);right->addWidget(grid,1);
+            grid->setSelectionBehavior(QAbstractItemView::SelectRows);
             grid->setHorizontalHeaderLabels(track?QStringList{"距参考时刻（小时）","经度（°）"}:QStringList{"输入","输出"});grid->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
             bool syncing=false;
             auto points=[&]{QList<QPair<double,double>> data;
                 for(int i=0;i<grid->rowCount();++i)data.append({static_cast<ParameterControl*>(grid->cellWidget(i,0))->value().toDouble(),static_cast<ParameterControl*>(grid->cellWidget(i,1))->value().toDouble()});
                 std::sort(data.begin(),data.end());return data;
             };
-            auto syncCanvas=[&]{if(canvas&&!syncing)canvas->setPoints(points());};
+            auto publish=[&](const CurvePoints& pts){const auto json=writeCurve(pts);if(!json.isEmpty())stored->setText(json);};
+            auto syncCanvas=[&]{if(canvas&&!syncing){const auto pts=points();canvas->setPoints(pts);publish(pts);}};
             auto addRow=[&](double x,double y){
                 int row=grid->rowCount();grid->insertRow(row);
                 for(int i=0;i<2;++i){
@@ -254,19 +329,17 @@ ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QW
                 grid->setRowCount(0);
                 for(const auto& [x,y]:pts)addRow(x,y);
                 syncing=false;
-                if(canvas)canvas->setPoints(pts);
+                if(canvas){canvas->setPoints(pts);publish(pts);}
             };
-            QList<QPair<double,double>> initialPoints;
-            for(auto p:QJsonDocument::fromJson(stored->text().toUtf8()).array()){
-                const auto pair=p.toArray();if(pair.size()==2)initialPoints.append({pair[0].toDouble(),pair[1].toDouble()});
-            }
-            loadPoints(initialPoints);
+            loadPoints(readCurve(previousValue));
             if(canvas){
                 canvas->edited=[&](const QList<QPair<double,double>>& pts){
                     syncing=true;
                     grid->setRowCount(0);
                     for(const auto& [x,y]:pts)addRow(x,y);
+                    if(canvas->selectedPoint()>=0)grid->selectRow(canvas->selectedPoint());
                     syncing=false;
+                    publish(pts);
                 };
                 if(auto* presets=qobject_cast<QHBoxLayout*>(canvas->property("presetsLayout").value<QObject*>())){
                     const QList<QPair<QString,QList<QPair<double,double>>>> builtIn{
@@ -283,6 +356,31 @@ ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QW
             }
             auto* row=new QHBoxLayout;right->addLayout(row);
             auto* add=new QPushButton("添加点");auto* remove=new QPushButton("移除所选点");row->addWidget(add);row->addWidget(remove);
+            if(canvas){
+                auto selection=[&]{
+                    if(syncing)return;
+                    const QSignalBlocker block(grid);
+                    if(canvas->selectedPoint()>=0)grid->selectRow(canvas->selectedPoint());
+                    else grid->clearSelection();
+                    remove->setEnabled(canvas->canRemove());
+                };
+                canvas->selectionChanged=selection;selection();
+                connect(grid,&QTableWidget::currentCellChanged,&dialog,[&](int row,int,int,int){
+                    if(syncing)return;
+                    if(row<0){canvas->selectPoint(-1);return;}
+                    auto* x=static_cast<ParameterControl*>(grid->cellWidget(row,0));
+                    auto* y=static_cast<ParameterControl*>(grid->cellWidget(row,1));
+                    if(x&&y)canvas->selectPoint(int(canvas->points.indexOf({x->value().toDouble(),y->value().toDouble()})));
+                });
+                connect(qApp,&QApplication::focusChanged,&dialog,[&](QWidget*,QWidget* focused){
+                    if(!focused||syncing||!grid->isAncestorOf(focused))return;
+                    for(int i=0;i<grid->rowCount();++i)
+                        for(int j=0;j<2;++j)
+                            if(auto* cell=grid->cellWidget(i,j);cell&&(cell==focused||cell->isAncestorOf(focused))){
+                                grid->setCurrentCell(i,j);return;
+                            }
+                });
+            }
             connect(add,&QPushButton::clicked,&dialog,[&]{
                 auto data=points();double x=.5,y=.5,gap=0;
                 for(int i=1;i<data.size();++i)if(data[i].first-data[i-1].first>gap){
@@ -291,7 +389,10 @@ ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QW
                 if(track){x=data.isEmpty()?0:data.last().first+1;y=data.isEmpty()?0:data.last().second;}
                 addRow(x,y);grid->selectRow(grid->rowCount()-1);syncCanvas();
             });
-            connect(remove,&QPushButton::clicked,&dialog,[&]{if(grid->currentRow()>=0){grid->removeRow(grid->currentRow());syncCanvas();}});
+            connect(remove,&QPushButton::clicked,&dialog,[&]{
+                if(canvas)canvas->removeSelected();
+                else if(grid->currentRow()>=0)grid->removeRow(grid->currentRow());
+            });
             auto* error=new QLabel;column->addWidget(error);auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);column->addWidget(buttons);
             connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
             connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
@@ -300,7 +401,7 @@ ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QW
                 for(auto [x,y]:data){if(x==previous){error->setText("两个控制点不能使用相同的输入值。");return;}result.append(QJsonArray{x,y});previous=x;}
                 stored->setText(QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact)));dialog.accept();
             });
-            dialog.exec();
+            if(dialog.exec()==QDialog::Rejected&&!track)stored->setText(previousValue);
         });
         read=[stored]{return stored->text();};write=[stored](const QVariant& v){stored->setText(v.toString());};return;
     }

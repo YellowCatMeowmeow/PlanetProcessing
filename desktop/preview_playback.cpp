@@ -110,7 +110,11 @@ PreviewPlayback::PreviewPlayback(QWidget* parent):row(new QWidget(parent)),decod
     connect(slider,&QSlider::sliderReleased,this,&PreviewPlayback::decode);
     connect(number,&QSpinBox::valueChanged,this,[this](int frame){seek(frame-1);});
     tick.setSingleShot(true);tick.setTimerType(Qt::PreciseTimer);
-    connect(&tick,&QTimer::timeout,this,[this]{updatePosition(desired+1);decode();});
+    connect(&tick,&QTimer::timeout,this,[this]{
+        frameClock.start();
+        updatePosition(animationFps>0&&desired==count-1?0:desired+1);
+        decode();
+    });
     decoderWorker->moveToThread(&decoderThread);
     connect(&decoderThread,&QThread::finished,decoderWorker,&QObject::deleteLater);
     decoderThread.start();
@@ -134,8 +138,9 @@ void PreviewPlayback::close(){
 bool PreviewPlayback::matches(const QString& path) const{
     return session&&session->path==path;
 }
-void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease){
+void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease,double fps){
     close();
+    animationFps=fps;
     session=std::make_shared<Session>();session->path=path;session->lease=std::move(lease);
     desired=qMax(0,initialFrame);busy=true;row->show();total->setText({});refreshControls();
     const auto id=generation;
@@ -158,7 +163,8 @@ void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<
                 slider->setRange(1,count);number->setRange(1,count);
             }
             total->setText(QString("/ %1 帧").arg(count));
-            updatePosition(desired);decode();
+            playing=animationFps>0&&count>1;
+            frameClock.start();updatePosition(desired);decode();
         },Qt::QueuedConnection);
     },Qt::QueuedConnection);
 }
@@ -188,12 +194,15 @@ void PreviewPlayback::togglePlay(){
     if(playing){seek(presented?presented->index:desired);return;}
     playing=true;
     if(desired==count-1)updatePosition(0);
-    refreshControls();decode();
+    frameClock.start();refreshControls();decode();
 }
 void PreviewPlayback::scheduleNext(){
     if(!playing)return;
-    if(desired>=count-1){pause();return;}
-    if(!tick.isActive())tick.start(delayMs);
+    if(animationFps<=0&&desired>=count-1){pause();return;}
+    if(!tick.isActive()){
+        const int interval=animationFps>0?qMax<qint64>(0,qRound(1000./animationFps)-frameClock.elapsed()):delayMs;
+        tick.start(interval);
+    }
 }
 void PreviewPlayback::decode(){
     if(!session||!count||busy)return;

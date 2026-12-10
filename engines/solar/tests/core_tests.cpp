@@ -249,6 +249,34 @@ int main(int argc,char** argv){
     RGB colorFixture{48,32,std::vector<uint16_t>(48*32*3)};
     for(int y=0;y<32;++y)for(int x=0;x<48;++x){size_t i=(size_t(y)*48+x)*3;colorFixture.p[i]=uint16_t(5000+x*900);colorFixture.p[i+1]=uint16_t(3000+y*1100);colorFixture.p[i+2]=uint16_t(1500+(x+y)*300);}
     auto neutral=[](){Settings s;s.palette=Palette::Original;s.match=0;s.sharpenMode=SharpenMode::Legacy;s.sharpen=0;return s;};
+    test("linear export and passthrough retain the upstream pixel range and color",[&]{
+        const auto path=root/L"linear-source.tif";writeRGB(path,colorFixture,true);
+        auto image=readImage(path);
+        auto s=neutral();s.linear=true;s.match=.5;
+        Profile clipped;clipped.low=.5;clipped.high=.6;
+        const auto scaled=processLinear(image,image,clipped,s,{},1.2);
+        require(scaled.color()&&std::abs(scaled.rgb[0]-image.rgb[0]*1.1)<1e-6,"linear brightness was stretched or lost color");
+        s.linear=false;s.passthrough=true;s.invert=true;s.palette=Palette::Gold;
+        require(process(image,image,clipped,s,{},1.9).p==colorFixture.p,"passthrough altered RGB");
+        auto seq=loadSequence(source);s=neutral();s.mode=AlignMode::None;s.linear=true;s.flatOutput=true;
+        analyze(seq,s,{});
+        const auto folder=exportSequence(seq,s,root/L"linear-flat",ExportFormat::Tiff16,0,15,{});
+        require(fs::exists(folder/L"sequence.smslist"),"missing flat TIFF list");
+        const auto exported=loadSequence(folder/L"sequence.smslist");
+        const auto enabled=std::count_if(seq.frames.begin(),seq.frames.end(),[](const auto& f){return f.enabled&&f.readable;});
+        require(exported.frames.size()==size_t(enabled),"flat export dropped enabled frames");
+        auto evaluated=seq;
+        const auto kept=screenSequence(evaluated,root/L"screen-flat",0,false);
+        require(loadSequence(kept).frames[0].path==seq.frames[0].path&&fs::exists(kept.parent_path()/L"quality.csv"),"screening re-encoded static input or omitted report");
+    });
+    test("shared gradient JSON and lookup preserve asymmetric midpoints",[&]{
+        const auto stops=parseGradient(R"([{"pos":0,"color":"#000000","mid":0.25},{"pos":1,"color":[1,0.5,0],"mid":0.5}])");
+        const std::array<float,3> pixels{0,.25f,1};
+        const auto rgb=colorize(pixels,stops,false,1);
+        require(std::abs(rgb[3]-.5f)<.0001f&&rgb[6]==1,"gradient midpoint did not reach the halfway color");
+        const auto inverted=colorize(pixels,parseGradient(gradientJson(stops)),true,0);
+        require(inverted[0]==inverted[1]&&inverted[1]==inverted[2]&&inverted[6]==0,"inversion or saturation changed");
+    });
     test("RGB TIFF16 and PNG8 preserve independent channels",[&]{
         for(bool tiff:{true,false}){auto path=root/(tiff?L"rgb.tif":L"rgb.png");writeRGB(path,colorFixture,tiff);auto image=readImage(path);require(image.color(),"RGB was converted to monochrome");
             double error=0;for(size_t i=0;i<image.rgb.size();++i)error=std::max(error,std::abs(image.rgb[i]-colorFixture.p[i]/65535.));require(error<(tiff?1e-7:1./255),"channel order or source depth changed");}

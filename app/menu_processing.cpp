@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QXmlStreamReader>
 #include "observation.h"
+#include "rust_post.h"
 
 namespace {
 int integer(const Params& p,const char* key,int initial,int low,int high){
@@ -88,9 +89,17 @@ sms::Image bin(const sms::Image& im,const Params& p){
     }
     return out;
 }
-sms::Image median(const sms::Image& im,const Params& p,bool impulse){
+sms::Image median(sms::Image im,const Params& p,bool impulse){
     const int radius=integer(p,"radius",1,1,3);
-    const float threshold=float(number(p,"threshold",.05,0,1));sms::Image out(im.w,im.h,im.c);
+    const float threshold=float(number(p,"threshold",.05,0,1));
+#ifdef PP_RUST_SHARPEN
+    PpSpatial settings{};
+    settings.mode=impulse?PP_SPATIAL_IMPULSE:PP_SPATIAL_MEDIAN;
+    settings.radius=radius;
+    settings.threshold=threshold;
+    return pp::rust::spatial(std::move(im),settings);
+#else
+    sms::Image out(im.w,im.h,im.c);
     #pragma omp parallel for if(im.p.size()>150000)
     for(int y=0;y<im.h;++y){
         std::array<float,49> neighbors;
@@ -119,6 +128,33 @@ sms::Image median(const sms::Image& im,const Params& p,bool impulse){
         }
     }
     return out;
+#endif
+}
+
+sms::Image bilateral(sms::Image image,const Params& p){
+    const int radius=integer(p,"radius",2,1,12);
+    const float sigma=float(number(p,"sigma",1.5,.1,16)),range=float(number(p,"range",.10,.001,4));
+#ifdef PP_RUST_SHARPEN
+    PpSpatial settings{};
+    settings.mode=PP_SPATIAL_BILATERAL;settings.radius=radius;
+    settings.sigma=sigma;settings.range=range;
+    return pp::rust::spatial(std::move(image),settings);
+#else
+    sms::Image result(image.w,image.h,image.c);
+    #pragma omp parallel for if(image.p.size()>150000)
+    for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x)for(int c=0;c<image.c;++c){
+        const double center=image.at(x,y,c);
+        double sum=0,total=0;
+        for(int dy=-radius;dy<=radius;++dy)for(int dx=-radius;dx<=radius;++dx){
+            const double v=image.at(std::clamp(x+dx,0,image.w-1),std::clamp(y+dy,0,image.h-1),c);
+            const double delta=(v-center)/range;
+            const auto w=std::exp(-.5*((dx*dx+dy*dy)/(double(sigma)*sigma)+delta*delta));
+            sum+=w*v;total+=w;
+        }
+        result.at(x,y,c)=float(sum/total);
+    }
+    return result;
+#endif
 }
 }
 
@@ -136,8 +172,18 @@ sms::Image menuImage(sms::Image im,const QString& op,const Params& p){
         return sms::warpRigid(im,{-float(number(p,"x",0,-32000,32000)),-float(number(p,"y",0,-32000,32000))},
                               -float(number(p,"angle",0,-180,180)),interp);
     }
-    if(op=="menu-gaussian")return sms::blur(im,float(number(p,"sigma",1,0,12)));
-    if(op=="menu-median"||op=="menu-impulse")return median(im,p,op=="menu-impulse");
+    if(op=="menu-gaussian"){
+        const float sigma=float(number(p,"sigma",1,0,12));
+#ifdef PP_RUST_SHARPEN
+        PpSpatial settings{};
+        settings.mode=PP_SPATIAL_GAUSSIAN;settings.sigma=sigma;
+        return pp::rust::spatial(std::move(im),settings);
+#else
+        return sms::blur(im,sigma);
+#endif
+    }
+    if(op=="menu-median"||op=="menu-impulse"||op=="denoise")return median(std::move(im),p,op=="menu-impulse");
+    if(op=="bilateral")return bilateral(std::move(im),p);
     if(op=="menu-vancittert"){
         const int iterations=integer(p,"iterations",4,0,40);const double step=number(p,"relax",.6,.01,1);
         const float sigma=float(number(p,"sigma",1,.1,8));sms::Image estimate=im;
@@ -149,9 +195,16 @@ sms::Image menuImage(sms::Image im,const QString& op,const Params& p){
     }
     if(op=="menu-invert"){for(auto& v:im.p)v=1.f-v;return im;}
     if(op=="menu-gamma"){
-        const double exponent=1./number(p,"gamma",1,.05,10),gain=number(p,"gain",1,0,16),offset=number(p,"offset",0,-1,1);
+        const double gamma=number(p,"gamma",1,.05,10),gain=number(p,"gain",1,0,16),offset=number(p,"offset",0,-1,1);
+#ifdef PP_RUST_SHARPEN
+        PpStretch stretch{};
+        stretch.mode=PP_STRETCH_GAMMA;stretch.gamma=gamma;stretch.gain=gain;stretch.offset=offset;
+        return pp::rust::stretch(std::move(im),stretch);
+#else
+        const double exponent=1./gamma;
         for(auto& v:im.p)v=float(gain*std::copysign(std::pow(std::abs(double(v)),exponent),v)+offset);
         return im;
+#endif
     }
     if(op=="menu-rgb-gain"||op=="menu-saturation"){
         if(im.c!=3)throw std::runtime_error("此处理需要 RGB 图像");

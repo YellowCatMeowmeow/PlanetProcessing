@@ -7,21 +7,6 @@
 
 static constexpr auto processFormat="application/x-planetprocessing-live-process";
 static QPointer<ApplyDrop> activeDrop;
-QVariantList storeSteps(const QVector<ProcessStep>& steps){
-    QVariantList items;
-    for(const auto& s:steps)items<<QVariantMap{{"id",s.tool->id},{"values",s.values},{"copy",s.copy}};
-    return items;
-}
-QVector<ProcessStep> restoreSteps(const QVariantList& items){
-    QVector<ProcessStep> steps;
-    for(const auto& item:items){
-        const auto data=item.toMap();auto params=data["values"].toMap();const auto* tool=restoreTool(data["id"].toString(),params);
-        if(!tool || tool->command.isEmpty())return {};
-        steps<<ProcessStep{tool,params,data.value("copy",true).toBool()};
-    }
-    return steps;
-}
-
 ProcessDrop::ProcessDrop(const Tool& tool,QWidget* handle,const QVariantMap& values,bool copy)
     : ProcessDrop({ProcessStep{&tool,values,copy}},handle,copy) {}
 ProcessDrop::ProcessDrop(QVector<ProcessStep> list,QWidget* handle,bool copy)

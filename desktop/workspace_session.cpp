@@ -23,6 +23,13 @@ QString storedPath(const QDir& base,const QString& path,bool reading){
 }
 QVariantMap mapParameters(const Tool& tool,QVariantMap params,const QDir& base,bool reading){
     for(const auto& f:tool.fields)if(f.file&&params.contains(f.key))params[f.key]=storedPath(base,params[f.key].toString(),reading);
+    if(tool.id=="solar-screen"||tool.id=="script-solar-timelapse"){
+        auto selected=params.value("screen-selection").toMap();
+        if(selected.contains("source")){
+            selected["source"]=storedPath(base,selected["source"].toString(),reading);
+            params["screen-selection"]=selected;
+        }
+    }
     if(tool.id=="analyze"&&params.contains("ranking"))params["ranking"]=storedPath(base,params["ranking"].toString(),reading);
     if(tool.id=="image-container"){
         for(const auto* key:{"images","results"})if(params.contains(key)){
@@ -30,14 +37,16 @@ QVariantMap mapParameters(const Tool& tool,QVariantMap params,const QDir& base,b
             for(auto& item:items){auto row=item.toMap();row["path"]=storedPath(base,row.value("path").toString(),reading);item=row;}
             params[key]=items;
         }
-    }else if(tool.id=="process-container"){
-        auto steps=params.value("steps").toList();
+    }else if(tool.id=="process-container"||tool.id=="script-solar-timelapse"){
+        const auto key=tool.id=="process-container"?"steps":"detail-steps";
+        if(!params.contains(key))return params;
+        auto steps=params.value(key).toList();
         for(auto& item:steps){
             auto row=item.toMap();const auto* step=findTool(row.value("id").toString());
             if(step&&!step->command.isEmpty())row["values"]=mapParameters(*step,row.value("values").toMap(),base,reading);
             item=row;
         }
-        params["steps"]=steps;
+        params[key]=steps;
     }
     return params;
 }

@@ -291,6 +291,7 @@ void PreviewWindow::updateRoiControls(){
 }
 void PreviewWindow::request(const QString& path,const Tool* tool,const QVariantMap& params,QWidget* source,bool debounce,int sequenceFrame){
     const auto stamp=params.value("source-stamp").toULongLong();
+    const bool sameFrame=debounce&&owner==source&&property("sequenceFrame").toInt()==sequenceFrame;
     documentPreview=!tool&&source&&source->property("documentPreview").toBool();
     containerPreview=!tool&&source&&source->property("containerPreview").toBool();
     const bool media=(documentPreview||containerPreview)&&sequenceFrame>=0&&isSequence(path);
@@ -332,7 +333,7 @@ void PreviewWindow::request(const QString& path,const Tool* tool,const QVariantM
     setProperty("loaded",false);setProperty("source",path);setWindowTitle("预览 · "+(tool?tool->name:QString("原图")));
     const auto name=assetName?assetName(path):QFileInfo(path).fileName();
     caption->setText(name);caption->setToolTip(path);
-    if(!same||sequenceFrame>=0)pages->setCurrentWidget(message);
+    if(!same||(sequenceFrame>=0&&!sameFrame))pages->setCurrentWidget(message);
     statistics->setEnabled(false);
     arguments.clear();servicePath=path;serviceFrame=qMax(0,sequenceFrame);serviceStamp=stamp;
     if(process.state()==QProcess::Running)process.kill();
@@ -360,6 +361,8 @@ void PreviewWindow::request(const QString& path,const Tool* tool,const QVariantM
 void PreviewWindow::showStatistics(){stats->setChecked(true);}
 void PreviewWindow::clearJob(){
     resetAlignment();
+    disconnect(animationOwner);
+    animationFps=0;
     playback->close();
     jobRunner.reset();
     jobProgress->reset();
@@ -369,7 +372,8 @@ void PreviewWindow::clearJob(){
     jobDirectory.reset();jobSteps.clear();jobCaption.clear();jobResultName.clear();jobSampling.clear();
     const QSignalBlocker block(previewOutputs);previewOutputs->clear();outputControls->hide();
 }
-void PreviewWindow::requestJob(const QString& path,const QVector<ProcessStep>& steps,QWidget* source,bool debounce,bool alignment){
+void PreviewWindow::requestJob(const QString& path,const QVector<ProcessStep>& steps,QWidget* source,bool debounce,bool alignment,
+                               double fps,const QString& animationRange){
     clearPoints();owner=source;++requested;pending=false;delay.stop();cancelService();
     clearJob();pipeline.clear();arguments.clear();servicePath.clear();serviceSteps=QJsonArray{};jobSteps=steps;
     alignmentPreview=alignment;
@@ -380,10 +384,22 @@ void PreviewWindow::requestJob(const QString& path,const QVector<ProcessStep>& s
     caption->setToolTip(path);updateComparison();
     pages->setCurrentWidget(message);
     if(process.state()==QProcess::Running)process.kill();
+    if(fps>0){
+        animationFps=fps;
+        jobSampling=animationRange+QString(" · %1 fps").arg(fps,0,'g',6);
+        setWindowTitle("预览 · 动态效果");
+        animationOwner=connect(source,&QObject::destroyed,this,[this]{
+            if(animationFps>0&&!owner)close();
+        },Qt::QueuedConnection);
+        if(steps.isEmpty()&&isSequence(path)){presentMedia(path,0);return;}
+    }
     if(steps.isEmpty()||!accepts(*steps.front().tool,path)){message->setText("请选择与处理流程兼容的素材");return;}
     if(!directory.isValid()){message->setText("无法创建预览临时目录");return;}
-    message->setText(alignment?"正在准备 AP 参考图…":"正在试运行预览…");pending=true;
+    message->setText(alignment?"正在准备 AP 参考图…":animationFps>0?"正在处理动态预览帧…":"正在试运行预览…");pending=true;
     if(debounce)delay.start(350);else startPending();
+}
+void PreviewWindow::markAnimationStale(QWidget* source){
+    if(animationFps>0&&follows(source))setWindowTitle("预览 · 动态效果（参数已更改）");
 }
 void PreviewWindow::requestAlignmentPoints(const QString& path,const ProcessStep& step,QWidget* source,
                                            std::function<QString(const QVector<QRect>*)> save){
@@ -646,7 +662,7 @@ void PreviewWindow::presentMedia(const QString& path,int frame,std::shared_ptr<Q
     setProperty("sequenceFrame",-1);setProperty("loaded",false);
     message->setText("正在准备播放…");pages->setCurrentWidget(message);updateComparison();
     playback->configure(stats->isChecked(),statsRegion,false);
-    playback->open(path,frame,std::move(lease));
+    playback->open(path,frame,std::move(lease),animationFps);
 }
 void PreviewWindow::presentJob(const Tool& tool,const QString& output,const QByteArray& reply){
     if(alignmentPreview){

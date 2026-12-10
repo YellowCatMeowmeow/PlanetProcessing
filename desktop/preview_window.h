@@ -29,11 +29,14 @@ public:
     explicit PreviewWindow(PreviewClient* service=nullptr);
     ~PreviewWindow() override;
     void request(const QString& path,const Tool* tool,const QVariantMap& params,QWidget* source,bool debounce,int sequenceFrame=-1);
-    void requestJob(const QString& path,const QVector<ProcessStep>& steps,QWidget* source,bool debounce,bool alignment=false);
+    void requestJob(const QString& path,const QVector<ProcessStep>& steps,QWidget* source,bool debounce,bool alignment=false,
+                    double animationFps=0,const QString& animationRange={});
+    void markAnimationStale(QWidget* source);
     void requestAlignmentPoints(const QString& path,const ProcessStep& step,QWidget* source,
                                 std::function<QString(const QVector<QRect>*)> save);
     bool followsAlignment(QWidget* source) const {return alignmentPreview&&follows(source);}
     bool follows(QWidget* source) const {return isVisible() && owner==source;}
+    bool rendering() const {return pending||!serviceRequestId.isEmpty()||!serviceBeforeId.isEmpty()||process.state()!=QProcess::NotRunning;}
     bool followsDocument() const {return isVisible() && documentPreview;}
     bool standaloneView() const {return isVisible() && ((rawStatic&&!containerPreview)||documentPreview||pointOwner);}
     void showStatistics();
@@ -91,6 +94,8 @@ private:
     std::unique_ptr<PreviewPlayback> playback;
     QVector<ProcessStep> jobSteps;
     QString jobCaption,jobSampling;
+    double animationFps=0;
+    QMetaObject::Connection animationOwner;
     bool jobPublished=false;
     QProcess process;
     QTimer delay;

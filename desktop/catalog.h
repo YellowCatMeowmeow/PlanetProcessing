@@ -38,6 +38,8 @@ struct ProcessStep {
     QVariantMap values;
     bool copy=true;
 };
+QVariantList storeSteps(const QVector<ProcessStep>&);
+QVector<ProcessStep> restoreSteps(const QVariantList&);
 const QVector<Tool>& catalog();
 const QVector<Tool>& containerTools();
 const QVector<Tool>& scriptTools();
@@ -52,6 +54,8 @@ struct ToolModes {QString title, group;QStringList ids;};
 const ToolModes* modesFor(const QString& id);
 QStringList stackModeArguments(const Tool&,const QString&,const QString&,QVariantMap);
 QStringList argumentsFor(const Tool&,const QString& input,const QString& output,const QVariantMap&);
+inline constexpr auto solarFrameExclusionFile="excluded-frames.txt";
+QByteArray solarFrameExclusionRecord(const QVariantMap& params,const QString& input);
 QString outputPath(const Tool&,const QString& dir,const QString& input={},const QVariantMap& params={},bool copy=true);
 bool acceptsStillAndSequence(const Tool&);
 QString engineName(Engine);

@@ -5,6 +5,7 @@
 #include "quality_ranking.h"
 #include "image_statistics.h"
 #include "framewise_operations.h"
+#include "solar_sequence_list.h"
 #include "channel_names.h"
 #include "preview_pixels.h"
 #include "preview_service.h"
@@ -23,6 +24,10 @@
 #include "panel_filters.h"
 #include "richardson_lucy.h"
 #include "planet_disk.h"
+#include "rust_post.h"
+#ifdef PP_RUST_SHARPEN
+#include "rust_sharpen.h"
+#endif
 #include "planetcapture/processing/calibration.hpp"
 #include <QCoreApplication>
 #include <QGuiApplication>
@@ -312,6 +317,24 @@ static sms::Image luminanceFilter(sms::Image image, const QString& op, const Par
     const bool automatic=op=="autostf";
     const double mix=automatic?number(p,"blend",1,0,1):1;
     if(automatic && mix==0)return image;
+#ifdef PP_RUST_SHARPEN
+    if(automatic||op=="stretch"){
+        PpStretch settings{};
+        if(automatic){
+            settings.mode=PP_STRETCH_AUTO;
+            settings.blend=mix;
+            settings.black_percent=number(p,"black-percent",.25,0,10);
+            settings.white_percent=number(p,"white-percent",99.75,90,100);
+        }else{
+            settings.mode=PP_STRETCH_MIDTONES;
+            settings.black=number(p,"black",0,0,1);
+            settings.white=number(p,"white",1,0,1);
+            settings.midtones=number(p,"mid",.35,.001,.999);
+            if(settings.white<=settings.black)throw std::runtime_error("White point must exceed black point");
+        }
+        return pp::rust::stretch(std::move(image),settings);
+    }
+#endif
     solar::Image luminance;luminance.w=image.w;luminance.h=image.h;
     if(image.c==1)luminance.p=std::move(image.p);
     else luminance.p=sms::gray(image).p;
@@ -383,11 +406,18 @@ static sms::Image shiftRgb(sms::Image image,const Params& params){
     if(image.c!=3)throw std::runtime_error("通道微调需要 RGB 图像");
     const auto method=params.value("resampling","限幅双三次");
     if(method!="限幅双三次"&&method!="双线性")throw std::runtime_error("未知的插值方式");
+#ifdef PP_RUST_SHARPEN
+    PpChannelShift shifts[2]{};
+#else
     const auto resampling=method=="双线性"?sms::Resampling::Linear:sms::Resampling::Cubic;
+#endif
     for(int c:{0,2}){
         const QString color=c==0?"red":"blue";
         const auto dx=float(number(params,color+"-x",0,-64,64)),dy=float(number(params,color+"-y",0,-64,64));
         const auto scale=float(number(params,color+"-scale",1,.9,1.1));
+#ifdef PP_RUST_SHARPEN
+        shifts[c/2]={dx,dy,scale};
+#else
         if(dx==0&&dy==0&&scale==1)continue;
         sms::Image plane(image.w,image.h);
         for(size_t i=0;i<plane.p.size();++i)plane.p[i]=image.p[i*3+c];
@@ -395,7 +425,12 @@ static sms::Image shiftRgb(sms::Image image,const Params& params){
         // controls describe movement of the feature on the displayed image.
         plane=sms::warpChannel(plane,{{-dx,-dy},scale},resampling);
         for(size_t i=0;i<plane.p.size();++i)image.p[i*3+c]=plane.p[i];
+#endif
     }
+#ifdef PP_RUST_SHARPEN
+    const auto io=pp::rust::pixels(image);
+    pp::rust::checked(pp_rgb_shift(&io,shifts,method!="双线性"),"RGB 通道微调失败");
+#endif
     return image;
 }
 static sms::Image composeLrgb(sms::Image image,const Params& params,QJsonObject* alignment,const ChannelFrames* frames){
@@ -438,6 +473,20 @@ static sms::Image colorCalibration(sms::Image image,const Params& p,QJsonObject*
         if((w==0)!=(h==0))throw std::runtime_error("采样框宽高必须同时大于 0");
         return sms::Rect{x,y,w,h};
     };
+    const auto white=region("white"),background=region("background");
+    if(!white.w&&!background.w)throw std::runtime_error("请先选择白点或背景采样框");
+#ifdef PP_RUST_SHARPEN
+    const auto rectangle=[](sms::Rect r){return PpRect{uint32_t(r.x),uint32_t(r.y),uint32_t(r.w),uint32_t(r.h)};};
+    const auto w=rectangle(white),b=rectangle(background);
+    const auto io=pp::rust::pixels(image);
+    PpColorReport color{};
+    checkPreviewCancellation();
+    pp::rust::checked(pp_color_calibrate(&io,&w,&b,&color),"白点采样在每个通道都应亮于背景，请重新选择");
+    const auto& whiteMean=color.white;
+    const auto& blackMean=color.background;
+    const auto& gain=color.gain;
+    const auto& offset=color.offset;
+#else
     auto means=[&](sms::Rect area){
         std::array<double,3> values{};
         if(area.w==0)return values;
@@ -450,8 +499,6 @@ static sms::Image colorCalibration(sms::Image image,const Params& p,QJsonObject*
         for(auto& value:values)value/=count;
         return values;
     };
-    const auto white=region("white"),background=region("background");
-    if(!white.w&&!background.w)throw std::runtime_error("请先选择白点或背景采样框");
     const auto whiteMean=means(white),blackMean=means(background);
     auto luminance=[](const auto& values){return .2126*values[0]+.7152*values[1]+.0722*values[2];};
     std::array<double,3> gain{1,1,1},offset{};
@@ -467,6 +514,7 @@ static sms::Image colorCalibration(sms::Image image,const Params& p,QJsonObject*
     #pragma omp parallel for if(image.p.size()>200000)
     for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x)
         for(int c=0;c<3;++c)image.at(x,y,c)=float(gain[c]*image.at(x,y,c)+offset[c]);
+#endif
     if(report){
         auto box=[](sms::Rect area){return QJsonArray{area.x,area.y,area.w,area.h};};
         auto channels=[](const auto& values){return QJsonArray{values[0],values[1],values[2]};};
@@ -479,6 +527,9 @@ static sms::Image colorCalibration(sms::Image image,const Params& p,QJsonObject*
 
 static sms::Image process(sms::Image image,const QString& op,const Params& p,sms::Observation& observation,
                           QJsonObject* measurement,const ChannelFrames* frames) {
+#ifdef PP_RUST_SHARPEN
+    if(usesRustSharpening(op))return rustSharpen(std::move(image),op,p,observation);
+#endif
     static const QStringList protectable{"wavelet","wavelet-layers","rwv-wavelets","rl","wiener","unsharp",
         "imppg-rl","imppg-usm","imppg-fixed-usm"};
     if(p.value("edge-rind")=="1"&&protectable.contains(op)){
@@ -491,6 +542,15 @@ static sms::Image process(sms::Image image,const QString& op,const Params& p,sms
 
 static sms::Image processPixels(sms::Image image,const QString& op,const Params& p,sms::Observation& observation,
                                 QJsonObject* measurement,const ChannelFrames* frames) {
+    if(op=="solar-colorize"){
+        const auto text=p.value("gradient-stops");
+        const auto gradient=text.isEmpty()?solar::paletteGradient(solar::Palette::Halpha):solar::parseGradient(text.toStdString());
+        const auto light=sms::gray(std::move(image));
+        sms::Image output;
+        output.w=light.w;output.h=light.h;output.c=3;
+        output.p=solar::colorize(light.p,gradient,p.value("invert")=="启用"||p.value("invert")=="1",number(p,"saturation",1,0,3));
+        return output;
+    }
     if(op=="disk-calibration"){
         QJsonObject scratch;
         return observingOverlay(image,measurementGeometry(p.value("source-file"),p),observation,measurement?*measurement:scratch);
@@ -502,12 +562,13 @@ static sms::Image processPixels(sms::Image image,const QString& op,const Params&
         return previewPipeline(std::move(image),p.value("preset"),observation,p.value("source-file"));
     }
     if(op=="registax-original"){
-        for(const auto& settings:registaxSettings(p.value("preset")))image=luminanceFilter(std::move(image),"rwv-wavelets",settings);
+        for(const auto& settings:registaxSettings(p.value("preset")))image=process(std::move(image),"rwv-wavelets",settings,observation);
         return image;
     }
     if(op=="imppg-original"||op=="imppg-channel-settings")return imppgRecipe(std::move(image),op,p);
+    if(op=="curve")return nativeFilter(std::move(image),"imppg-points",p);
     if(op.startsWith("astro-")||op.startsWith("imppg-")||op=="registax-filter")return nativeFilter(std::move(image),op,p);
-    if(op.startsWith("menu-"))return menuImage(std::move(image),op,p);
+    if(op.startsWith("menu-")||op=="denoise"||op=="bilateral")return menuImage(std::move(image),op,p);
     if(op=="resize")return panelFilter(std::move(image),op,p);
     if(op=="stretch"){
         const auto mode=p.value("stretch-mode","midtones");
@@ -578,6 +639,7 @@ static sms::Image processPixels(sms::Image image,const QString& op,const Params&
     }
     if(op=="diskgrid"||op=="diskmap"||op=="derotate"||op=="derotate-rgb"||op=="saturn-rings"||op=="satellite-offset"||op=="surface-distance"||op=="latitude-convert"||op=="longitude-rate")
         return planetImage(std::move(image),op,measurementGeometry(p.value("source-file"),p),observation,measurement);
+    if(op=="auto-stretch")return luminanceFilter(std::move(image),"autostf",p);
     if (op == "wavelet" || op=="wavelet-layers" || op == "wiener" || op == "rl" || op == "stretch" || op=="autostf") return luminanceFilter(std::move(image), op, p);
     if(op=="rgb-shift")return shiftRgb(std::move(image),p);
     if(op=="color-calibrate")return colorCalibration(std::move(image),p,measurement);
@@ -627,7 +689,16 @@ static sms::Image processPixels(sms::Image image,const QString& op,const Params&
                 *measurement={{"format","planetprocessing-rgb-alignment/1"},{"source",p.value("source-file")},
                               {"mode",mode},{"red",channel(measured[0])},{"blue",channel(measured[1])}};
             }
-        }else sms::prefilterChroma(image,float(number(p,"sigma",1,0,3)));
+        }else{
+            const auto sigma=float(number(p,"sigma",1,0,3));
+#ifdef PP_RUST_SHARPEN
+            PpSpatial spatial{};
+            spatial.mode=PP_SPATIAL_CHROMA;spatial.sigma=sigma;
+            return pp::rust::spatial(std::move(image),spatial);
+#else
+            sms::prefilterChroma(image,sigma);
+#endif
+        }
     } else if (op == "unsharp"){
         const auto mode=p.value("usm-mode","classic");
         if(mode=="fixed"||mode=="adaptive"){
@@ -689,6 +760,11 @@ static QJsonObject applyFramesOutput(const sms::SerReader& reader,const QString&
     if(!frames.isValid())throw std::runtime_error("无法创建 FITS 序列目录");
     QSaveFile manifest(output);
     if(!manifest.open(QIODevice::WriteOnly))throw std::runtime_error(manifest.errorString().toStdString());
+    auto hints=pp::SolarSequenceHints::read(input.toStdWString());
+    if(!supportsSolarDetailProcessing(operation)&&!QStringList{"imppg-points","stretch","solar-colorize"}.contains(operation))
+        hints.validArea.reset();
+    const auto header=QByteArray::fromStdString(hints.header());
+    if(manifest.write(header)!=header.size())throw std::runtime_error(manifest.errorString().toStdString());
     QSize size;int channels=0;
     for(uint32_t index=0;index<reader.info.frames;++index){
         if(pp::progressSample(index,reader.info.frames))pp::workProgress(phase,index,reader.info.frames);

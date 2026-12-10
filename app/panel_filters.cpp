@@ -1,4 +1,5 @@
 #include "panel_filters.h"
+#include "rust_post.h"
 #include "fourier.hpp"
 #include <QPolygonF>
 #include <QTransform>
@@ -96,12 +97,20 @@ sms::Image levels(sms::Image im,const Params& p){
     const QString channel=p.value("channel","全部");
     const int index=QStringList{"R","G","B"}.indexOf(channel);
     if(channel!="全部"&&(index<0||im.c!=3))throw std::runtime_error("分通道处理需要 RGB 图像和有效的通道名称");
+#ifdef PP_RUST_SHARPEN
+    PpStretch stretch{};
+    stretch.mode=PP_STRETCH_LEVELS;
+    stretch.black=black;stretch.white=white;
+    stretch.gamma=1/inverseGamma;stretch.channel=index;
+    return pp::rust::stretch(std::move(im),stretch);
+#else
     const int step=index<0?1:im.c;
     for(size_t i=std::max(0,index);i<im.p.size();i+=step){
         const double v=std::clamp((im.p[i]-black)/(white-black),0.,1.);
         im.p[i]=float(inverseGamma==1?v:std::pow(v,inverseGamma));
     }
     return im;
+#endif
 }
 sms::Image canvas(const sms::Image& im,const Params& p){
     const auto margin=[&](const char* key){return int(number(p,key,0,0,2500));};
@@ -335,7 +344,15 @@ sms::Image panelFilter(sms::Image image,const QString& op,const Params& p){
     if(op=="panel-kernel"){
         sms::SharpenKernel k;const double divisor=number(p,"divisor",1,.001,99999);k.offset=float(number(p,"offset",0,-1,1));
         for(int y=0;y<5;++y)for(int x=0;x<5;++x)k.weights[y*5+x]=float(number(p,QString("k%1%2").arg(y).arg(x),x==2&&y==2?1:0,-999,999)/divisor);
+#ifdef PP_RUST_SHARPEN
+        PpSpatial settings{};
+        settings.mode=PP_SPATIAL_KERNEL;
+        settings.offset=k.offset;
+        std::copy_n(std::begin(k.weights),25,settings.weights);
+        return pp::rust::spatial(std::move(image),settings);
+#else
         sms::sharpen(image,k);return image;
+#endif
     }
     throw std::runtime_error("未知的滤镜");
 }

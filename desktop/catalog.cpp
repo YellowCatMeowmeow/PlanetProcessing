@@ -1,6 +1,7 @@
 #include "catalog.h"
 #include "catalog_fields.h"
 #include "catalog_consolidation.h"
+#include "solar_programs.h"
 #include "framewise_operations.h"
 #include "channel_names.h"
 #include <QDir>
@@ -304,7 +305,8 @@ const QVector<Tool>& catalog() {
         original("imppg-usm","自适应 USM","USM",Input::Image,{n("sigma","高斯 σ（px）",1.5,.2,8,2),n("min","暗区增益",1,0,5,2),n("max","亮区增益",1.5,0,5,2),n("threshold","亮度过渡中心",.25,0,1,3),n("width","过渡宽度",.1,.001,1,3)});
         original("imppg-fixed-usm","定增益 USM","U",Input::Image,{n("sigma","高斯 σ（px）",1.5,.2,8,2),n("amount","全图增益（1 为原图）",1.5,0,5,3)});
         original("imppg-curve","色调曲线","曲",Input::Image,{n("x","控制点输入",.5,.001,.999,3),n("y","控制点输出",.55,0,1,3)});
-        original("imppg-points","多控制点曲线","∿",Input::Image,{Field{"curve-points","输入 → 输出","[[0,0],[0.5,0.55],[1,1]]"}});
+        auto smoothCurve=choice("smooth","平滑曲线",{"0","1"},{"关闭","启用"});smoothCurve.switchFlag=true;
+        original("imppg-points","多控制点曲线","∿",Input::Image,{Field{"curve-points","输入 → 输出","[[0,0],[0.5,0.55],[1,1]]"},smoothCurve});
         original("wj-original","测量与去自转","WJ",Input::Sequence,{
             choice("module","原版操作",{"根据输入自动选择","图像测量","图像去自转","RGB 去自转","视频去自转","执行宏"}),
             recipe("preset","测量 / 配方 / 宏（可选）","测量、配方或宏 (*.ims *.icm *.ics *.drs *.wjm)"),
@@ -360,7 +362,10 @@ const QVector<Tool>& catalog() {
             choice("stack","合成方式",{"mean","median","min","max","sigma","dark-trail","light-trail"}),
             choice("stack-align","几何配准",{"none","disk","current"}),n("stack-step","帧步长",1,1,100000)}});
         items.push_back({"animate","导出延时动画",time,"▷",Input::Sequence,Engine::Solar,"export",{
-            choice("format","动画格式",{"mp4","gif"}),n("fps","帧率",15,.01,100,2),choice("mode","配准方式",{"none","texture","disk","hybrid"})}});
+            choice("format","输出格式",{"mp4","gif","tiff"}),n("fps","帧率",15,.01,100,2),
+            choice("mode","配准方式",{"none","texture","disk","hybrid"}),n("width","最大宽度（0 原宽）",0,0,8192),
+            n("match","帧间亮度匹配",.85,0,1,2),toggle("passthrough","直通编码")}});
+        items.append(solarPrograms());
         const QString rotation=measurementGroup;
         QVector<Field> pairFields{file("second","较晚拍摄的图像",true),choice("projection","输入类型",{"经纬等距地图","原始盘面"}),
             choice("target","测量天体",{"木星","土星","火星","其他"}),choice("system","经度系统",{"III","II","I","自定义"}),
@@ -508,7 +513,7 @@ const QVector<Tool>& catalog() {
             }
             if(t.input==Input::Image&&supportsFramewiseProcessing(t.command)){
                 auto format=choice("sequence-output","序列输出格式",{serOutput,floatingOutput});
-                if(QStringList{"panel-arithmetic","panel-kernel","difference","menu-bin","menu-gamma","imppg-exposure"}.contains(t.id))
+                if(QStringList{"panel-arithmetic","panel-kernel","difference","menu-bin","menu-gamma","imppg-exposure","solar-colorize"}.contains(t.id))
                     format.initial=floatingOutput;
                 t.fields<<format;
             }
@@ -581,7 +586,8 @@ const QVector<Tool>& scriptTools(){
         fusion<<file("green","可选 G 通道主图")<<file("blue","可选 B 通道主图")<<file("luma","可选 L 通道主图");
         return QVector<Tool>{{"script-as4","序列分析与叠加","脚本","Σ",Input::Sequence,Engine::Script,"script-as4",fields},
             {"script-derotation","多图定标与去自转合成","脚本","↻",Input::Sequence,Engine::Script,"script-derotation",fusion},
-            {"script-preprocess","行星序列预处理","脚本","⇥",Input::Sequence,Engine::Script,"script-preprocess",planetaryPreprocessFields()}};
+            {"script-preprocess","行星序列预处理","脚本","⇥",Input::Sequence,Engine::Script,"script-preprocess",planetaryPreprocessFields()},
+            {"script-solar-timelapse","太阳序列后期与延时","脚本","☀",Input::Sequence,Engine::Script,"script-solar-timelapse",solarScriptFields()}};
     }();
     return scripts;
 }
@@ -743,6 +749,10 @@ bool acceptsFile(const Field& field,const QString& path){
 }
 bool accepts(const Tool& t,const QString& path) {
     if(t.id=="script-as4")return accepts(*findTool("stack"),path);
+    if(QStringList{"script-solar-timelapse","solar-preview-sample","solar-screen","solar-photometry","solar-north","animate"}.contains(t.id)){
+        const QFileInfo file(path);
+        return file.isDir()||(file.isFile()&&QStringList{"ser","smslist"}.contains(file.suffix().toLower()));
+    }
     if(acceptsStillAndSequence(t)&&isImage(path))return true;
     if(t.id.startsWith("pipp-"))return isSequence(path);
     if(t.id=="disk-atlas"||t.id=="derotate-windows"||t.id=="animate"||t.id=="derotate-combine"||
@@ -792,6 +802,16 @@ QString outputPath(const Tool& t,const QString& dir,const QString& input,const Q
     }
     return QDir(dir).filePath(name);
 }
+QByteArray solarFrameExclusionRecord(const QVariantMap& params,const QString& input){
+    const auto mode=params.value("screen-mode").toString();
+    if(mode!="manual"&&mode!="both")return {};
+    const auto selection=params.value("screen-selection").toMap();
+    const auto excluded=selection.value("excluded").toString();
+    if(excluded.isEmpty())return {};
+    const auto chosen=QFileInfo(selection.value("source").toString()).canonicalFilePath();
+    if(chosen.isEmpty()||chosen.compare(QFileInfo(input).canonicalFilePath(),Qt::CaseInsensitive)!=0)return {};
+    return QByteArray::number(selection.value("count").toInt())+'\n'+excluded.toUtf8()+'\n';
+}
 QStringList argumentsFor(const Tool& t,const QString& input,const QString& output,const QVariantMap& params) {
     if(t.id.startsWith("as4-"))return stackModeArguments(t,input,output,params);
     QStringList args;
@@ -802,9 +822,33 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
     }
     else if(t.engine==Engine::Stack) args={t.command,input,"--output",output};
     else args={"--input",input,"--export",output,"--hf-strength","0","--lf-strength","0"};
+    if(t.id=="solar-screen"){
+        args<<"--screen-only";
+        if(params.value("screen-mode")=="manual")args<<"--manual-only";
+        if(!solarFrameExclusionRecord(params,input).isEmpty())
+            args<<"--exclude-frames-file"<<QFileInfo(output).dir().filePath(solarFrameExclusionFile);
+        if(params.contains("preview-frames"))args<<"--preview-frames"<<params.value("preview-frames").toString();
+    }
+    if(t.id=="solar-photometry")
+        args<<"--flat-output"<<"--format"<<params.value("solar-format","tiff").toString();
+    if(t.id=="solar-north"){
+        args<<"--linear"<<"--flat-output"<<"--format"<<"fits"<<"--mode"<<"none"<<"--match"<<"0";
+        const QString mode=params.value("north-mode","manual").toString();
+        if(mode!="none"){
+            args<<"--north-up";
+            if(mode=="manual")args<<"--north-angle"<<params.value("north-angle",0).toString();
+            if(mode=="gong")args<<"--gong-utc"<<params.value("gong-utc").toString();
+        }else if(params.value("mirror").toString()=="1")args<<"--north-up"<<"--north-angle"<<"0";
+    }
+    if(t.id=="animate"&&params.value("format")=="tiff")args<<"--flat-output";
     const bool nativeStack=t.id=="stack"&&params.value("drizzle",1).toDouble()==1;
     for(const auto& f:t.fields) {
         if(f.key=="sequence-output"||f.key=="preview-range")continue;
+        if(t.id=="solar-screen"&&(f.key=="screen-mode"||f.key=="screen-selection"||
+           (params.value("screen-mode")=="manual"&&(f.key=="threshold"||f.key=="require-disk"))))continue;
+        if(t.id=="solar-north"&&QStringList{"north-mode","north-angle","gong-utc"}.contains(f.key))continue;
+        if(t.engine==Engine::Solar&&f.key=="reference"&&params.value("manifest-reference").toBool())continue;
+        if(t.id=="animate"&&f.key=="mode"&&params.value("passthrough")=="启用")continue;
         if(nativeStack&&(f.key.startsWith("drizzle")||f.key=="pixfrac"))continue;
         const auto v=f.key=="drizzle-kernel"&&params.contains("pixfrac")&&!params.contains(f.key)?
             QString("square"):params.value(f.key,f.initial).toString();

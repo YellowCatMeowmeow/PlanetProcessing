@@ -40,11 +40,13 @@ static void dimensions(int w,int h){
 }
 static Image readFits(const fs::path& path){
     std::ifstream file(path,std::ios::binary);if(!file)throw std::runtime_error("Cannot open FITS");
-    int bitpix=0,naxis=0,w=0,h=0,planes=1;double scale=1,zero=0;size_t cards=0;bool ended=false;
+    int bitpix=0,naxis=0,w=0,h=0,planes=1;double scale=1,zero=0;size_t cards=0;bool ended=false,topDown=false;
     std::string card(80,' ');
     while(cards<100000&&file.read(card.data(),80)){++cards;std::string key=card.substr(0,8);key.erase(key.find_last_not_of(' ')+1);
         if(key=="END"){ended=true;break;}if(card[8]!='=')continue;
-        std::string value=card.substr(10);for(char& c:value)if(c=='D')c='E';
+        std::string value=card.substr(10);
+        if(key=="ROWORDER"){topDown=value.find("TOP-DOWN")!=std::string::npos;continue;}
+        for(char& c:value)if(c=='D')c='E';
         if(key=="BITPIX")bitpix=std::stoi(value);else if(key=="NAXIS")naxis=std::stoi(value);else if(key=="NAXIS1")w=std::stoi(value);else if(key=="NAXIS2")h=std::stoi(value);else if(key=="NAXIS3")planes=std::stoi(value);else if(key=="BSCALE")scale=std::stod(value);else if(key=="BZERO")zero=std::stod(value);
     }
     if(!ended||(naxis!=2&&!(naxis==3&&planes==3)))throw std::runtime_error("FITS requires a 2D primary HDU or a 3-plane RGB primary HDU");
@@ -57,7 +59,8 @@ static Image readFits(const fs::path& path){
             switch(bitpix){case 8:n=double(v);break;case 16:n=double(int16_t(v));break;case 32:n=double(int32_t(v));break;case -32:{uint32_t u=uint32_t(v);n=std::bit_cast<float>(u);break;}case -64:n=std::bit_cast<double>(v);break;}
             n=n*scale+zero;if(bitpix==8)n/=255.;else if(bitpix==16)n/=65535.;
             float pixel=std::isfinite(n)?float(n):0;
-            if(planes==3)out.rgb[(size_t(h-1-y)*w+x)*3+channel]=pixel;else out.at(x,h-1-y)=pixel;
+            const int rowY=topDown?y:h-1-y;
+            if(planes==3)out.rgb[(size_t(rowY)*w+x)*3+channel]=pixel;else out.at(x,rowY)=pixel;
         }}out.updateLuminance();return out;
 }
 Image readImage(const fs::path& path){

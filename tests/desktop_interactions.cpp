@@ -5,6 +5,8 @@
 #include "workspace_state.h"
 #include "workspace_support.h"
 #include "catalog_consolidation.h"
+#include "gradient_map_control.h"
+#include "script_workflow.h"
 #include "processing_queue.h"
 #include "asset_input.h"
 #include "core.h"
@@ -202,6 +204,11 @@ static void checkParameterControls(Workspace& host){
                 continue;
             }
             auto* slider=window->findChild<QSlider*>("slider_"+f.key);
+            if(f.key=="screen-selection"){
+                require(!slider&&window->findChild<QTableView*>("solarScreenFrames")&&defaults[f.key]==f.initial,
+                    "manual screening list lost its default selection");
+                continue;
+            }
             if(f.multiple){
                 auto* group=window->findChild<QWidget*>("value_"+f.key);
                 require(!slider&&group&&defaults[f.key]==f.initial,"multi-choice control lost its default");
@@ -242,6 +249,14 @@ static void checkParameterControls(Workspace& host){
                 continue;
             }
             if(f.initial.metaType().id()==QMetaType::QString){
+                if(f.key=="gradient-stops"){
+                    auto* gradient=window->findChild<GradientMapControl*>();
+                    require(!slider&&gradient&&QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()>=2,
+                        "missing default solar gradient");
+                    gradient->setValue(R"([{"pos":0,"color":"#000000","mid":0.25},{"pos":1,"color":"#ff6020","mid":0.5}])");
+                    require(request(window)->values[f.key].toString()==gradient->value(),"gradient was lost on drag");
+                    continue;
+                }
                 auto* edit=window->findChild<QLineEdit*>("value_"+f.key);
                 require(!slider&&edit&&edit->text()==f.initial.toString(),"wrong text parameter control");
                 const auto typed=f.key=="utc"?QString("2026-12-01T06:39:18Z"):QString("Tycho");
@@ -1673,6 +1688,280 @@ static int checkCompressedStack(Workspace& host,const QDir& dir,QString video) {
     return 0;
 }
 
+static void checkSolarScreenScrolling(Workspace& host,const QDir& dir,const QStringList& sourceFrames){
+    const auto path=dir.filePath("long-screening.smslist");
+    QFile manifest(path);require(manifest.open(QIODevice::WriteOnly),"cannot write long screening fixture");
+    for(int i=0;i<120;++i)manifest.write((sourceFrames.at(i%sourceFrames.size())+'\n').toUtf8());
+    manifest.close();
+    auto* window=host.openTool(*findTool("solar-screen"),{{"screen-mode","manual"}},path);
+    auto* table=window->findChild<QTableView*>("solarScreenFrames");
+    auto* picture=window->findChild<QWidget*>("solarScreenPicture");
+    require(table&&picture,"manual screening needs an inline frame preview");
+    until([&]{return table->isVisible()&&table->model()->rowCount()==120&&picture->property("previewedFrame").toInt()==1;});
+    table->setFocus();
+    auto scroll=[](QWidget* widget,int notches){
+        const auto point=widget->rect().center();
+        QWheelEvent event(point,widget->mapToGlobal(point),{},QPoint(0,notches*120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+        QApplication::sendEvent(widget,&event);
+    };
+    scroll(table->viewport(),-3);
+    require(table->verticalScrollBar()->value()>0&&table->currentIndex().row()==0,"wheel did not scroll the table independently of selection");
+    const QPoint pick(table->columnViewportPosition(1)+5,table->viewport()->height()/2);
+    const int destination=table->indexAt(pick).row();
+    require(destination>1,"long list did not reveal later frames");
+    QTest::mouseClick(table->viewport(),Qt::LeftButton,Qt::ShiftModifier,pick);
+    require(table->selectionModel()->selectedRows().size()==destination+1,"shift selection lost its anchor while scrolling");
+    until([&]{return picture->property("previewedFrame").toInt()==destination+1;});
+    scroll(picture,-1);
+    require(table->currentIndex().row()==destination+1,"wheel over the preview did not step to the next frame");
+    require(picture->property("previewedFrame").toInt()>0,"new selection cleared the displayed frame while decoding");
+    until([&]{return picture->property("previewedFrame").toInt()==destination+2;});
+    QTest::keyClick(table,Qt::Key_Up);
+    require(table->currentIndex().row()==destination&&picture->property("previewedFrame").toInt()==destination+1,
+        "returning to a cached frame did not display it immediately");
+    const auto* popup=host.findChild<QMdiSubWindow*>("sharedPreview");
+    require(!popup||!popup->isVisible(),"screening preview opened a window over the checklist");
+    window->close();
+}
+
+static void checkManualSolarScreen(Workspace& host,const QDir& dir,const QString& source){
+    const auto& tool=*findTool("script-solar-timelapse");
+    auto* window=host.openTool(tool,{{"reference",2},{"enable-align","0"},{"enable-photometry","0"},
+        {"enable-curve","0"},{"enable-detail","0"},{"enable-export","0"}},source);
+    auto* steps=window->findChild<QListWidget*>("solarWorkflowSteps");
+    auto* mode=window->findChild<QButtonGroup*>("value_screen-mode");
+    auto* table=window->findChild<QTableView*>("solarScreenFrames");
+    require(mode&&table&&steps,"missing manual frame controls");
+    mode->button(1)->click();
+    until([&]{return table->isVisible()&&table->model()->rowCount()>=4;});
+    require(steps->item(0)->checkState()==Qt::Checked,"selecting manual mode did not enable screening");
+    auto* frames=table->model();
+    const int total=frames->rowCount();
+    const auto secondPath=frames->index(1,2).data(Qt::ToolTipRole).toString();
+    table->setCurrentIndex(frames->index(1,2));
+    auto* picture=window->findChild<QWidget*>("solarScreenPicture");
+    until([&]{return picture&&picture->property("previewedFrame").toInt()==2;});
+    require(frames->setData(frames->index(1,0),Qt::Unchecked,Qt::CheckStateRole),"exclude checkbox rejected edit");
+    table->selectRow(2);
+    window->findChild<QPushButton*>("solarExcludeFrames")->click();
+    auto selected=[window]{return request(window)->values["screen-selection"].toMap();};
+    require(selected()["excluded"]=="2-3"&&selected()["count"]==total,"manual frame selection did not retain original indices");
+    window->findChild<QPushButton*>("solarRestoreFrames")->click();
+    require(selected()["excluded"]=="2","restore selected frame failed");
+    window->findChild<QPushButton*>("solarExcludeFrames")->click();
+
+    const auto recipe=solarAnimationStages({&tool,request(window)->values},false);
+    require(recipe.size()==1&&recipe.front().tool->id=="solar-screen"&&
+        recipe.front().values["preview-frames"]==solarAnimationSampleFrames,"dynamic preview must use manual selections before sampling");
+    require(!solarFrameExclusionRecord(recipe.front().values,source).isEmpty()&&
+        solarFrameExclusionRecord(recipe.front().values,dir.absolutePath()).isEmpty(),"frame choices must be bound to the input sequence");
+    steps->setCurrentRow(7);
+    window->findChild<QPushButton*>("solarPreviewAnimation")->click();
+    auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+    require(preview,"dynamic screening preview did not open");
+    auto* seek=preview->findChild<QSlider*>("previewSeek");
+    until([&]{return preview->property("loaded").toBool()&&seek->isVisible()&&seek->maximum()==total-2;},
+        std::source_location::current(),30000);
+    preview->close();
+
+    auto* run=window->findChild<QPushButton*>("run");
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),30000);
+    const auto output=host.selectedAsset();
+    require(output.endsWith("screened.smslist"),"manual screening did not publish a sequence");
+    QFile manifest(output);require(manifest.open(QIODevice::ReadOnly),"manual screening list unreadable");
+    auto lines=QString::fromUtf8(manifest.readAll()).split('\n',Qt::SkipEmptyParts);
+    require(lines.takeFirst()=="# pp-reference 1","excluded reference was not remapped to the nearest retained frame");
+    require(lines.size()==total-2&&!lines.contains(secondPath),"formal workflow did not exclude the selected frames");
+    std::cout<<"Manual solar screening retained "<<lines.size()<<" / "<<total<<" frames.\n";
+    QStringList sourceFrames;
+    for(int row=0;row<total;++row)sourceFrames<<frames->index(row,2).data(Qt::ToolTipRole).toString();
+    checkSolarScreenScrolling(host,dir,sourceFrames);
+}
+
+static void checkSolarScript(Workspace& host,const QDir& dir,const QString& realSource,const QString& results){
+    host.show();
+    if(!results.isEmpty())host.resultsDir=results;
+    QString source=realSource,firstImage;
+    if(source.isEmpty()){
+        source=dir.filePath("solar-frames");require(QDir().mkpath(source),"solar source folder");
+        for(int i=0;i<6;++i){
+            sms::Image image(169,149,1,.02f);
+            for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x){
+                const auto rho=std::hypot(x-84-i%3,y-74+i%2)/49.;
+                if(rho<1)image.at(x,y)=float(.17+.42*std::sqrt(1-rho*rho)+.035*std::sin(x*.61+y*.47));
+            }
+            const auto path=QDir(source).filePath(QString("solar-%1.fits").arg(i+1));
+            sms::writeFits(path.toStdWString(),image,sms::referenceObservation({},sms::parseUtc("2026-07-14T05:16:49.1234567Z")+i*40000000ull,"solar test"));
+            if(!i)firstImage=path;
+        }
+    }
+    const auto& tool=*findTool("script-solar-timelapse");
+    QVariantMap parameters{{"enable-screen","1"},{"enable-colorize","1"},{"enable-geometry","1"},{"north-mode","manual"},{"north-angle",2.},
+        {"auto-crop","1"},{"enable-crop","1"},{"crop-x",3},{"crop-y",3},{"enable-resize","1"},{"resize-mode","scale"},
+        {"resize-scale",90},{"export-width",realSource.isEmpty()?128:960},{"reference",2},{"screen-threshold",55},{"cloud",.3},
+        {"rl-iterations",10},{"rl-deringing","启用"}};
+    QStringList order;
+    const auto stages=workflowStages({&tool,parameters});
+    for(const auto& stage:stages)order<<stage.process.tool->id;
+    require(order==QStringList{"solar-screen","solar-photometry","imppg-points","rl","solar-colorize","solar-north","crop","resize","animate"},
+        "solar script order or fused photometry changed");
+    const auto linear=argumentsFor(*stages[1].process.tool,"input","output",stages[1].process.values);
+    require(linear.contains("--linear")&&linear.contains("--flat-output")&&linear.contains("fits")&&!linear.contains("--reference"),
+        "linear stage lost its format or the reference remapped by screening");
+    const auto encoder=argumentsFor(*stages.back().process.tool,"input","output",stages.back().process.values);
+    require(encoder.contains("--passthrough")&&encoder.value(encoder.indexOf("--match")+1)=="0","encoder may process brightness again");
+    auto* window=host.openTool(tool,parameters,source);
+    auto* list=window->findChild<QListWidget*>("solarWorkflowSteps");
+    auto* summary=window->findChild<QLabel*>("solarWorkflowSummary");
+    auto* reference=window->findChild<QSpinBox*>("solarReference");
+    auto* run=window->findChild<QPushButton*>("run");
+    require(list&&list->count()==8&&summary&&reference&&run,"solar script panel controls missing");
+    for(int i=0;i<8;++i)require(list->item(i)->checkState()==Qt::Checked,"enabled step not reflected in navigation");
+    require(reference->value()==2&&summary->text().contains("去薄云"),"reference or photometry did not reach the panel");
+    window->findChild<QPushButton*>("solarPreviewFrame")->click();
+    auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+    until([&]{return preview&&preview->property("loaded").toBool()&&preview->property("sequenceFrame").toInt()==1;},
+        std::source_location::current(),30000);
+    const auto still=static_cast<ImageView*>(preview->findChild<QWidget*>("previewPicture"))->currentFrame();
+    require(!still.isNull()&&still.pixelColor(still.rect().center()).red()>still.pixelColor(still.rect().center()).blue(),"representative preview is not colorized");
+    auto frame=[preview]{return static_cast<ImageView*>(preview->findChild<QWidget*>("previewPicture"))->currentFrame();};
+    list->setCurrentRow(3);
+    auto* curve=window->findChild<QWidget*>("toneCurveCanvas");
+    auto* erasePoint=window->findChild<QPushButton*>("removeCurvePoint");
+    require(curve&&curve->isVisible()&&erasePoint,"the solar curve must be editable inline");
+    auto pointCount=[window]{
+        return QJsonDocument::fromJson(request(window)->values["curve-points"].toString().toUtf8()).array().size();
+    };
+    const QRect graph=curve->rect().adjusted(26,12,-12,-24);
+    const QPoint start(graph.left()+graph.width()*2/5,graph.top()+graph.height()/2);
+    const QPoint moveTo(start.x(),graph.top()+graph.height()/8);
+    QTest::mousePress(curve,Qt::LeftButton,{},start);
+    require(pointCount()==4&&erasePoint->isEnabled(),"new curve point was not selected");
+    QMouseEvent move(QEvent::MouseMove,QPointF(moveTo),QPointF(curve->mapToGlobal(moveTo)),Qt::NoButton,Qt::LeftButton,{});
+    QApplication::sendEvent(curve,&move);
+    until([&]{return preview->property("loaded").toBool()&&frame()!=still;},std::source_location::current(),30000);
+    QTest::mouseRelease(curve,Qt::LeftButton,{},moveTo);
+    erasePoint->click();
+    require(pointCount()==3,"delete button did not remove the selected middle point");
+    until([&]{return preview->property("loaded").toBool()&&frame()==still;},std::source_location::current(),30000);
+    QTest::mouseClick(curve,Qt::LeftButton,{},start);
+    QTest::keyClick(curve,Qt::Key_Delete);
+    require(pointCount()==3,"Delete key did not remove the selected middle point");
+
+    list->setCurrentRow(4);
+    auto* details=window->findChild<QListWidget*>("solarDetailSteps");
+    require(details&&details->count()==1,"legacy sharpening parameters were not migrated");
+    auto* filter=host.openTool(*findTool("panel-notch"),{{"fx",.12}},source);
+    auto* container=host.openTool(*findTool("process-container"),{{"steps",storeSteps({{findTool("unsharp"),{{"amount",.24}}}})}},source);
+    require(dropAt(request(filter).get(),details->viewport()),"Fourier filter drop failed");
+    require(dropAt(request(container).get(),details->viewport()),"ordered program container drop failed");
+    auto* geometry=host.openTool(*findTool("crop"),{},source);
+    require(!dropAt(request(geometry).get(),details->viewport()),"geometry must stay in its own stage");
+    details->setCurrentRow(1);
+    window->findChild<QPushButton*>("solarDetailUp")->click();
+    auto detail=[window]{return restoreSteps(request(window)->values["detail-steps"].toList());};
+    auto checkOrder=[&]{
+        QStringList ids;
+        for(const auto& step:solarPreviewStages({&tool,request(window)->values}))ids<<step.tool->id;
+        require(ids.mid(0,5)==QStringList{"imppg-points","panel-notch","rl","unsharp","solar-colorize"},"solar preview detail order changed");
+        const auto pipeline=workflowStages({&tool,request(window)->values});
+        for(int i=0;i<3;++i){
+            const auto& step=pipeline.at(3+i).process;
+            require(step.tool->id==ids.at(i+1)&&step.values["sequence-output"]=="浮点 FITS 序列","detail stage lost its preview order or output format");
+        }
+    };
+    checkOrder();
+    window->findChild<QPushButton*>("solarDetailEdit")->click();
+    auto* editor=host.findChild<QMdiArea*>()->activeSubWindow();
+    require(editor&&editor->windowTitle().startsWith("图像细节处理"),"detail parameter editor did not open");
+    editor->findChild<QDoubleSpinBox*>("value_fx")->setValue(.19);
+    require(std::abs(detail().front().values["fx"].toDouble()-.19)<1e-7,"parameter editor did not update the dropped program");
+    auto* stepPresets=window->findChild<QToolButton*>("solarStagePresets_detail")->menu();
+    const auto detailFile=dir.filePath("solar-detail.json");
+    {FileDialogInput pick(detailFile);stepPresets->findChild<QAction*>("exportToolParameters")->trigger();}
+    require(QFileInfo::exists(detailFile),"detail parameter file was not exported");
+    QTimer::singleShot(0,[]{if(auto* dialog=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){
+        dialog->setTextValue("太阳网格与锐化");dialog->accept();
+    }});
+    stepPresets->findChild<QAction*>("saveToolPreset")->trigger();
+    window->findChild<QPushButton*>("solarDetailRemove")->click();
+    require(detail().size()==2,"detail removal did not update the workflow");
+    emit stepPresets->aboutToShow();
+    stepPresets->findChild<QMenu*>("loadToolPreset")->actions().front()->trigger();
+    checkOrder();
+    window->findChild<QPushButton*>("solarDetailRemove")->click();
+    {FileDialogInput pick(detailFile);stepPresets->findChild<QAction*>("importToolParameters")->trigger();}
+    checkOrder();
+    require(std::abs(detail().front().values["fx"].toDouble()-.19)<1e-7,"detail parameter file lost filter settings");
+    const auto clipRecipe=solarAnimationStages({&tool,request(window)->values},false);
+    require(clipRecipe.front().tool->id=="solar-preview-sample"&&clipRecipe[1].values["manifest-reference"].toBool()&&
+        clipRecipe.back().tool->id=="resize","dynamic preview must sample the input and skip encoding");
+    list->setCurrentRow(7);
+    auto* showAnimation=window->findChild<QPushButton*>("solarPreviewAnimation");
+    auto* playbackRange=window->findChild<QComboBox*>("solarAnimationRange");
+    require(showAnimation&&showAnimation->isVisible()&&playbackRange,"missing dynamic preview controls");
+    const auto savedEncoder=qgetenv("SOLARTIMELAB_FFMPEG");
+    qputenv("SOLARTIMELAB_FFMPEG","planetprocessing-preview-missing-ffmpeg.exe");
+    showAnimation->click();
+    auto* play=preview->findChild<QPushButton*>("previewPlay");
+    auto* seek=preview->findChild<QSlider*>("previewSeek");
+    until([&]{return preview->property("loaded").toBool()&&play->isVisible()&&play->text()=="暂停"&&seek->maximum()>1;},
+        std::source_location::current(),180000);
+    bool reachedLast=false;
+    until([&]{
+        if(seek->value()==seek->maximum())reachedLast=true;
+        return reachedLast&&seek->value()==1;
+    });
+    require(!QFileInfo::exists(host.resultsDir),"dynamic playback published a processing result");
+    if(realSource.isEmpty()){
+        playbackRange->setCurrentIndex(1);
+        require(preview->windowTitle().contains("参数已更改"),"preview range change left the old animation unmarked");
+        list->item(7)->setCheckState(Qt::Unchecked);
+        showAnimation->click();
+        until([&]{return preview->property("loaded").toBool()&&play->text()=="暂停"&&
+            preview->property("samplingDescription").toString().contains("完整序列");});
+        require(!QFileInfo::exists(host.resultsDir),"full preview published a processing result");
+        list->item(7)->setCheckState(Qt::Checked);
+    }
+    preview->close();
+    if(savedEncoder.isNull())qunsetenv("SOLARTIMELAB_FFMPEG");
+    else qputenv("SOLARTIMELAB_FFMPEG",savedEncoder);
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),180000);
+    QDirIterator movies(host.resultsDir,{"timelapse.mp4"},QDir::Files,QDirIterator::Subdirectories);
+    require(movies.hasNext(),"solar workflow did not create MP4");
+    const auto movie=movies.next();
+    require(QFileInfo(movie).size()>1000,"solar MP4 is empty");
+    std::cout<<"Solar workflow MP4: "<<movie.toStdString()<<'\n';
+    checkManualSolarScreen(host,dir,source);
+    if(!realSource.isEmpty())return;
+
+    for(int i:{0,5,6,7})list->item(i)->setCheckState(Qt::Unchecked);
+    until([&]{return !summary->text().contains("上色")&&!summary->text().contains("导出");});
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),35000);
+    require(host.selectedAsset().endsWith(".smslist"),"workflow without export did not retain its FITS list");
+
+    auto* color=host.openTool(*findTool("solar-colorize"),{},firstImage);
+    auto* gradient=color->findChild<GradientMapControl*>();
+    require(gradient,"standalone gradient editor missing");
+    gradient->setValue(R"([{"pos":0,"color":"#000000","mid":0.5},{"pos":1,"color":"#ff0000","mid":0.5}])");
+    auto* ramp=gradient->findChild<QWidget*>("gradientRamp");
+    require(ramp&&ramp->isVisible(),"gradient ramp unavailable");
+    QTest::mouseClick(ramp,Qt::LeftButton,{},QPoint(ramp->width()/2,39));
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()==3,"adding a gradient stop failed");
+    QTest::keyClick(ramp,Qt::Key_Delete);
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()==2,"removing a gradient stop failed");
+    const QPoint midpoint(ramp->width()/2,17),moved(ramp->width()*2/3,17);
+    QTest::mousePress(ramp,Qt::LeftButton,{},midpoint);
+    QMouseEvent drag(QEvent::MouseMove,QPointF(moved),QPointF(ramp->mapToGlobal(moved)),Qt::NoButton,Qt::LeftButton,{});
+    QApplication::sendEvent(ramp,&drag);
+    QTest::mouseRelease(ramp,Qt::LeftButton,{},moved);
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().first().toObject()["mid"].toDouble()>.6,
+        "dragging the gradient midpoint did not update its relative position");
+}
+
 int main(int argc,char** argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     std::cout<<std::unitbuf;
@@ -1695,6 +1984,7 @@ int main(int argc,char** argv) {
         QImage fixture(56,40,QImage::Format_RGB32);fixture.fill(QColor(90,40,20));require(fixture.save(a),"write image A");
         fixture.fill(QColor(45,112,96));require(fixture.save(b),"write image B");
         Workspace host(dir.filePath("settings.ini"));host.resultsDir=dir.filePath("results");
+        if(app.arguments().value(1)=="--solar-script"){checkSolarScript(host,dir,app.arguments().value(2),app.arguments().value(3));return 0;}
         if(app.arguments().value(1)=="--library"){checkReleaseHelp(host,dir);checkLibrary(host);checkWorkspaceComfort(dir);return 0;}
         if(app.arguments().value(1)=="--p1-ui"){
             host.show();

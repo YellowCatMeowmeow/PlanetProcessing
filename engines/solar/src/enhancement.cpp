@@ -35,6 +35,24 @@ std::vector<GradientStop> paletteGradient(Palette palette){
     return result;
 }
 
+std::vector<float> colorize(std::span<const float> luminance,std::span<const GradientStop> stops,bool invert,double saturation){
+    const std::vector<GradientStop> gradient(stops.begin(),stops.end());
+    std::vector<std::array<float,3>> lut(65536);
+    for(size_t i=0;i<lut.size();++i){
+        const double value=double(i)/65535.;
+        const auto rgb=gradientColor(gradient,invert?1-value:value);
+        const auto gray=.2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+        for(int c=0;c<3;++c)lut[i][c]=float(std::clamp(gray+(rgb[c]-gray)*saturation,0.,1.));
+    }
+    std::vector<float> output(luminance.size()*3);
+    Concurrency::parallel_for(size_t(0),luminance.size(),[&](size_t i){
+        const auto v=std::isnan(luminance[i])?0.f:std::clamp(luminance[i],0.f,1.f);
+        const auto& color=lut[size_t(v*65535+.5)];
+        std::copy(color.begin(),color.end(),output.begin()+3*i);
+    });
+    return output;
+}
+
 static int reflected(int coordinate,int length){
     if(length<=1)return 0;
     const int period=2*(length-1);

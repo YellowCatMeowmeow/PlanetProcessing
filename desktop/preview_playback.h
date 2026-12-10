@@ -1,4 +1,5 @@
 #pragma once
+#include <QElapsedTimer>
 #include <QImage>
 #include <QJsonObject>
 #include <QObject>
@@ -20,7 +21,7 @@ public:
     explicit PreviewPlayback(QWidget* parent);
     ~PreviewPlayback() override;
     QWidget* controls() const {return row;}
-    void open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease={});
+    void open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease={},double animationFps=0);
     bool matches(const QString& path) const;
     bool active() const {return bool(session);}
     void seek(int index);
@@ -50,10 +51,12 @@ private:
     QThread decoderThread;
     QObject* decoderWorker;
     QTimer tick;
+    QElapsedTimer frameClock;
     std::shared_ptr<Session> session;
     quint64 generation=0;
     std::optional<Request> presented;
     int desired=0,count=0,delayMs=67;
+    double animationFps=0;
     bool playing=false,busy=false,inspect=false,native=false;
     QRect region;
 };

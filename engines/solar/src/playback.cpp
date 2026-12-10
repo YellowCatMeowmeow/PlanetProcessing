@@ -91,7 +91,7 @@ std::shared_ptr<PlaybackCache> preparePlayback(const Sequence& sequence,const Se
     for(size_t i=0;i<sequence.frames.size();++i)
         if(sequence.frames[i].enabled&&sequence.frames[i].readable)indices.push_back(i);
     if(indices.empty())throw std::runtime_error("No enabled frames to play");
-    Image reference=readImage(sequence.frames.at(sequence.reference).path);
+    Image reference=readFrame(sequence,sequence.reference);
     Profile p=profile(reference,settings.black,settings.white);
     const bool analyzed=sequence.analyzed&&sequence.signature==analysisSignature(sequence,settings);
     // Bound temporary disk consumption to 2 GiB even for long recordings.
@@ -105,7 +105,7 @@ std::shared_ptr<PlaybackCache> preparePlayback(const Sequence& sequence,const Se
     for(size_t slot=0;slot<indices.size();++slot){
         checkCancel(cancel);
         const auto& frame=sequence.frames[indices[slot]];
-        Image source=readImage(frame.path);
+        Image source=readFrame(sequence,indices[slot]);
         Transform transform=frame.transform;double gain=frame.gain;
         if(!analyzed){
             Profile current=profile(source);

@@ -147,6 +147,17 @@ AnalysisCache& analysisCache(){static AnalysisCache cache;return cache;}
 }
 
 QString parameterProblem(const Tool& tool,const QVariantMap& params){
+    if(tool.id=="script-solar-timelapse"){
+        const auto stages=workflowStages({&tool,params});
+        if(stages.isEmpty())return "请启用至少一个含处理参数的太阳序列步骤";
+        for(const auto& stage:stages){
+            const auto problem=parameterProblem(*stage.process.tool,stage.process.values);
+            if(!problem.isEmpty())return problem;
+        }
+    }
+    if(tool.id=="solar-north"&&params.value("north-mode")=="gong"&&
+        !QDateTime::fromString(params.value("gong-utc").toString(),Qt::ISODate).isValid())
+        return "请填写有效的 GONG 拍摄 UTC";
     if(tool.id=="script-derotation"&&(params.value("green").toString().isEmpty()!=params.value("blue").toString().isEmpty()))
         return "可选 RGB 合成需要同时指定 G、B 通道主图";
     const bool local=tool.engine==Engine::Script&&params.value("selection")=="对齐点局部择优";
@@ -173,6 +184,14 @@ QString prepareJob(const Tool& tool,const QString& input,const QVariantMap& para
     job=QDir(root).absoluteFilePath(name);
     if(!QDir().mkpath(job))return "无法创建结果目录";
     output=outputPath(tool,job,input,params,copy);
+    if(tool.id=="solar-screen"){
+        const auto selected=solarFrameExclusionRecord(params,input);
+        if(!selected.isEmpty()){
+            QSaveFile file(QDir(job).filePath(solarFrameExclusionFile));
+            if(!file.open(QIODevice::WriteOnly)||file.write(selected)!=selected.size()||!file.commit())
+                return "无法写入手动筛帧清单";
+        }
+    }
     if(tool.engine==Engine::Image&&preservesChannel(tool)){
         const auto identity=channelIdentity(input);
         if(identity.letter.size()==1){
@@ -197,6 +216,13 @@ QStringList productPaths(const Tool& tool,const QString& output,const QByteArray
         return paths;
     }
     if(tool.id=="temporal")return {QDir(data["output"].toString()).filePath("stack_linear.fits")};
+    if(tool.engine==Engine::Solar){
+        const QDir dir(output);
+        if(tool.id=="solar-preview-sample")return {dir.filePath("preview.smslist")};
+        if(tool.id=="solar-screen")return {dir.filePath("screened.smslist")};
+        if(tool.id=="solar-photometry"||tool.id=="solar-north")return {dir.filePath("sequence.smslist")};
+        if(tool.id=="animate"&&QFileInfo(dir.filePath("sequence.smslist")).isFile())return {dir.filePath("sequence.smslist")};
+    }
     if(tool.id=="animate" || tool.id=="as3")return {};
     return {output};
 }
@@ -261,6 +287,7 @@ void ContainerRun::start(QVector<JobTarget> inputs,QVector<ProcessStep> recipe,b
     if(busy()||inputs.isEmpty()||recipe.isEmpty())return;
     targets=std::move(inputs);steps.clear();
     for(const auto& item:recipe)steps.append(workflowStages(item));
+    if(steps.isEmpty()){finished(0,1,false);return;}
     copy=makeCopy;directory=root;referenceSamples=referenceSampleLimit;
     targetIndex=0;stepIndex=0;errors=0;cancelled=false;input=channelSource=targets.front().path;
     if(display)display->start();

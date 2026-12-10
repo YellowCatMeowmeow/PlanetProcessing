@@ -19,6 +19,9 @@
 #include <iostream>
 #include <deque>
 #include <omp.h>
+#ifdef PP_RUST_SHARPEN
+#include "pp_ffi.h"
+#endif
 
 namespace {
 constexpr double rad=sms::pi/180.;
@@ -638,34 +641,41 @@ QJsonObject derotateWindows(const QString& source,const QString& output,const Pa
     return {{"directory",output},{"body",body},{"frames",qint64(count)},{"source_frames",qint64(reader.info.frames)},{"window_size",int(width)}};
 }
 
-void protectDerotatedLimb(const QString& source,int width,int height,double feather,
-                         std::span<const float> original,std::span<float> sharpened){
-    if(source.isEmpty()||feather<=0)return;
+std::optional<LimbProtection> resolveDerotatedLimb(const QString& source,int width,int height,double feather){
+    if(source.isEmpty()||feather<=0)return {};
     const QFileInfo frame(source);
-    if(!frame.fileName().startsWith("frame-")||!sms::isFitsPath(source.toStdWString()))return;
+    if(!frame.fileName().startsWith("frame-")||!sms::isFitsPath(source.toStdWString()))return {};
     QFile file(frame.dir().filePath("derotation.json"));
-    if(!file.open(QIODevice::ReadOnly)||file.size()>64*1024*1024)return;
+    if(!file.open(QIODevice::ReadOnly)||file.size()>64*1024*1024)return {};
     const auto report=QJsonDocument::fromJson(file.readAll()).object();
     const auto format=report["format"].toString();
-    if(format!="planetprocessing-planet-windows/1"&&format!="planetprocessing-jupiter-windows/1")return;
+    if(format!="planetprocessing-planet-windows/1"&&format!="planetprocessing-jupiter-windows/1")return {};
     const auto frames=report["frames"].toArray();
     bool validIndex=false;
     const int number=frame.completeBaseName().mid(6).toInt(&validIndex);
-    if(!validIndex||number<=0||number>frames.size()||frames[number-1].toObject()["file"]!=frame.fileName())return;
+    if(!validIndex||number<=0||number>frames.size()||frames[number-1].toObject()["file"]!=frame.fileName())return {};
     // All outputs use the ellipse of the first complete window's reference
     // exposure. This also recovers geometry from earlier versions' reports.
     const int reference=frames.first().toObject()["reference_frame"].toInt();
     const auto calibrations=report["calibrations"].toArray();
-    if(reference<=0||reference>calibrations.size())return;
+    if(reference<=0||reference>calibrations.size())return {};
     const auto geometry=calibrations[reference-1].toObject();
-    if(geometry["width"]!=width||geometry["height"]!=height)return;
+    if(geometry["width"]!=width||geometry["height"]!=height)return {};
     const auto cx=geometry["cx"].toDouble(),cy=geometry["cy"].toDouble();
     const auto rx=geometry["equatorial_radius_px"].toDouble(),ry=geometry["apparent_polar_radius_px"].toDouble();
-    if(rx<=0||ry<=0)return;
+    if(rx<=0||ry<=0)return {};
     const double angle=report["north_up"].toBool()?0:geometry["north_clockwise_deg"].toDouble()*rad;
+    return LimbProtection{cx,cy,rx,ry,angle,0,feather};
+}
+
+void protectDerotatedLimb(const QString& source,int width,int height,double feather,
+                         std::span<const float> original,std::span<float> sharpened){
+    const auto limb=resolveDerotatedLimb(source,width,height,feather);
+    if(!limb)return;
+    const auto [cx,cy,rx,ry,angle,inset,transition]=*limb;
     const auto c=std::cos(angle),s=std::sin(angle);
     const double minor=std::min(rx,ry);
-    const double fullStrength=1-feather/minor;
+    const double fullStrength=1-transition/minor;
     #pragma omp parallel for if(original.size()>180000)
     for(int y=0;y<height;++y)for(int x=0;x<width;++x){
         const double dx=x-cx,dy=y-cy;
@@ -676,7 +686,7 @@ void protectDerotatedLimb(const QString& source,int width,int height,double feat
             sharpened[i]=original[i];
             continue;
         }
-        const auto t=(1-r)*minor/feather;
+        const auto t=(1-r)*minor/transition;
         const auto weight=t*t*(3-2*t);
         sharpened[i]=float(std::lerp(double(original[i]),double(sharpened[i]),weight));
     }
@@ -833,6 +843,51 @@ sms::Image streamCalibrated(const std::vector<RotationInput>& inputs,std::span<c
     const auto reference=readCalibratedImage(inputs[anchor]);
     const auto ref=calibratedShape(inputs[anchor].calibration,body);
     sms::Image sum(reference.w,reference.h,reference.c);
+#ifdef PP_RUST_SHARPEN
+    const auto rustDisk=[](const Disk& disk){
+        return PpRotationDisk{disk.cx,disk.cy,disk.rx,disk.ry,disk.cosP,disk.sinP,disk.cosB,disk.sinB};
+    };
+    const PpRotationCanvas parameters{rustDisk(canvas),rustDisk(ref),limbDarkening,
+        uint32_t(sum.w),uint32_t(sum.h),uint32_t(sum.c)};
+    const auto maxWeight=*std::max_element(weights.begin(),weights.end());
+    size_t reported=0;
+    pp::workProgress("重投影并加权合成主图",0,count);
+    const auto run=[&](bool cpu){
+        PpRotation* handle=nullptr;
+        const auto opened=pp_rotation_begin(&parameters,count,cpu,&handle);
+        if(opened!=PP_OK)return opened;
+        const std::unique_ptr<PpRotation,decltype(&pp_rotation_free)> stream(handle,&pp_rotation_free);
+        size_t done=0;
+        for(size_t i=0;i<inputs.size();++i){
+            if(weights[i]<=0)continue;
+            const auto& input=inputs[i];
+            sms::Image frame;
+            if(i!=anchor)frame=readCalibratedImage(input);
+            const auto& image=i==anchor?reference:frame;
+            const auto shape=rustDisk(calibratedShape(input.calibration,body));
+            const double angle=direction*std::remainder(meridian-input.calibration["central_meridian_west_deg"].toDouble(),360.)*rad;
+            const auto status=pp_rotation_push(handle,image.p.data(),image.p.size(),image.w,image.h,image.c,
+                &shape,angle,weights[i]/maxWeight);
+            if(status!=PP_OK)return status;
+            if(++done>reported&&pp::progressSample(done,count)){
+                reported=done;
+                pp::workProgress("重投影并加权合成主图",done,count);
+            }
+        }
+        PpComputeResult actual{};
+        const auto status=pp_rotation_finish(handle,reference.p.data(),sum.p.data(),sum.p.size(),&actual);
+        if(status==PP_OK&&qEnvironmentVariable("PP_COMPUTE_LOG")=="1"){
+            std::clog<<"pp_image derotate-combine backend=";
+            if(actual.backend==PP_COMPUTE_GPU)std::clog<<"GPU adapter "<<actual.adapter_index;
+            else std::clog<<"CPU";
+            std::clog<<'\n';
+        }
+        return status;
+    };
+    auto status=run(false);
+    if(status==PP_GPU_ERROR)status=run(true);
+    if(status!=PP_OK)throw std::runtime_error("无法累加去自转图像");
+#else
     std::vector<float> totals(size_t(sum.w)*sum.h);
     const double xExtent=std::hypot(canvas.rx*canvas.cosP,canvas.ry*canvas.sinP);
     const double yExtent=std::hypot(canvas.rx*canvas.sinP,canvas.ry*canvas.cosP);
@@ -882,6 +937,7 @@ sms::Image streamCalibrated(const std::vector<RotationInput>& inputs,std::span<c
             for(int c=0;c<sum.c;++c)output[c]=float((1-mix)*pixel[c]+mix*output[c]/total);
         }else std::copy_n(pixel,sum.c,output);
     }
+#endif
     return sum;
 }
 }
@@ -960,20 +1016,26 @@ QJsonObject derotateCombine(const QString& source,const QString& output,const Pa
     return {{"file",output},{"report",reportPath},{"frames",qint64(count)},{"reference_utc",exactTime}};
 }
 
-void protectPlanetLimb(const sms::Image& input,sms::Image& result,const Params& p,const sms::Observation& observation){
+LimbProtection resolvePlanetLimb(const sms::Image& input,const Params& p,const sms::Observation& observation){
     Params outline;
     for(const auto& key:{"cx","cy","radius","ratio","pa"})
         if(p.contains(QString("edge-")+key))outline[key]=p.value(QString("edge-")+key);
     auto body=observationBody(QString::fromStdString(observation.object));
     if(body.isEmpty())body=observationBody(p.value("source-file"));
     const auto disk=geometry(input,outline,body=="Saturn");
-    const auto inset=number(p,"edge-inset",1,0,256),feather=number(p,"edge-feather",8,.1,256);
+    return {disk.cx,disk.cy,disk.rx,disk.ry,std::atan2(disk.sinP,disk.cosP),
+        number(p,"edge-inset",1,0,256),number(p,"edge-feather",8,.1,256)};
+}
+
+void protectPlanetLimb(const sms::Image& input,sms::Image& result,const Params& p,const sms::Observation& observation){
+    const auto disk=resolvePlanetLimb(input,p,observation);
+    const auto cpa=std::cos(disk.angle),spa=std::sin(disk.angle);
     const auto minor=std::min(disk.rx,disk.ry);
     #pragma omp parallel for if(input.p.size()>200000)
     for(int y=0;y<input.h;++y)for(int x=0;x<input.w;++x){
         const double dx=x-disk.cx,dy=y-disk.cy;
-        const auto rho=std::hypot((dx*disk.cosP+dy*disk.sinP)/disk.rx,(dx*disk.sinP-dy*disk.cosP)/disk.ry);
-        const auto t=std::clamp(((1-rho)*minor-inset)/feather,0.,1.);
+        const auto rho=std::hypot((dx*cpa+dy*spa)/disk.rx,(dx*spa-dy*cpa)/disk.ry);
+        const auto t=std::clamp(((1-rho)*minor-disk.inset)/disk.feather,0.,1.);
         const auto blend=float(t*t*(3-2*t));
         if(blend==1)continue;
         for(int c=0;c<input.c;++c)result.at(x,y,c)=std::lerp(input.at(x,y,c),result.at(x,y,c),blend);

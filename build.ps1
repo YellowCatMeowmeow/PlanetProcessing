@@ -24,11 +24,21 @@ if (!$QtRoot -or !(Test-Path -LiteralPath (Join-Path $QtRoot 'bin\Qt6Widgets.dll
 }
 $env:VSLANG = '1033'
 $env:PATH = "$QtRoot\bin;$env:PATH"
+$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+if (Test-Path -LiteralPath (Join-Path $cargoBin 'cargo.exe') -PathType Leaf) {
+    $env:PATH = "$cargoBin;$env:PATH"
+}
+$cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue
+if (!$cargo) { throw 'Install the stable Windows x64 MSVC Rust toolchain (rustup) before building.' }
+if (!(Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue)) {
+    $vsCmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake'
+    $env:PATH = "$vsCmake\CMake\bin;$vsCmake\Ninja;$env:PATH"
+}
 $env:QT_PLUGIN_PATH = "$QtRoot\plugins"
 $build = [IO.Path]::GetFullPath($BuildDirectory, $PSScriptRoot)
 $bin = Join-Path $build 'bin'
 $dist = if ([IO.Path]::IsPathRooted($Destination)) { $Destination } else { Join-Path $PSScriptRoot $Destination }
-& cmake -S . -B $build -G Ninja "-DCMAKE_PREFIX_PATH=$QtRoot" "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$bin" -DCMAKE_BUILD_TYPE=Release
+& cmake -S . -B $build -G Ninja "-DCMAKE_PREFIX_PATH=$QtRoot" "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$bin" "-DPP_CARGO_EXECUTABLE=$($cargo.Source)" -DPP_RUST_SHARPEN=ON -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
 & cmake --build $build --parallel $BuildJobs
 if ($LASTEXITCODE) { throw 'Build failed.' }
@@ -48,6 +58,27 @@ Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY.md' -Destination $dist
 $licenseTarget = Join-Path $dist 'licenses'
 New-Item -ItemType Directory -Path $licenseTarget -Force | Out-Null
 Get-ChildItem -LiteralPath 'licenses' -File | Copy-Item -Destination $licenseTarget -Force
+$manifest = Join-Path $PSScriptRoot 'rust\Cargo.toml'
+$rustTarget = 'x86_64-pc-windows-msvc'
+$rustTree = & $cargo.Source tree --locked -p pp-ffi --target $rustTarget --manifest-path $manifest --edges normal --prefix none --format '{p}'
+if ($LASTEXITCODE) { throw 'Could not identify the Rust release dependencies.' }
+$rustMetadata = & $cargo.Source metadata --locked --format-version 1 --filter-platform $rustTarget --manifest-path $manifest
+if ($LASTEXITCODE) { throw 'Could not read the Rust dependency licenses.' }
+$rustDependencies = $rustTree | ForEach-Object { $_ -replace ' \(\*\)$','' } | Sort-Object -Unique
+$rustNotices = foreach ($package in ($rustMetadata | ConvertFrom-Json).packages | Sort-Object name,version) {
+    if (!$package.source -or "$($package.name) v$($package.version)" -notin $rustDependencies) { continue }
+    "$($package.name) $($package.version) — $($package.license)"
+    $root = Split-Path -Parent $package.manifest_path
+    $texts = @(Get-ChildItem -LiteralPath $root -File |
+        Where-Object Name -Match '^(licen[cs]e|copying|copyright|notice)([._-].*)?$' |
+        ForEach-Object FullName)
+    if ($package.license_file) { $texts += Join-Path $root $package.license_file }
+    foreach ($file in ($texts | Sort-Object -Unique)) {
+        Get-Content -LiteralPath $file -Raw
+    }
+    ''
+}
+$rustNotices | Set-Content -LiteralPath (Join-Path $licenseTarget 'Rust-Dependencies.txt') -Encoding utf8
 $releaseDocs = @(
     'menu-audit-0.15.0.html', 'p2-workflows.md', 'preview-service.md',
     'workspace.png', 'containers.png', 'processing-0.10.0.png', 'planet-map-0.10.0.png', 'sharpcap-stretch-0.6.0.png'

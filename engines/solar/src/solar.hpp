@@ -11,9 +11,11 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <span>
 #include <vector>
 
+namespace sms {class SerReader;}
 namespace solar {
 namespace fs = std::filesystem;
 struct Image {
@@ -40,7 +42,7 @@ struct GradientStop {
     std::array<double,3> color={0,0,0};
     double midpoint=0.5; // Interpolation midpoint of the following segment.
 };
-enum class ExportFormat {Tiff16,Png,Mp4,Gif};
+enum class ExportFormat {Tiff16,Png,Mp4,Gif,Fits};
 enum class StackMode {Mean,Maximum,Minimum,Median,Percentile,TrimmedMean,SigmaClippedMean,
     RMS,GeometricMean,HarmonicMean,Sum,Multiply,Screen,Range,StandardDeviation,DarkTrail,LightTrail};
 enum class StackAlignment {None,Disk,Current};
@@ -65,6 +67,7 @@ struct Settings {
     bool stfEnabled=false,stfExport=false;
     double stfShadows=0,stfMidtones=.5,stfHighlights=1;
     bool northCalibrated=false,northUp=false,solarMirror=false;
+    bool linear=false,passthrough=false,flatOutput=false,autoCrop=false;
     bool showAxis=false,showGrid=false,showGong=false;
     double northAngle=0,gongOpacity=.35;
     int captureUtcOffset=480;
@@ -89,6 +92,7 @@ struct Frame {
     Transform transform;
     Metrics metrics;
     double gain=1,confidence=0;
+    uint32_t recordingIndex=0;
 };
 struct Sequence {
     fs::path folder;
@@ -98,7 +102,19 @@ struct Sequence {
     uint64_t signature=0;
     Profile profile;
     int w=0,h=0;
+    std::shared_ptr<sms::SerReader> recording;
 };
+
+Image readFrame(const Sequence&,size_t);
+std::vector<fs::path> sequenceImagePaths(const fs::path&);
+fs::path screenSequence(Sequence&,const fs::path&,double threshold,bool requireDisk,
+    std::function<void(size_t,size_t,const std::wstring&)> progress={},bool automatic=true);
+fs::path writePreviewSequence(const Sequence&,const fs::path&,size_t reference,size_t frameLimit,
+    std::function<void(size_t,size_t,const std::wstring&)> progress={});
+std::vector<GradientStop> parseGradient(std::string_view);
+std::string gradientJson(std::span<const GradientStop>);
+std::vector<float> colorize(std::span<const float> luminance,std::span<const GradientStop>,bool invert,double saturation);
+Image processLinear(const Image&,const Image&,const Profile&,const Settings&,const Transform&,double gain);
 struct StackSource {
     size_t index=0;fs::path path;uintmax_t bytes=0;int64_t writeTicks=0;
     Transform transform;double gain=1;
@@ -111,6 +127,7 @@ struct RGB {
     int w=0,h=0;
     std::vector<uint16_t> p; // RGB, 16 bits per channel throughout export.
 };
+RGB pixelCodes(const Image&);
 struct Shift {double x=0,y=0,confidence=0;};
 struct Point {
     double px=0,py=0;
@@ -196,7 +213,7 @@ private:
 std::shared_ptr<PlaybackCache> preparePlayback(const Sequence& sequence,const Settings& settings,
     int maximum,bool compare,Progress progress={},const std::atomic_bool* cancel=nullptr);
 uint64_t playbackOrdinal(double elapsedSeconds,double fps);
-Sequence loadSequence(const fs::path& folder);
+Sequence loadSequence(const fs::path& folder,bool measureReference=true);
 Metrics measure(const Image& image,const fs::path& path={});
 void scoreQuality(std::vector<Frame>& frames);
 uint64_t analysisSignature(const Sequence& sequence,const Settings& settings);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PlanetProcessing VERSION 1.0.0 LANGUAGES C CXX)
+project(PlanetProcessing VERSION 1.1.0 LANGUAGES C CXX)
 set(PP_VERSION_STRING "${PROJECT_VERSION}")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,17 +39,47 @@ target_include_directories(capture_calibration PUBLIC engines/capture)
 add_executable(pp_image app/image_worker.cpp app/native_filters.cpp app/sequence_filters.cpp app/menu_processing.cpp app/panel_filters.cpp app/drift.cpp app/compat_processing.cpp app/planet_disk.cpp app/map_ephemeris.cpp app/image_statistics.cpp app/segment_recording.cpp app/frame_registration.cpp app/background_model.cpp)
 target_sources(pp_image PRIVATE app/imppg_recipe.cpp app/solar_transit.cpp app/observing_overlay.cpp app/preview_service.cpp)
 target_link_libraries(pp_image PRIVATE stack_core solar_core capture_calibration processing_records planet_lua observing_core Qt6::Gui)
-add_library(process_catalog STATIC desktop/catalog.cpp desktop/catalog_consolidation.cpp desktop/stack_modes.cpp desktop/script_workflow.cpp)
+option(PP_RUST_SHARPEN "Use the Rust image processing backend in pp_image" ON)
+if(PP_RUST_SHARPEN)
+  find_program(PP_CARGO_EXECUTABLE NAMES cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+  set(pp_rust_manifest "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml")
+  set(pp_rust_target "${CMAKE_CURRENT_BINARY_DIR}/cargo")
+  set(pp_rust_library "${pp_rust_target}/x86_64-pc-windows-msvc/release/pp_ffi.lib")
+  set(pp_windows_import "${pp_rust_target}/windows.0.52.0.lib")
+  file(GLOB_RECURSE pp_rust_sources CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.rs" "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.wgsl")
+  list(APPEND pp_rust_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/pp-core/Cargo.toml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/pp-compute/Cargo.toml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/pp-ffi/Cargo.toml")
+  add_custom_command(OUTPUT "${pp_rust_library}" "${pp_windows_import}"
+    COMMAND "${PP_CARGO_EXECUTABLE}" build --release --locked -p pp-ffi --target x86_64-pc-windows-msvc
+      --manifest-path "${pp_rust_manifest}" --target-dir "${pp_rust_target}"
+    COMMAND "${CMAKE_COMMAND}" "-DCARGO=${PP_CARGO_EXECUTABLE}" "-DMANIFEST=${pp_rust_manifest}"
+      "-DOUTPUT=${pp_windows_import}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rust_native_libraries.cmake"
+    DEPENDS ${pp_rust_sources} "${pp_rust_manifest}" rust/Cargo.lock cmake/rust_native_libraries.cmake
+    COMMENT "Building the MSVC Rust sharpening library" VERBATIM)
+  add_custom_target(pp_rust_sharpen DEPENDS "${pp_rust_library}" "${pp_windows_import}")
+  add_dependencies(pp_image pp_rust_sharpen)
+  target_sources(pp_image PRIVATE app/rust_sharpen.cpp)
+  target_include_directories(pp_image PRIVATE rust/crates/pp-ffi/include)
+  target_compile_definitions(pp_image PRIVATE PP_RUST_SHARPEN)
+  target_link_libraries(pp_image PRIVATE
+    "${pp_rust_library}" "${pp_windows_import}" ws2_32 bcrypt userenv ntdll dbghelp synchronization)
+endif()
+add_library(process_catalog STATIC desktop/catalog.cpp desktop/catalog_consolidation.cpp desktop/stack_modes.cpp desktop/script_workflow.cpp desktop/solar_programs.cpp)
 target_include_directories(process_catalog PRIVATE shared)
 target_link_libraries(process_catalog PUBLIC Qt6::Core)
 set(desktop_sources desktop/workspace.cpp desktop/asset_window.cpp desktop/program_library.cpp desktop/process_window.cpp desktop/derotation_frames.cpp desktop/fits_header_dialog.cpp desktop/workspace_session.cpp desktop/workspace_results.cpp desktop/point_measurement.cpp desktop/process_drag.cpp desktop/asset_input.cpp desktop/appearance.cpp desktop/stack_script_panel.cpp desktop/job_progress.cpp desktop/processing_queue.cpp desktop/result_cache.cpp
+                    desktop/gradient_map_control.cpp desktop/gradient_map_control.h
+                    desktop/solar_script_panel.cpp desktop/solar_frame_list.cpp
                     desktop/image_view.cpp desktop/parameter_control.cpp desktop/preview_client.cpp desktop/preview_window.cpp desktop/preview_playback.cpp app/image_statistics.cpp
                     desktop/process_job.cpp desktop/containers.cpp desktop/ephemeris.cpp desktop/quality_review.cpp desktop/statistics_panel.cpp desktop/segment_table.cpp desktop/measurement_table.cpp desktop/utc_lookup.cpp
                     desktop/observing_panel.cpp desktop/solar_transit_review.cpp)
 qt_add_executable(PlanetProcessing WIN32 desktop/main.cpp ${desktop_sources})
 set_target_properties(PlanetProcessing PROPERTIES AUTOMOC ON)
 target_include_directories(PlanetProcessing PRIVATE app)
-target_link_libraries(PlanetProcessing PRIVATE Qt6::Widgets Qt6::Concurrent processing_records process_catalog observing_core stack_core)
+target_link_libraries(PlanetProcessing PRIVATE Qt6::Widgets Qt6::Concurrent processing_records process_catalog observing_core stack_core solar_core)
 target_compile_definitions(PlanetProcessing PRIVATE PP_VERSION_STRING="${PP_VERSION_STRING}" PP_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(BUILD_TESTING)
   find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
@@ -70,10 +100,12 @@ if(BUILD_TESTING)
   set_target_properties(desktop_interactions PROPERTIES AUTOMOC ON)
   target_include_directories(desktop_interactions PRIVATE desktop app)
   target_compile_definitions(desktop_interactions PRIVATE PP_VERSION_STRING="${PP_VERSION_STRING}" PP_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-  target_link_libraries(desktop_interactions PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Test processing_records process_catalog observing_core stack_core)
+  target_link_libraries(desktop_interactions PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Test processing_records process_catalog observing_core stack_core solar_core)
   add_test(NAME desktop_drag_light COMMAND desktop_interactions)
   add_test(NAME desktop_program_library COMMAND desktop_interactions --library)
   set_tests_properties(desktop_program_library PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+  add_test(NAME solar_timelapse_workflow COMMAND desktop_interactions --solar-script)
+  set_tests_properties(solar_timelapse_workflow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;OMP_NUM_THREADS=3" TIMEOUT 240)
   add_test(NAME desktop_p1_features COMMAND desktop_interactions --p1-ui)
   set_tests_properties(desktop_p1_features PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
   add_test(NAME desktop_compressed_stack_modes COMMAND desktop_interactions --compressed-stack)

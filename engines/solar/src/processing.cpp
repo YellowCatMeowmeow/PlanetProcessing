@@ -124,7 +124,34 @@ Image correctCloud(const Image& in,const Image& ref,const Profile& p,double amou
         if(out.color())for(int c=0;c<3;++c)out.rgb[(size_t(y)*out.w+x)*3+c]*=gain;
     }});return out;
 }
+Image processLinear(const Image& in,const Image& reference,const Profile& p,const Settings& settings,const Transform& transform,double gain){
+    const bool identity=transform.a==1&&transform.d==1&&transform.b==0&&transform.c==0&&transform.tx==0&&transform.ty==0;
+    Image work=identity&&in.w==reference.w&&in.h==reference.h?in:warp(in,reference.w,reference.h,transform);
+    if(settings.cloud>.001)work=correctCloud(work,reference,p,settings.cloud,settings.cloudScale);
+    const auto multiplier=float(1-settings.match+std::clamp(gain,.35,2.85)*settings.match);
+    if(multiplier!=1){
+        Concurrency::parallel_for(size_t(0),work.p.size(),[&](size_t i){work.p[i]*=multiplier;});
+        Concurrency::parallel_for(size_t(0),work.rgb.size(),[&](size_t i){work.rgb[i]*=multiplier;});
+    }
+    if(settings.northUp){
+        const Disk center=p.disk.valid?p.disk:Disk{(work.w-1)/2.,(work.h-1)/2.,0,true};
+        work=warp(work,work.w,work.h,northTransform(center,settings.northAngle,settings.solarMirror));
+    }
+    return work;
+}
+
+RGB pixelCodes(const Image& image){
+    RGB output{image.w,image.h,std::vector<uint16_t>(image.p.size()*3)};
+    const bool color=image.color();
+    Concurrency::parallel_for(size_t(0),output.p.size(),[&](size_t i){
+        output.p[i]=uint16_t(std::clamp(color?image.rgb[i]:image.p[i/3],0.f,1.f)*65535+.5);
+    });
+    return output;
+}
+
 RGB process(const Image& in,const Image& reference,const Profile& p,const Settings& settings,const Transform& transform,double gain){
+    if(settings.passthrough)return pixelCodes(in);
+    if(settings.linear)return pixelCodes(processLinear(in,reference,p,settings,transform,gain));
     Image work=warp(in,reference.w,reference.h,transform),chroma;
     if(settings.palette==Palette::Original&&work.color()){chroma.w=work.w;chroma.h=work.h;chroma.p=work.p;chroma.rgb=std::move(work.rgb);}else work.rgb.clear();
     work=correctCloud(work,reference,p,settings.cloud,settings.cloudScale);

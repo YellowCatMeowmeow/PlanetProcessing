@@ -58,7 +58,7 @@ QVector<Params> registaxSettings(const QString& path){
     if(steps.isEmpty())throw std::runtime_error("宏中没有小波处理步骤");return steps;
 }
 
-solar::Image presetWavelets(const solar::Image& input,const Params& p){
+WaveletPreset readWaveletPreset(const Params& p){
     const auto file=p.value("rwv");
     std::unique_ptr<QSettings> ini;
     if(!file.isEmpty()){
@@ -73,7 +73,8 @@ solar::Image presetWavelets(const solar::Image& input,const Params& p){
         initial=presetInt(*ini,"scheme/initial",1,16);step=presetInt(*ini,"scheme/step",0,16);
         scheme=presetInt(*ini,"scheme/itemindex",0,1);method=presetInt(*ini,"method/itemindex",0,1);
     }
-    auto current=input,result=input;
+    WaveletPreset preset;
+    preset.linked=linked;
     for(int layer=0;layer<6;++layer){
         const QString id=QString::number(layer+1),key="layer"+id;
         const bool enabled=ini?presetInt(*ini,"checkbox/"+key,0,1):p.value("enabled-"+id,"启用")=="启用";
@@ -81,14 +82,23 @@ solar::Image presetWavelets(const solar::Image& input,const Params& p){
         const double sharp=ini?presetInt(*ini,"Gauss/"+key,0,1000)/100.:number(p,"sharp-"+id,.1,0,10);
         const double denoise=ini?presetInt(*ini,"Blur/"+key,0,1000)/100.:number(p,"denoise-"+id,0,0,10);
         const double scale=scheme?initial+layer*(1.+step):initial*std::exp2(layer);
-        const auto next=solar::blur(current,std::max(.25,scale*(method?.5+sharp:1.)));
+        preset.layers[layer]={std::max(.25,scale*(method?.5+sharp:1.)),enabled?gain:0.,denoise};
+    }
+    return preset;
+}
+
+solar::Image presetWavelets(const solar::Image& input,const Params& p){
+    const auto preset=readWaveletPreset(p);
+    auto current=input,result=input;
+    for(const auto& layer:preset.layers){
+        const auto next=solar::blur(current,layer.sigma);
         auto band=current;
         for(size_t i=0;i<band.p.size();++i)band.p[i]-=next.p[i];
-        if(enabled&&gain!=0&&denoise>0)band=solar::blur(band,denoise);
+        if(layer.gain!=0&&layer.denoise>0)band=solar::blur(band,layer.denoise);
         for(size_t i=0;i<current.p.size();++i){
-            const float extra=enabled?float(gain*band.p[i]):0.f;
+            const float extra=layer.gain!=0?float(layer.gain*band.p[i]):0.f;
             result.p[i]+=extra;
-            current.p[i]=next.p[i]+(linked?extra:0.f);
+            current.p[i]=next.p[i]+(preset.linked?extra:0.f);
         }
     }
     return result;

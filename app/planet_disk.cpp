@@ -987,7 +987,22 @@ QJsonObject derotateCombine(const QString& source,const QString& output,const Pa
     const auto b=std::atan2(std::sin(ephemeris.latitude*rad),ephemeris.polarRatio*std::cos(ephemeris.latitude*rad));
     canvas.cosB=std::cos(b);canvas.sinB=std::sin(b);
     if(p.value("output-orientation")=="north"){canvas.cosP=1;canvas.sinP=0;}
-    const auto combined=streamCalibrated(inputs,weights,body,canvas,anchor,ephemeris.west,mirror?-1.:1.,darkening,count);
+    auto combined=streamCalibrated(inputs,weights,body,canvas,anchor,ephemeris.west,mirror?-1.:1.,darkening,count);
+    const double protect=number(p,"satellite-radius",0,0,10000);
+    if(protect>0){
+        auto ref=calibratedShape(inputs[anchor].calibration,body);
+        auto anchorImage=readCalibratedImage(inputs[anchor]);
+        double sx=number(p,"satellite-x",0,0,anchorImage.w-1),sy=number(p,"satellite-y",0,0,anchorImage.h-1);
+        for(int y=0;y<combined.h;++y)for(int x=0;x<combined.w;++x){
+            double dx=x-canvas.cx,dy=y-canvas.cy;
+            double u=(dx*canvas.cosP+dy*canvas.sinP)/canvas.rx,v=(dx*canvas.sinP-dy*canvas.cosP)/canvas.ry;
+            Point pos{ref.cx+u*ref.rx*ref.cosP+v*ref.ry*ref.sinP,ref.cy+u*ref.rx*ref.sinP-v*ref.ry*ref.cosP};
+            double mix=std::clamp((protect-std::hypot(pos.x-sx,pos.y-sy))/std::max(1.,protect*.2),0.,1.);
+            if(mix<=0||!inFrame(pos,anchorImage))continue;
+            float pixel[3];anchorImage.samplePixel(float(pos.x),float(pos.y),pixel,sms::Resampling::Cubic);
+            for(int c=0;c<combined.c;++c)combined.at(x,y,c)=float(std::lerp(double(combined.at(x,y,c)),double(pixel[c]),mix));
+        }
+    }
     auto identity=inputs[anchor].time;
     identity.object=body.toStdString();
     std::erase_if(identity.cards,[](const auto& card){return card.starts_with("OBJECT  ");});
@@ -1000,14 +1015,47 @@ QJsonObject derotateCombine(const QString& source,const QString& output,const Pa
     if(QFileInfo::exists(reportPath))throw std::runtime_error("输出目录中已存在 derotation_combine.json");
     QTemporaryDir stage(destination.dir().filePath("fusion-XXXXXX"));
     if(!stage.isValid())throw std::runtime_error("无法创建合成临时目录");
-    const QJsonObject report{{"format","planetprocessing-derotation-combine/1"},{"source",source},{"file",output},
+    QJsonObject report{{"format","planetprocessing-derotation-combine/1"},{"source",source},{"file",output},
         {"body",body},{"frames",frames},{"combined_frames",qint64(count)},{"limb_darkening",darkening},
         {"reference_utc",exactTime},{"reference_utc_ticks",QString::number(reference)},
         {"reference_time_source",basis},{"central_meridian_west_deg",ephemeris.west},
         {"date_begin",QString::fromStdString(sms::utcString(first))},{"date_end",QString::fromStdString(sms::utcString(last))}};
     const auto raster=stage.filePath("combined.fits"),sidecar=stage.filePath("report.json");
+    report["anchor_index"]=int(anchor+1);
+    if(protect>0)report["satellite_protection"]=QJsonObject{{"radius",protect},{"x",p.value("satellite-x").toDouble()},{"y",p.value("satellite-y").toDouble()}};
+    QStringList maps;
+    if(p.value("contribution")=="1"){
+        // Recompute only geometry (no source reads), using the same projection and z² weight as the fusion.
+        sms::Image n(combined.w,combined.h),total(n.w,n.h),dominant(n.w,n.h),peak(n.w,n.h);
+        const double maximum=*std::max_element(weights.begin(),weights.end());
+        for(size_t i=0;i<inputs.size();++i){
+            if(weights[i]<=0)continue;
+            const auto& frame=inputs[i];
+            const auto shape=calibratedShape(frame.calibration,body);
+            const Turn turn((mirror?-1.:1.)*std::remainder(ephemeris.west-frame.calibration["central_meridian_west_deg"].toDouble(),360.)*rad);
+            #pragma omp parallel for if(n.w*n.h>262144)
+            for(int y=0;y<n.h;++y)for(int x=0;x<n.w;++x){
+                Surface s;if(!canvas.inverse(x,y,s))continue;
+                double z;auto q=shape.project(turn.source(s),z);
+                if(z<=0||q.x<0||q.y<0||q.x>frame.raster.w-1||q.y>frame.raster.h-1)continue;
+                const float k=float(weights[i]/maximum*z*z);
+                n.at(x,y)+=1;total.at(x,y)+=k;
+                if(k>peak.at(x,y)){peak.at(x,y)=k;dominant.at(x,y)=float(i+1);}
+            }
+        }
+        auto saveMap=[&](QString kind,const sms::Image& map){
+            auto name=destination.completeBaseName()+"_"+kind+".fits";
+            if(QFileInfo::exists(destination.dir().filePath(name)))throw std::runtime_error("贡献图已存在，请更换结果目录");
+            sms::writeFits(stage.filePath(name).toStdWString(),map,observation);
+            report[kind]=name;maps<<name;
+        };
+        saveMap("count",n);saveMap("weight",total);saveMap("dominant",dominant);
+        report["map_scope"]="geometric projection before limb feather and satellite protection, maximum frame weight normalized to 1";
+    }
     sms::writeFits(raster.toStdWString(),combined,observation);
     saveCalibrationJson(sidecar,report);
+    for(auto name:maps)if(!QFile::rename(stage.filePath(name),destination.dir().filePath(name)))
+        throw std::runtime_error("无法保存贡献图，请检查结果目录");
     if(!QFile::rename(raster,output))throw std::runtime_error("无法发布合成 FITS");
     if(!QFile::rename(sidecar,reportPath)){
         QFile::remove(output);

@@ -1,4 +1,17 @@
 #include "workspace.h"
+#include "lunar_workbench.h"
+#include "personal_profile.h"
+#include "solar_checkpoint.h"
+#include "layers_dock.h"
+#include "document_manager.h"
+#include "workspace_layout.h"
+#include "image_tray_dock.h"
+#include "history_dock.h"
+#include "histogram_inspector_dock.h"
+#include "workspace_paths.h"
+#include "appearance_dialog.h"
+#include "tool_icon_registry.h"
+#include "tool_icon_dialog.h"
 #include "workspace_state.h"
 #include "workspace_support.h"
 #include "catalog_consolidation.h"
@@ -34,6 +47,15 @@ void showShortcutGuide(QWidget* parent){
 <b>Ctrl+S / Ctrl+Shift+S</b>　保存工作区 / 工作区另存为<br>
 <b>Ctrl+Z / Ctrl+Y</b>　撤销 / 重做图像处理<br>
 <b>Ctrl+拖拽桌面图标</b>　将图标拖到图像上并直接执行已保存的参数</p>
+<h3>程序容器与太阳细节列表</h3>
+<p><b>Space / S</b>　开关单项效果 / 独显或恢复组合<br>
+<b>F2</b>　命名效果　<b>Ctrl+D / Delete</b>　复制到下方 / 移除<br>
+<b>Alt+↑ / Alt+↓</b>　上移 / 下移</p>
+<h3>太阳手动筛帧（列表内）</h3>
+<p><b>X / P</b>　排除 / 保留单帧并前进，选中多行时批量修改<br>
+<b>Space / R</b>　切换保留状态 / 设为参考帧<br>
+<b>[ / ]</b>　上一张 / 下一张已排除帧<br>
+<b>Ctrl+G</b>　跳到原帧号　<b>Ctrl+Z / Ctrl+Y</b>　撤销 / 重做筛选</p>
 <h3>图像与预览</h3>
 <p><b>Ctrl+A</b>　打开或关闭主图像与静态预览的显示 STF，打开时自动拉伸<br>
 <b>1 / 0</b>　按原始像素查看 / 适应窗口<br>
@@ -72,35 +94,11 @@ void showAboutPlanetProcessing(QWidget* parent){
 }
 }
 
-static QString colorFor(const Tool& t) {
-    if(t.group=="素材与标定") return "#68c7b8";
-    if(t.group=="图像几何") return "#7eb2e8";
-    if(t.group=="分析与叠加") return "#88a4f0";
-    if(t.group=="锐化与降噪") return "#b896ec";
-    if(t.group=="亮度与背景") return "#e0ba72";
-    if(t.group=="颜色与通道") return "#e28fa7";
-    if(t.group=="图像分析与测量") return "#77cca0";
-    if(t.group=="行星测量与自转") return "#e39d6c";
-    if(t.group=="时间序列") return "#d6b274";
-    if(t.group=="观测与天体图鉴") return "#7bc9df";
-    if(t.group=="脚本") return "#a3c979";
-    if(t.group=="容器") return "#98adc7";
-    return "#c19ede";
-}
-QIcon glyph(const Tool& t) {
-    QPixmap px(48,48); px.fill(Qt::transparent);
-    QPainter p(&px); p.setRenderHint(QPainter::Antialiasing);
-    QColor accent(colorFor(t)); p.setPen(QPen(accent,1.5));
-    p.setBrush(QColor("#243043")); p.drawRoundedRect(QRectF(2,2,44,44),10,10);
-    p.setFont(QFont("Segoe UI",t.mark.size()>2?10:17,QFont::DemiBold));
-    p.drawText(px.rect(),Qt::AlignCenter,t.mark);
-    return QIcon(px);
-}
 class Desk final : public QMdiArea {
 public:
     std::function<void(QPoint,QString)> movePin;
     std::function<void(QString)> open;
-    Desk() { setAcceptDrops(true); setBackground(QColor("#18212d")); }
+    Desk() { setAcceptDrops(true); }
 protected:
     bool eventFilter(QObject* watched,QEvent* event) override {
         if (event->type() != QEvent::WindowStateChange) return QMdiArea::eventFilter(watched,event);
@@ -145,16 +143,27 @@ public:
     const Tool& tool;
     QVariantMap preset;
     QString title;
-    Shortcut(Workspace& host,const Tool& tool,QVariantMap preset,QString title)
+    QString pinId;
+    QVariantMap overrideSpec;
+    Shortcut(Workspace& host,const Tool& tool,QVariantMap preset,QString title,QString id,QVariantMap spec)
       : QToolButton(host.area->viewport()),host(host),tool(tool),preset(std::move(preset)),title(std::move(title)) {
-        setObjectName("desktopShortcut-"+QUuid::createUuid().toString(QUuid::Id128));
-        setIcon(glyph(tool)); setIconSize({40,40}); setFixedSize(132,74);
-        updateLabel();
+        pinId=id;overrideSpec=spec;
+        setObjectName("desktopShortcut-"+pinId);
         setToolButtonStyle(Qt::ToolButtonTextUnderIcon);setAutoRaise(true);
-        setStyleSheet("QToolButton{background:transparent;color:#e2eaf4;border:1px solid transparent;border-radius:6px;} QToolButton:hover{background:#263447;border-color:#50627b;}");
+        refresh();
+        auto* customize=new QAction("自定义图标…",this);customize->setObjectName("customizeDesktopIcon");
+        connect(customize,&QAction::triggered,this,[this]{
+            if(editToolIcon(&this->host,*this->host.icons,this->tool,&overrideSpec)){
+                refresh();this->host.savePins();
+            }
+        });
+        connect(host.icons,&ToolIconRegistry::iconsChanged,this,[this](const QString& changed){
+            if(changed.isEmpty()||changed==this->tool.id)setIcon(this->host.icons->render(this->tool,overrideSpec));
+        });
         setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(this,&QWidget::customContextMenuRequested,this,[this](QPoint pt){
+        connect(this,&QWidget::customContextMenuRequested,this,[this,customize](QPoint pt){
             QMenu menu;menu.setObjectName("desktopIconMenu");
+            menu.addAction(customize);
             auto* rename=menu.addAction("重命名…",this,[this]{
                 bool accepted=false;
                 const auto name=QInputDialog::getText(this,"重命名桌面图标","图标名称",QLineEdit::Normal,this->title,&accepted).trimmed();
@@ -169,6 +178,15 @@ public:
             menu.addAction("从桌面移除",this,[this]{this->host.shortcuts.removeOne(this);hide();deleteLater();this->host.savePins();});
             menu.exec(mapToGlobal(pt));
         });
+    }
+    void refresh(){
+        const auto& a=host.appearance->current();
+        setIcon(host.icons->render(tool,overrideSpec));setIconSize(QSize(a.desktopSize(),a.desktopSize()));
+        setFixedSize(host.shortcutSize());
+        setStyleSheet(QString("QToolButton{padding:0;background:transparent;color:%1;border:1px solid transparent;border-radius:6px;}"
+            "QToolButton:hover{background:%2;border-color:%3;color:%4;}")
+            .arg(readableInk(a.colors["textColor"],a.colors["deskBg"]).name(),a.colors["panelBg"].name(),a.colors["accentColor"].name(),a.colors["textColor"].name()));
+        updateLabel();
     }
     void updateLabel(){
         const auto metrics=fontMetrics();
@@ -208,7 +226,10 @@ protected:
 QMdiSubWindow* Workspace::addWorkspaceWindow(QWidget* view,Qt::WindowFlags extraFlags) {
     const auto controls = Qt::SubWindow | Qt::CustomizeWindowHint | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
         Qt::WindowShadeButtonHint | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint;
-    return area->addSubWindow(view, controls | extraFlags);
+    auto* w=currentDesk()->addSubWindow(view, controls | extraFlags);
+    documents->registerDocument(w,std::exchange(pendingDocument,{}));
+    panes->attach(w,std::exchange(pendingPane,{}));
+    return w;
 }
 void Workspace::revealWindow(QMdiSubWindow* window) {
     const bool shaded=window->isShaded();
@@ -225,33 +246,102 @@ QMdiSubWindow* Workspace::openSubWindow(QWidget* view,const QString& title,QSize
     window->setAttribute(Qt::WA_DeleteOnClose);
     window->setWindowTitle(title);window->resize(size);window->show();return window;
 }
-Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSettings::IniFormat) {
-    setWindowTitle("PlanetProcessing "+QStringLiteral(PP_VERSION_STRING)+" · 行星后期工作台");resize(1280,820);
-    if(settings.contains("appearance/theme")){
-        const auto savedTheme=settings.value("appearance/theme").toString();
-        const auto mode=savedTheme=="light"?WorkspaceTheme::Light:WorkspaceTheme::Dark;
-        if(qApp&&mode!=currentWorkspaceTheme())applyWorkspaceTheme(*qApp,mode);
+QMdiSubWindow* Workspace::currentDocument() const{return lastAsset.data();}
+void Workspace::stashDocument(QMdiSubWindow* w){if(w)tray->stash(w);}
+Workspace::~Workspace(){
+    tray->releaseResources();
+    panes->shutdown();
+    for(auto* desk:findChildren<QMdiArea*>())disconnect(desk,nullptr,this,nullptr);
+}
+QList<QMdiSubWindow*> Workspace::workspaceWindows() const{return documents->allDocuments();}
+QMdiArea* Workspace::currentDesk() const{return panes?panes->currentDesk():area;}
+void Workspace::showPanel(QString id){panes->activate(id);}
+void Workspace::activateDocument(QMdiSubWindow* w){
+    if(!w)return;
+    panes->activate(PaneRegistry::id(w));
+}
+void Workspace::documentSelected(QMdiSubWindow* w){
+    if(!panes||panes->moving()||restoringProject||!w)return;
+    documents->activate(w);
+    panes->selected(w);
+    if(dynamic_cast<AssetWindow*>(w)&&!w->property("asset").toString().isEmpty()&&lastAsset!=w){
+        lastAsset=w;syncAssets();
     }
-    auto* desk=new Desk;area=desk;setCentralWidget(area);
-    previewClient=new PreviewClient(this);
-    resultsDir=settings.value("results",QDir(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)).filePath("PlanetProcessing")).toString();
-    desk->movePin=[this](QPoint pos,QString id){
+    updateHistoryActions();
+}
+QMdiArea* Workspace::createDesk(){
+    auto* desk=new Desk;
+    desk->movePin=[this,desk](QPoint pos,QString id){
         for(auto* s:shortcuts) if(s->objectName()==id){
-            s->move(qBound(0,pos.x()-s->width()/2,qMax(0,area->viewport()->width()-s->width())),
-                    qBound(0,pos.y()-s->height()/2,qMax(0,area->viewport()->height()-s->height())));
+            s->setParent(desk->viewport());s->move(limitShortcut(pos-QPoint(s->width()/2,s->height()/2),desk));s->show();
             s->lower();savePins();break;
         }
     };
     desk->open=[this](const QString& path){openAsset(path);};
+    connect(desk,&QMdiArea::subWindowActivated,this,&Workspace::documentSelected);
+    return desk;
+}
+Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSettings::IniFormat) {
+    setWindowTitle("PlanetProcessing "+QStringLiteral(PP_VERSION_STRING)+" · 行星后期工作台");resize(1280,820);
+    const auto directory=workspaceUserDataDir(settings.fileName());
+    setProperty("workspaceDataDir",directory);
+    appearance=new AppearanceManager(settings,directory,this);
+    icons=new ToolIconRegistry(directory,this);
+    documents=new DocumentManager(this);area=createDesk();
+    previewClient=new PreviewClient(this);
+    resultsDir=settings.value("results",QDir(QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)).filePath("PlanetProcessing")).toString();
     auto* fileMenu=menuBar()->addMenu("文件");
     auto* open=fileMenu->addAction("打开图像或录像…",this,&Workspace::pickFiles,QKeySequence::Open);
+    fileMenu->addAction("从太阳成片记录载入参数…",this,[this]{
+        auto file=QFileDialog::getOpenFileName(this,"选择太阳流程记录",{},"太阳处理记录 (*.solar.json)");
+        if(file.isEmpty())return;
+        QFile input(file);
+        if(!input.open(QIODevice::ReadOnly))return;
+        auto record=QJsonDocument::fromJson(input.readAll()).object();
+        if(record["format"]!="PlanetProcessing solar result"||!record["parameters"].isObject()){
+            QMessageBox::warning(this,"太阳流程记录","该文件没有可载入的太阳脚本参数。");return;
+        }
+        auto source=QFileInfo(file).dir().absoluteFilePath(record["source"].toString());
+        auto p=record["parameters"].toObject().toVariantMap();
+        auto removed=record["review"].toArray();
+        auto prompt=QString("可载入太阳脚本参数。%1 帧的局部平场需要复核。\n%2").arg(removed.size()).arg(QDir::toNativeSeparators(source));
+        QMessageBox box(QMessageBox::Question,"太阳流程记录",prompt,QMessageBox::Cancel,this);
+        auto* full=box.addButton("连同原片打开",QMessageBox::AcceptRole);
+        auto* params=box.addButton("只载入参数",QMessageBox::ActionRole);
+        full->setEnabled(QFileInfo::exists(source));
+        if(!removed.isEmpty())box.setDetailedText(QString::fromUtf8(QJsonDocument(removed).toJson()));
+        box.exec();
+        if(box.clickedButton()!=full&&box.clickedButton()!=params)return;
+        if(box.clickedButton()==params||solarSequenceStamp(source)!=record["stamp"].toString()){
+            p.remove("screen-selection");p.remove("timeline-state");
+            if(box.clickedButton()==full)QMessageBox::information(this,"来源有变化","已取消旧的手选排除记录，请重新复核。");
+            else source.clear();
+        }else{
+            p["solar-report"]=file;
+            if(!p["screen-selection"].toMap().isEmpty()){
+                auto selection=p["screen-selection"].toMap();selection["source"]=QFileInfo(source).canonicalFilePath();p["screen-selection"]=selection;
+            }
+        }
+        openTool(*findTool("script-solar-timelapse"),p,source);
+    });
+    fileMenu->addAction("月面分块拼接…",this,[this]{
+        openLunarMosaic(QFileDialog::getOpenFileNames(this,"选择同一时段的月面分块",{},"图像 (*.fits *.fit *.fts *.tif *.tiff *.png *.bmp *.jpg *.jpeg)"));
+    });
     auto* folder=fileMenu->addAction("打开图像序列目录…",this,&Workspace::pickFolder);
-    fileMenu->addAction("打开工作区…",this,[this]{
+    auto* loadWs=fileMenu->addAction("打开工作区…",this,[this]{
         const auto path=QFileDialog::getOpenFileName(this,"打开工作区",settings.value("sessionDirectory").toString(),"行星工作区 (*.ppworkspace)");
         if(!path.isEmpty())openAsset(path);
     });
     addRecentMenu(fileMenu,"最近打开的素材","recentAssetFiles");
     addRecentMenu(fileMenu,"最近打开的工作区","recentWorkspaceFiles");
+    fileMenu->addAction("仅打开工作区内容…",this,[this]{
+        auto path=QFileDialog::getOpenFileName(this,"沿用当前布局打开工作区",{},"行星工作区 (*.ppworkspace)");
+        if(!path.isEmpty()){QString message;loadWorkspace(path,message,false);note(message);}
+    });
+    fileMenu->addAction("打开为副本…",this,[this]{
+        auto path=QFileDialog::getOpenFileName(this,"打开为独立副本");
+        if(!path.isEmpty())openAsset(path,true,true);
+    })->setObjectName("openAssetCopy");
     const auto example=QDir(QCoreApplication::applicationDirPath()).filePath("examples/木星实拍/木星处理.ppworkspace");
     if(QFileInfo::exists(example))fileMenu->addAction("打开木星实拍示例",this,[this,example]{openAsset(example);});
     auto* saveWs=fileMenu->addAction("保存工作区",this,[this]{saveWorkspaceDialog(false);},QKeySequence::Save);
@@ -305,24 +395,44 @@ Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSetti
     windows->addAction("整理桌面图标（网格对齐）",this,&Workspace::arrangeDesktopIcons);
     renameImage=windows->addAction("重命名素材…",this,[this]{renameAsset(lastAsset);},QKeySequence(Qt::Key_F2));
     renameImage->setObjectName("renameImage");updateHistoryActions();
-    auto* tileAction=windows->addAction("平铺窗口",area,&QMdiArea::tileSubWindows);
-    windows->addAction("层叠窗口",area,&QMdiArea::cascadeSubWindows);
+    auto* tileAction=windows->addAction("平铺窗口",this,[this]{currentDesk()->tileSubWindows();});
+    windows->addAction("层叠窗口",this,[this]{currentDesk()->cascadeSubWindows();});
     auto* themeMenu=windows->addMenu("界面主题");
     auto* themeGroup=new QActionGroup(themeMenu);
     darkThemeAction=themeMenu->addAction("深色工作台（默认）",this,[this]{setTheme(WorkspaceTheme::Dark);});
     lightThemeAction=themeMenu->addAction("浅色高对比",this,[this]{setTheme(WorkspaceTheme::Light);});
-    darkThemeAction->setCheckable(true);lightThemeAction->setCheckable(true);
+    nightThemeAction=themeMenu->addAction("天文夜视暗红",this,[this]{
+        auto s=appearance->current();s.setPreset("night");QString error;
+        if(!appearance->apply(s,true,error))note(error);
+    });
+    customThemeAction=themeMenu->addAction("自定义",this,[this]{
+        if(!appearance->savedCustom())return;
+        auto s=appearance->current();s.preset=appearance->savedCustom()->preset;
+        s.colors=appearance->savedCustom()->colors;s.custom=true;
+        QString error;if(!appearance->apply(s,true,error))note(error);
+    });
     darkThemeAction->setObjectName("themeDark");lightThemeAction->setObjectName("themeLight");
-    themeGroup->addAction(darkThemeAction);themeGroup->addAction(lightThemeAction);
-    darkThemeAction->setChecked(currentWorkspaceTheme()==WorkspaceTheme::Dark);
-    lightThemeAction->setChecked(currentWorkspaceTheme()==WorkspaceTheme::Light);
+    nightThemeAction->setObjectName("themeNight");customThemeAction->setObjectName("themeCustom");
+    for(auto* action:{darkThemeAction,lightThemeAction,nightThemeAction,customThemeAction}){
+        action->setCheckable(true);themeGroup->addAction(action);
+    }
+    windows->addAction("个性化外观…",this,[this]{
+        QList<QPair<QPointer<QWidget>,QRect>> geometry;
+        for(auto* w:workspaceWindows())if(!w->isMaximized()&&!w->isMinimized()&&!w->isShaded())
+            geometry.append({w,w->geometry()});
+        for(auto* icon:shortcuts)geometry.append({icon,icon->geometry()});
+        const auto layout=saveState();
+        if(!editAppearance(this,*appearance,*icons)){
+            restoreState(layout);
+            for(const auto& item:geometry)if(item.first)item.first->setGeometry(item.second);
+        }else savePins();
+    })->setObjectName("openAppearanceDialog");
     auto* switcher=windows->addMenu("切换到已打开窗口");
     connect(switcher,&QMenu::aboutToShow,this,[this,switcher]{
         switcher->clear();
-        for(auto* w:area->subWindowList(QMdiArea::ActivationHistoryOrder)){
-            if(!w->isVisible())continue;
-            auto* entry=switcher->addAction(w->windowTitle());entry->setCheckable(true);entry->setChecked(w==area->activeSubWindow());
-            connect(entry,&QAction::triggered,w,[this,w]{revealWindow(w);area->setActiveSubWindow(w);w->raise();});
+        for(auto* w:workspaceWindows()){
+            auto* entry=switcher->addAction(w->windowTitle());entry->setCheckable(true);entry->setChecked(PaneRegistry::id(w)==panes->current());
+            connect(entry,&QAction::triggered,w,[this,w]{activateDocument(w);});
         }
     });
     auto* help=menuBar()->addMenu("帮助");
@@ -331,13 +441,13 @@ Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSetti
     help->addAction("六套软件菜单与参数对照…",this,[this]{openHelpFile(this,"docs/menu-audit-0.15.0.html");});
     help->addSeparator();
     help->addAction("关于 PlanetProcessing…",this,[this]{showAboutPlanetProcessing(this);})->setObjectName("aboutPlanetProcessing");
-    auto* toolbar=addToolBar("工作区");toolbar->setMovable(false);
+    auto* toolbar=addToolBar("工作区");toolbar->setObjectName("workspaceToolbar");toolbar->setMovable(false);
     toolbar->addAction(open);toolbar->addAction(folder);toolbar->addAction(saveWs);
     toolbar->addSeparator();
     toolbar->addAction(undoImage);toolbar->addAction(redoImage);
     toolbar->addSeparator();
-    toolbar->addAction("图像容器",this,[this]{openTool(*findTool("image-container"));});
-    toolbar->addAction("程序容器",this,[this]{openTool(*findTool("process-container"));});
+    auto* images=toolbar->addAction("图像容器",this,[this]{openTool(*findTool("image-container"));});
+    auto* programs=toolbar->addAction("程序容器",this,[this]{openTool(*findTool("process-container"));});
     toolbar->addAction(tileAction);
     toolbar->addSeparator();
     auto* toggleTheme=toolbar->addAction("切换深浅主题",this,[this]{
@@ -346,22 +456,34 @@ Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSetti
     toggleTheme->setObjectName("toggleTheme");
     toolbar->addAction(location);
     setupProgramLibrary();
-    auto* logDock=new QDockWidget("处理记录",this);log=new QPlainTextEdit;log->setReadOnly(true);log->setMaximumBlockCount(400);
+    auto* logDock=new QDockWidget("处理记录",this);logDock->setObjectName("processingLogDock");log=new QPlainTextEdit;log->setReadOnly(true);log->setMaximumBlockCount(400);
     logDock->setWidget(log);addDockWidget(Qt::BottomDockWidgetArea,logDock);logDock->hide();windows->addAction(logDock->toggleViewAction());
-    connect(area,&QMdiArea::subWindowActivated,this,[this](QMdiSubWindow* w){
-        if(dynamic_cast<AssetWindow*>(w)&&!w->property("asset").toString().isEmpty()){
-            lastAsset=w;
-            syncAssets();
-        }
-        updateHistoryActions();
-    });
     statusBar()->showMessage("双击桌面图标打开处理程序，按 Ctrl+K 搜索。快速上手指南位于「帮助」菜单。");
+    connect(appearance,&AppearanceManager::changed,this,&Workspace::updateAppearance);
+    auto panel=[&](QString title,QString object,QString id,QWidget* content){
+        auto* dock=new QDockWidget(title,this);dock->setObjectName(object);
+        dock->setProperty("studioId",id);dock->setWidget(content);dock->hide();
+        windows->addAction(title,this,[this,id]{showPanel(id);})->setObjectName("show-"+id);
+    };
+    panel("图像收纳","imageTrayDock","image-tray",tray=new ImageTrayDock(*this));
+    panel("直方图与像素探针","histogramInspectorDock","histogram-dock",new HistogramInspectorDock(*this));
+    panel("图层与蒙版","layersDock","layers-dock",layersPanel=new LayersDock(*this));
+    auto* timeline=new QWidget;timeline->setObjectName("solarTimelineHost");
+    auto* area=new QVBoxLayout(timeline);area->setContentsMargins(3,3,3,3);
+    area->addWidget(new QLabel("在太阳序列脚本的「筛帧」页点击「打开时间轴」，即可检查邻帧和拍摄间隔。"));
+    panel("序列时间轴","solarTimelineDock","timeline-dock",timeline);
+    panel("历史与快照","historyDock","history-dock",new HistoryDock(*this));
+    windows->addAction("收纳当前图像",this,[this]{stashDocument(lastAsset);})->setObjectName("stashAsset");
+    panes=new LayoutController(*this,windows);
+    setupToolbar(toolbar,windows,{open,folder,loadWs,saveWs,undoImage,redoImage,images,programs,tileAction,toggleTheme,location});
+    installProfileMenu(*this,edit,settings);
+    updateAppearance();
     loadPins();
 }
 void Workspace::closeEvent(QCloseEvent* event){
     auto& queue=ProcessingQueue::instance();
     const auto tasks=queue.tasks();
-    if(tasks.isEmpty()){QMainWindow::closeEvent(event);return;}
+    if(tasks.isEmpty()){panes->saveLast();QMainWindow::closeEvent(event);return;}
 
     QMessageBox confirm(QMessageBox::Warning,"退出 PlanetProcessing",{},QMessageBox::Yes|QMessageBox::Cancel,this);
     confirm.setObjectName("confirmQueueExit");
@@ -382,7 +504,7 @@ void Workspace::closeEvent(QCloseEvent* event){
     // Cancel waiting work before stopping the active process, which releases the queue slot.
     for(const auto& task:remaining)if(!task.running)queue.requestCancellation(task.id);
     for(const auto& task:remaining)if(task.running)queue.requestCancellation(task.id);
-    QMainWindow::closeEvent(event);
+    panes->saveLast();QMainWindow::closeEvent(event);
 }
 void Workspace::note(const QString& message){log->appendPlainText(QTime::currentTime().toString("HH:mm:ss")+"  "+message);statusBar()->showMessage(message);}
 QStringList Workspace::recentItems(const QString& key) const{
@@ -417,6 +539,11 @@ void Workspace::addRecentMenu(QMenu* parent,const QString& title,const QString& 
     connect(menu,&QMenu::aboutToShow,this,rebuild);
     rebuild();
 }
+void Workspace::openLunarMosaic(QStringList paths){
+    if(paths.isEmpty())return;
+    if(paths.size()<2||paths.size()>9){QMessageBox::information(this,"月面分块拼接","请选择 2–9 张已叠加的月面分块。");return;}
+    openSubWindow(makeLunarWorkbench(*this,paths),"月面分块拼接",{920,600});
+}
 void Workspace::pickFiles(){for(const auto& p:QFileDialog::getOpenFileNames(this,"打开素材",{},mediaFileFilter())) openAsset(p);}
 void Workspace::pickFolder(){const auto p=QFileDialog::getExistingDirectory(this,"打开图像序列");if(!p.isEmpty())openAsset(p);}
 QVector<ProcessStep> Workspace::droppedSteps(const QMimeData* mime,bool& copy) const{
@@ -427,7 +554,7 @@ QVector<ProcessStep> Workspace::droppedSteps(const QMimeData* mime,bool& copy) c
     }else if(mime->hasFormat(mimePin)){
         for(auto* icon:shortcuts)if(icon->objectName()==QString::fromUtf8(mime->data(mimePin))){
             copy=icon->preset.value("createCopy",true).toBool();
-            if(icon->tool.id=="process-container")return restoreSteps(icon->preset["steps"].toList());
+            if(icon->tool.id=="process-container")return icon->preset["bypass"].toBool()?QVector<ProcessStep>{}:activeSteps(icon->preset["steps"].toList());
             if(!icon->tool.command.isEmpty()){
                 auto values=icon->preset;values.remove("createCopy");return {{&icon->tool,values,copy}};
             }
@@ -438,7 +565,26 @@ QVector<ProcessStep> Workspace::droppedSteps(const QMimeData* mime,bool& copy) c
 void Workspace::showPreview(const QString& path,const Tool* tool,const QVariantMap& params,QWidget* source,bool debounce,int sequenceFrame,
                             const QVector<ProcessStep>& recipe){
     if(!preparePreview(source,debounce))return;
-    if(recipe.isEmpty())preview->request(path,tool,params,source,debounce,sequenceFrame);
+    const auto* doc=dynamic_cast<AssetWindow*>(assetWindow(path));
+    QVariant manifest=doc?doc->property("manifest"):QVariant{};
+    QString resolved=path;
+    if(doc&&source==this&&!previewSteps.isEmpty()&&previewSteps.front().input){
+        auto* form=previewSteps.front().input->window();
+        for(auto* p=previewSteps.front().input->parentWidget();p;p=p->parentWidget()){
+            if(auto* box=p->findChild<QComboBox*>("inputSourceMode")){
+                if(box->currentIndex()==2&&!doc->history.isEmpty()){manifest={};resolved=doc->history.front().path;}
+                if(box->currentIndex()==1){
+                    for(auto v:doc->property("layers").toList())if(v.toMap()["id"]==doc->property("targetLayerId")&&v.toMap()["kind"]=="pixel"){
+                        resolved=v.toMap()["imagePath"].toString();manifest={};break;
+                    }
+                }
+                break;
+            }
+            if(p==form||qobject_cast<QMdiSubWindow*>(p))break;
+        }
+    }
+    preview->setProperty("layerManifest",manifest);preview->setProperty("layerSource",resolved);
+    if(recipe.isEmpty())preview->request(resolved,tool,params,source,debounce,sequenceFrame);
     else preview->requestJob(path,recipe,source,debounce);
 }
 bool Workspace::preparePreview(QWidget* source,bool debounce){
@@ -453,6 +599,11 @@ bool Workspace::preparePreview(QWidget* source,bool debounce){
             if(row<0||row>=previewSteps.size()||dest<0||dest>=previewSteps.size())return;
             previewSteps.move(row,dest);refreshJointPreview(false,dest);
         };
+        connect(preview->findChild<QCheckBox*>("jointEffectVisible"),&QCheckBox::clicked,preview,[this](bool on){
+            int i=preview->findChild<QComboBox*>("jointSteps")->currentIndex();
+            if(i<0||i>=previewSteps.size()||!previewSteps[i].toggle)return;
+            previewSteps[i].toggle->setProperty("jointHidden",!on);refreshJointPreview(false,i);
+        });
         preview->removeStep=[this](int row){
             if(row>=0&&row<previewSteps.size()&&previewSteps[row].toggle)previewSteps[row].toggle->setChecked(false);
         };
@@ -468,10 +619,10 @@ bool Workspace::preparePreview(QWidget* source,bool debounce){
             }
         };
         addWorkspaceWindow(preview,Qt::WindowStaysOnTopHint);
-        preview->move(qMax(0,area->viewport()->width()-preview->width()-12),12);
+        preview->move(qMax(0,currentDesk()->viewport()->width()-preview->width()-12),12);
     }
     if(!debounce){
-        revealWindow(preview);
+        activateDocument(preview);
         preview->raise();
     }
     return true;
@@ -480,7 +631,7 @@ void Workspace::bindPreviewButton(QPushButton* button,const Tool& tool,AssetInpu
     button->setCheckable(true);
     button->setToolTip("按下将此步骤加入预览，再点一次撤去此步骤。多个步骤按加入顺序执行。");
     connect(button,&QPushButton::toggled,this,[this,button,&tool,input,values](bool on){
-        if(on){previewSteps.push_back({button,input,&tool,values()});refreshJointPreview(true,int(previewSteps.size())-1);}
+        if(on){button->setProperty("jointHidden",false);previewSteps.push_back({button,input,&tool,values()});refreshJointPreview(true,int(previewSteps.size())-1);}
         else{previewSteps.removeIf([button](const PreviewStep& step){return step.toggle==button;});refreshJointPreview();}
     });
     connect(button,&QObject::destroyed,this,[this]{
@@ -514,8 +665,9 @@ void Workspace::refreshJointPreview(bool open,int row){
     QVector<ProcessStep> recipe;
     QStringList names;
     for(const auto& step:previewSteps){
+        if(step.toggle->property("jointHidden").toBool()){names<<step.tool->name+"（隐藏）";continue;}
         names<<step.tool->name;
-        if(step.tool->id=="process-container")recipe.append(restoreSteps(step.params.value("recipe").toList()));
+        if(step.tool->id=="process-container")recipe.append(activeSteps(step.params.value("recipe").toList()));
         else recipe.push_back({step.tool,step.params});
     }
     const bool fast=!recipe.isEmpty()&&std::all_of(recipe.cbegin(),recipe.cend(),[](const ProcessStep& step){
@@ -524,20 +676,22 @@ void Workspace::refreshJointPreview(bool open,int row){
                !hasMultipleChannelOutputs(tool,step.values)&&
                !QStringList{"latitude-convert","surface-distance","longitude-rate","wj-measurement-time"}.contains(tool.id);
     });
-    const auto& first=previewSteps.first();
+    auto visible=std::find_if(previewSteps.cbegin(),previewSteps.cend(),[](const auto& s){return !s.toggle->property("jointHidden").toBool();});
+    const auto& first=visible==previewSteps.cend()?previewSteps.first():*visible;
     const auto active = selectedAsset();
     auto path = first.input && (!fast || previewSteps.size() == 1 || active.isEmpty()) ? first.input->path() : active;
     if (fast) {
         // In a direct image pipeline, RGB assembly receives R from the primary
         // input. Use the explicit R selection even when the assembly is a later step.
         for (const auto& step : previewSteps) {
-            if (step.tool->id == "rgb-combine" && step.input && step.input->hasHeldPath() && !step.input->path().isEmpty()) {
+            if (!step.toggle->property("jointHidden").toBool() && step.tool->id == "rgb-combine" && step.input && step.input->hasHeldPath() && !step.input->path().isEmpty()) {
                 path = step.input->path();
                 break;
             }
         }
     }
-    if((!fast||!isImage(path))&&!recipe.isEmpty()){
+    if(recipe.isEmpty()){showPreview(path,nullptr,{},this,!open,frameForPreview(path));}
+    else if(!fast||!isImage(path)){
         showPreview(path,nullptr,{},this,!open,-1,recipe);
     }else if(previewSteps.size()==1&&first.tool->id!="process-container"){
         showPreview(path,first.tool,first.params,this,!open);
@@ -552,16 +706,34 @@ void Workspace::refreshJointPreview(bool open,int row){
     }
     if(preview)preview->setJointSteps(names,row);
 }
+QSize Workspace::shortcutSize() const{
+    const auto& a=appearance->current();
+    const QFontMetrics fm(qApp->font());
+    return {qMax(132,fm.horizontalAdvance("太阳序列后期与延时")+2*a.padH()),
+        qMax(62,a.desktopSize()+fm.height()+2*a.padV()+9)};
+}
+QPoint Workspace::limitShortcut(QPoint pos,QMdiArea* desk) const{
+    const auto available=(desk?desk:currentDesk())->viewport()->size()-shortcutSize();
+    return {qBound(0,pos.x(),qMax(0,available.width())),qBound(0,pos.y(),qMax(0,available.height()))};
+}
+Shortcut* Workspace::addShortcut(const Tool& tool,const QVariantMap& params,const QString& title,QPoint pos,QString id,const QVariantMap& spec){
+    if(QUuid(id).isNull()||std::any_of(shortcuts.begin(),shortcuts.end(),[&](auto* s){return s->pinId==id;}))
+        id=QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto* icon=new Shortcut(*this,tool,params,title,id,spec);
+    icon->setParent(currentDesk()->viewport());shortcuts<<icon;icon->move(pos);icon->show();icon->lower();return icon;
+}
 void Workspace::pin(const Tool& tool,const QVariantMap& preset,const QString& label,QPoint pos){
     if(pos.isNull()){
-        int slot=0;const int rows=qMax(2,area->viewport()->height()/86);
-        do {pos=QPoint(16+(slot/rows)*138,16+(slot%rows)*82);++slot;}
-        while(std::any_of(shortcuts.begin(),shortcuts.end(),[pos](auto* s){return s->geometry().contains(pos+QPoint(40,24));}));
+        const auto step=shortcutSize()+QSize(8,8);
+        int slot=0;const int rows=qMax(1,(currentDesk()->viewport()->height()-16)/step.height());
+        do {pos=QPoint(16+(slot/rows)*step.width(),16+(slot%rows)*step.height());++slot;}
+        while(std::any_of(shortcuts.begin(),shortcuts.end(),[&](auto* s){return s->geometry().intersects(QRect(pos,shortcutSize()));}));
     }
-    auto* icon=new Shortcut(*this,tool,preset,label);shortcuts<<icon;icon->move(pos);icon->show();icon->lower();savePins();
+    addShortcut(tool,preset,label,limitShortcut(pos));savePins();
 }
 void Workspace::applyShortcut(const QString& id,QMdiSubWindow* target,bool execute){
     for(auto* icon:shortcuts)if(icon->objectName()==id){
+        activateDocument(target);
         auto* window=openTool(icon->tool,icon->preset,target->property("asset").toString());
         if(execute||icon->tool.id=="process-container")
             if(auto* run=window->findChild<QPushButton*>("run"))run->click();
@@ -569,9 +741,11 @@ void Workspace::applyShortcut(const QString& id,QMdiSubWindow* target,bool execu
     }
 }
 void Workspace::arrangeDesktopIcons(){
-    const int rows=qMax(1,(area->viewport()->height()-16)/82);
-    for(int i=0;i<shortcuts.size();++i){
-        shortcuts[i]->move(16+(i/rows)*138,16+(i%rows)*82);
+    const auto step=shortcutSize()+QSize(8,8);
+    const int rows=qMax(1,(currentDesk()->viewport()->height()-16)/step.height());
+    int slot=0;for(int i=0;i<shortcuts.size();++i){
+        if(shortcuts[i]->parentWidget()!=currentDesk()->viewport())continue;
+        shortcuts[i]->move(limitShortcut({16+(slot/rows)*step.width(),16+(slot%rows)*step.height()}));++slot;
         shortcuts[i]->lower();
     }
     savePins();
@@ -579,9 +753,14 @@ void Workspace::arrangeDesktopIcons(){
 void Workspace::savePins(){
     settings.setValue("pins",pinStates());settings.sync();
 }
-QVariantList Workspace::pinStates() const{
+QVariantList Workspace::pinStates(bool portable) const{
     QVariantList list;
-    for(auto* s:shortcuts)list<<QVariantMap{{"id",s->tool.id},{"label",s->title},{"params",s->preset},{"x",s->x()},{"y",s->y()}};
+    for(auto* s:shortcuts){
+        QVariantMap item{{"id",s->tool.id},{"pinId",s->pinId},{"label",s->title},{"params",s->preset},{"x",s->x()},{"y",s->y()}};
+        item["desk"]=PaneRegistry::id(s->parentWidget()->parentWidget());
+        if(!s->overrideSpec.isEmpty())item["iconOverride"]=portable?icons->portable(s->overrideSpec):s->overrideSpec;
+        list<<item;
+    }
     return list;
 }
 static QString pinLabel(const Tool& tool,const QString& saved){
@@ -603,37 +782,60 @@ static QString pinLabel(const Tool& tool,const QString& saved){
     return saved;
 }
 void Workspace::importPins(const QVariantList& pins){
-    const auto view=area->viewport()->size();
     for(const auto& entry:pins){
         const auto row=entry.toMap();auto params=row.value("params").toMap();
         const auto* tool=restoreTool(row.value("id").toString(),params);
         if(!tool)continue;
         const auto label=pinLabel(*tool,row.value("label").toString());if(label.isEmpty())continue;
-        const QPoint pos(std::clamp(row.value("x").toInt(),0,qMax(0,view.width()-132)),std::clamp(row.value("y").toInt(),0,qMax(0,view.height()-74)));
-        auto found=std::find_if(shortcuts.begin(),shortcuts.end(),[&](auto* icon){return icon->tool.id==tool->id&&icon->title==label&&icon->preset==params;});
-        if(found==shortcuts.end())pin(*tool,params,label,pos);else (*found)->move(pos);
+        const auto id=row.value("pinId").toString();
+        const auto spec=icons->restore(row.value("iconOverride").toMap());
+        const auto pos=limitShortcut({row.value("x").toInt(),row.value("y").toInt()});
+        const auto found=std::find_if(shortcuts.begin(),shortcuts.end(),[&](auto* icon){
+            return icon->tool.id==tool->id&&icon->title==label&&icon->preset==params&&icon->overrideSpec==spec;
+        });
+        auto* icon=found==shortcuts.end()?addShortcut(*tool,params,label,pos,id,spec):*found;
+        if(auto* desk=panes->desk(row.value("desk").toString()))icon->setParent(desk->viewport());
+        icon->move(pos);icon->show();icon->lower();
     }
     savePins();
 }
 void Workspace::loadPins(){
+    bool save=false;
     if(settings.contains("pins")){
         const auto list=settings.value("pins").toList();
-        for(const auto& value:list){auto map=value.toMap();auto params=map["params"].toMap();if(auto* t=restoreTool(map.value("id").toString(),params)){
-            QPoint pos(map["x"].toInt(),map["y"].toInt());pin(*t,params,pinLabel(*t,map["label"].toString()),pos);
-        }}
-    }else{
-        int k=0;for(QString id:{"script-as4","script-derotation","wavelet","wiener","rgbalign","stretch"}){
-            const auto* t=findTool(id);pin(*t,{},t->name,{18+(k/3)*145,18+(k%3)*84});++k;
+        for(const auto& value:list){
+            const auto map=value.toMap();auto params=map["params"].toMap();
+            if(auto* t=restoreTool(map.value("id").toString(),params)){
+                const auto id=map["pinId"].toString();
+                auto* icon=addShortcut(*t,params,pinLabel(*t,map["label"].toString()),{map["x"].toInt(),map["y"].toInt()},
+                    id,icons->restore(map["iconOverride"].toMap()));
+                if(auto* desk=panes->desk(map.value("desk").toString())){
+                    icon->setParent(desk->viewport());icon->show();icon->lower();
+                }
+                save|=icon->pinId!=id;
+            }
         }
+    }else{
+        const auto step=shortcutSize()+QSize(12,10);
+        int k=0;for(QString id:{"script-as4","script-derotation","wavelet","wiener","rgbalign","stretch"}){
+            const auto* t=findTool(id);addShortcut(*t,{},t->name,{18+(k/3)*step.width(),18+(k%3)*step.height()});++k;
+        }
+        save=true;
     }
+    if(save)savePins();
 }
-
+void Workspace::updateAppearance(){
+    const auto& s=appearance->current();
+    panes->refreshDesks();
+    auto* action=s.custom?customThemeAction:s.preset=="night"?nightThemeAction:s.preset=="light"?lightThemeAction:darkThemeAction;
+    customThemeAction->setVisible(s.custom||appearance->savedCustom().has_value());action->setChecked(true);
+    icons->refreshTheme();
+    for(auto* pin:shortcuts){pin->refresh();pin->move(limitShortcut(pin->pos(),qobject_cast<QMdiArea*>(pin->parentWidget()->parentWidget())));}
+}
 void Workspace::setTheme(WorkspaceTheme theme){
-    if(qApp)applyWorkspaceTheme(*qApp,theme);
-    settings.setValue("appearance/theme",theme==WorkspaceTheme::Light?"light":"dark");
-    settings.sync();
-    if(darkThemeAction)darkThemeAction->setChecked(theme==WorkspaceTheme::Dark);
-    if(lightThemeAction)lightThemeAction->setChecked(theme==WorkspaceTheme::Light);
+    auto s=appearance->current();s.setPreset(theme==WorkspaceTheme::Dark?"dark":"light");
+    QString error;
+    if(!appearance->apply(s,true,error)){note(error);return;}
     note(theme==WorkspaceTheme::Dark?"已切换为深色工作台主题":"已切换为浅色高对比主题");
 }
 void Workspace::saveWorkspaceDialog(bool saveAs){

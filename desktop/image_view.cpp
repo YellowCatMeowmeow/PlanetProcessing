@@ -123,6 +123,9 @@ void ImageView::paintEvent(QPaintEvent*){
         p.setPen(QPen(QColor("#ffe586"),1,Qt::DashLine));p.drawRect(marker);
     }
     const auto scale=bounds.width()/sourceSize.width();
+    for(const auto& area:uncovered){
+        p.fillRect(QRectF(bounds.left()+area.x()*scale,bounds.top()+area.y()*scale,area.width()*scale,area.height()*scale),QColor(237,94,68,75));
+    }
     const double marker=compactLandmarks?std::clamp(3*scale,1.,3.):5.;
     for(const auto& box:landmarks){
         const QRectF mapped(bounds.left()+box.x()*scale,bounds.top()+box.y()*scale,box.width()*scale,box.height()*scale);

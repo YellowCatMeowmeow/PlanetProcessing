@@ -1,4 +1,5 @@
 #include "catalog.h"
+#include "solar_layer_plan.h"
 #include "catalog_fields.h"
 #include "catalog_consolidation.h"
 #include "solar_programs.h"
@@ -120,7 +121,7 @@ const QVector<Tool>& catalog() {
         image("panel-resample","重采样滤镜缩放",geometryGroup,"RS",{choice("kernel","插值核",{"Mitchell","Lanczos 3","B-Spline","Bell"}),n("scale","倍率（%）",100,1,400,1)});
         image("panel-spectrum","傅里叶功率谱","图像分析与测量","FFT",{});
         image("panel-notch","傅里叶周期噪声抑制",detail,"±ƒ",{n("fx","水平频率（周期/px）",.125,-.5,.5,5),
-            n("fy","垂直频率（向下为正）",0,-.5,.5,5),n("band","陷波宽度 σ（周期/px）",.01,.0001,.25,5),n("strength","抑制比例",1,0,1,3)});
+            n("fy","垂直频率（向下为正）",0,-.5,.5,5),n("band","陷波宽度 σ（周期/px）",.01,.0001,.25,5),n("strength","抑制比例",1,0,1,3),Field{"notches","已固定的峰",QString()}});
         QVector<Field> weights;
         for(int y=0;y<5;++y)for(int x=0;x<5;++x)weights<<n(QString("k%1%2").arg(y).arg(x),QString("第 %1 行 · 第 %2 列").arg(y+1).arg(x+1),x==2&&y==2?1:0,-999,999,2);
         image("panel-kernel","自定义 5×5 滤波核",detail,"5×5",weights+QVector<Field>{n("divisor","系数除数",1,.001,99999,3),n("offset","输出偏置（0–1 单位）",0,-1,1,3)});
@@ -455,6 +456,9 @@ const QVector<Tool>& catalog() {
         combineFields<<calibration<<Field{"reference-utc","参考 UTC（留空取加权中点）",QString()}
             <<Field{"weights","逐图权重（输入顺序，逗号分隔）",QString()}
             <<n("limb-darkening","临边昏暗 LD（1 关闭）",.9,.01,1,3)
+            <<choice("contribution","导出几何贡献图",{"0","1"},{"关闭","启用"})
+            <<n("satellite-radius","卫星保护半径（原参考图 px，0 关闭）",0,0,10000,1)
+            <<n("satellite-x","卫星中心 X",0,0,99999,2)<<n("satellite-y","卫星中心 Y",0,0,99999,2)
             <<choice("output-orientation","输出方向",{"original","north"},{"保留相机方向","北朝上"});
         items.push_back({"derotate-combine","多图去自转合成单张主图",rotation,"Σ",Input::Sequence,Engine::Image,
             "derotate-combine",combineFields});
@@ -592,6 +596,7 @@ const QVector<Tool>& scriptTools(){
     return scripts;
 }
 const Tool* findTool(const QString& id) {
+    if(id=="layer-recipe")return &recipeTool();
     if(id==ephemerisTool().id)return &ephemerisTool();
     for(const auto& tool:observingTools())if(id==tool.id)return &tool;
     if(id==ephemerisTableTool().id)return &ephemerisTableTool();
@@ -749,7 +754,7 @@ bool acceptsFile(const Field& field,const QString& path){
 }
 bool accepts(const Tool& t,const QString& path) {
     if(t.id=="script-as4")return accepts(*findTool("stack"),path);
-    if(QStringList{"script-solar-timelapse","solar-preview-sample","solar-screen","solar-photometry","solar-north","animate"}.contains(t.id)){
+    if(QStringList{"script-solar-timelapse","solar-preview-sample","solar-screen","solar-photometry","solar-north","animate","solar-stream-movie"}.contains(t.id)){
         const QFileInfo file(path);
         return file.isDir()||(file.isFile()&&QStringList{"ser","smslist"}.contains(file.suffix().toLower()));
     }
@@ -768,7 +773,7 @@ QString engineName(Engine engine) {
     return engine==Engine::Stack?"sms_cli":"solar_cli";
 }
 QString outputPath(const Tool& t,const QString& dir,const QString& input,const QVariantMap& params,bool copy) {
-    QString name=t.id;
+    QString name=t.id=="solar-stream-movie"?QString("animate"):t.id;
     const auto stem=input.isEmpty()?QString():QFileInfo(QDir::cleanPath(input)).completeBaseName();
     if(!input.isEmpty()){
         if(t.id=="extract-channel"){
@@ -844,9 +849,15 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
     const bool nativeStack=t.id=="stack"&&params.value("drizzle",1).toDouble()==1;
     for(const auto& f:t.fields) {
         if(f.key=="sequence-output"||f.key=="preview-range")continue;
+        if(t.id=="solar-photometry"){
+            const bool temporal=params.value("temporal-flat").toDouble()>0;
+            if(!temporal&&(f.key=="temporal-flat"||f.key.startsWith("flat-")))continue;
+            if(temporal&&f.key=="linear"){args<<"--linear";continue;}
+            if(temporal&&f.key.startsWith("cloud"))continue;
+        }
         if(t.id=="solar-screen"&&(f.key=="screen-mode"||f.key=="screen-selection"||
            (params.value("screen-mode")=="manual"&&(f.key=="threshold"||f.key=="require-disk"))))continue;
-        if(t.id=="solar-north"&&QStringList{"north-mode","north-angle","gong-utc"}.contains(f.key))continue;
+        if(t.id=="solar-north"&&QStringList{"north-mode","north-angle","gong-utc","north-timezone"}.contains(f.key))continue;
         if(t.engine==Engine::Solar&&f.key=="reference"&&params.value("manifest-reference").toBool())continue;
         if(t.id=="animate"&&f.key=="mode"&&params.value("passthrough")=="启用")continue;
         if(nativeStack&&(f.key.startsWith("drizzle")||f.key=="pixfrac"))continue;
@@ -878,6 +889,7 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
         }
         if(!v.isEmpty()||f.multiple) args << (t.engine==Engine::Image?f.key:"--"+f.key) << v;
     }
+    if(t.id=="panel-notch"&&params.value("show-removed")=="1")args<<"show-removed"<<"1";
     if(t.id=="cfa-drizzle")args<<"--raw-cfa-drizzle";
     if(t.id=="stabilize") args<<"--stabilized";
     if(t.id=="fourier"||t.id=="speckle") args<<"--method"<<t.id;

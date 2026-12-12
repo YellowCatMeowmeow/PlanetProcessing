@@ -1,5 +1,9 @@
 #include "result_cache.h"
+#include "solar_checkpoint.h"
 #include "catalog.h"
+#include "workspace.h"
+#include <QTreeWidget>
+#include <QMdiSubWindow>
 #include "processing_queue.h"
 #include <QDateTime>
 #include <QDialog>
@@ -19,6 +23,7 @@
 #include <QSet>
 #include <QTabWidget>
 #include <QTreeWidget>
+#include <QMdiSubWindow>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
@@ -50,7 +55,7 @@ void measureDirectory(const QString& path,CacheJob& job){
 }
 
 CacheJob readJob(const QString& root,const QFileInfo& folder){
-    static const QRegularExpression generated(R"(^\d{8}-\d{6}-\d{3}-[a-z0-9-]+-[a-f0-9]{8}$)");
+    static const QRegularExpression generated(R"(^(?:\d{8}-\d{6}-\d{3}-[a-z0-9-]+-[a-f0-9]{8}|solar-work-[a-zA-Z0-9]{6})$)");
     if(!folder.isDir()||folder.isSymLink()||folder.isJunction()||!generated.match(folder.fileName()).hasMatch())return {};
     const auto canonical=folder.canonicalFilePath();
     if(canonical.isEmpty()||QFileInfo(canonical).absolutePath().compare(root,Qt::CaseInsensitive)!=0)return {};
@@ -131,7 +136,9 @@ private:
 struct CacheEntry {QString path,tool; qint64 bytes=0; bool oldTrial=false;};
 struct CacheScan {
     QString root;
+    struct Resume {QString path,source,stage; qint64 bytes;};
     QList<CacheEntry> entries;
+    QList<Resume> resume;
     qint64 totalBytes=0;
 };
 
@@ -144,6 +151,32 @@ CacheScan scanCache(const QString& path,const ResultCacheReferences& references)
     for(const auto& workspace:references.recentWorkspaces)index.addWorkspace(workspace);
     QList<CacheJob> jobs;
     for(const auto& folder:QDir(scan.root).entryInfoList(QDir::Dirs|QDir::NoDotAndDotDot|QDir::NoSymLinks,QDir::Time)){
+        QFile resume(QDir(folder.absoluteFilePath()).filePath("resume.json"));
+        if(folder.isJunction())continue;
+        if(resume.exists()){
+            if(!QFileInfo(resume).isSymLink()&&resume.size()<16*1024*1024&&resume.open(QIODevice::ReadOnly)){
+                auto data=QJsonDocument::fromJson(resume.readAll()).object();
+                if(data["finished"].toBool()&&data["version"].toInt()==2){
+                    // A successful job retained by a workspace or a locked file
+                    // can be offered again once no references remain.
+                    auto job=readJob(scan.root,folder);
+                    if(job.tool=="script-solar-timelapse"&&!QFileInfo::exists(folder.filePath()+"/resume.lock")){
+                        scan.totalBytes+=job.bytes;job.discarded=true;jobs<<job;
+                    }
+                }else if(!data["source"].toString().isEmpty()){
+                    index.addJson(data,folder.absoluteFilePath(),{});
+                    CacheJob measured;measureDirectory(folder.absoluteFilePath(),measured);scan.totalBytes+=measured.bytes;
+                    auto plan=data["plan"].toArray();auto done=data["completed"].toArray().size();
+                    QString stage=data["seed_label"].toString("保留参数");
+                    if(done>0&&done<=plan.size()){
+                        auto id=plan.at(done-1).toObject()["tool"].toString();auto* t=findTool(id);
+                        stage=QString("已完成 %1 · %2").arg(done).arg(t?t->name:id);
+                    }
+                    scan.resume.append({folder.absoluteFilePath(),data["source"].toString(),stage,measured.bytes});
+                }
+            }
+            continue;
+        }
         auto job=readJob(scan.root,folder);
         if(job.path.isEmpty())continue;
         scan.totalBytes+=job.bytes;
@@ -167,6 +200,15 @@ QString sizeLabel(qint64 bytes){
     constexpr double mib=1024.0*1024;
     return bytes>=mib*1024?QString("%1 GB").arg(bytes/(mib*1024),0,'f',2):QString("%1 MB").arg(bytes/mib,0,'f',2);
 }
+}
+
+bool protectedResultJob(const QString& path,const ResultCacheReferences& references){
+    const auto canonical=QFileInfo(path).canonicalFilePath();
+    if(canonical.isEmpty())return true;
+    ReferenceIndex index(QFileInfo(canonical).absolutePath());
+    for(const auto& asset:references.openAssets)index.addPath(QFileInfo(asset));
+    for(const auto& workspace:references.recentWorkspaces)index.addWorkspace(workspace);
+    return index.protects(canonical);
 }
 
 void markDiscardedResult(const QString& jobDirectory){
@@ -207,6 +249,23 @@ void manageResultCache(QWidget* parent,const QString& path,std::function<ResultC
         });
         tabs->addTab(page,i==0?"失败与中断":"旧试算目录");
     }
+    auto* resume=new QTreeWidget(&dialog);resume->hide();
+    resume->setObjectName("resumableJobs");resume->setHeaderLabels({"来源","上次进度","磁盘占用","双击回到脚本"});
+    resume->header()->setSectionResizeMode(0,QHeaderView::Stretch);
+    QObject::connect(resume,&QTreeWidget::itemDoubleClicked,&dialog,[&](QTreeWidgetItem* item,int){
+        if(auto* workspace=qobject_cast<Workspace*>(parent)){
+            const auto source=item->text(0),folder=item->text(3);
+            const auto record=latestSolarCheckpoint(path,source,folder);
+            if(!record)return;
+            dialog.reject();
+            auto* tool=workspace->openTool(*findTool("script-solar-timelapse"),record->parameters,source);
+            if(tool){
+                tool->setProperty("resumeFolder",folder);
+                tool->setProperty("resumeRoot",path);
+                tool->setWindowTitle(tool->windowTitle()+" · "+folder);
+            }
+        }
+    });
     auto* summary=new QLabel;summary->setObjectName("resultCacheSummary");layout->addWidget(summary);
     auto* buttons=new QDialogButtonBox(QDialogButtonBox::Close);layout->addWidget(buttons);
     auto* clean=buttons->addButton("移到回收站",QDialogButtonBox::ActionRole);
@@ -263,6 +322,9 @@ void manageResultCache(QWidget* parent,const QString& path,std::function<ResultC
             }
             requested.clear();
         }
+        if(!result.resume.isEmpty()&&tabs->indexOf(resume)<0)tabs->addTab(resume,"可继续任务");
+        resume->clear();
+        for(auto& item:result.resume)new QTreeWidgetItem(resume,{item.source,item.stage,sizeLabel(item.bytes),QFileInfo(item.path).fileName()});
         for(auto* list:lists)list->clear();
         for(const auto& item:result.entries){
             if(removed.contains(item.path)){totalBytes-=item.bytes;continue;}

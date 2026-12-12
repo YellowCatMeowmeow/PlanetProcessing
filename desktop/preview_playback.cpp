@@ -1,6 +1,7 @@
 #include "preview_playback.h"
 #include "image_statistics.h"
 #include "preview_pixels.h"
+#include "sequence.h"
 #include <QCache>
 #include <QFileInfo>
 #include <QImageReader>
@@ -20,9 +21,11 @@ struct Frame {
 
 struct PreviewPlayback::Session {
     QString path;
+    bool exportedMovie=false;
     std::shared_ptr<QTemporaryDir> lease;
     std::atomic_bool cancelled=false;
     std::unique_ptr<sms::SerReader> recording;
+    std::vector<sms::fs::path> images;
     std::unique_ptr<QImageReader> gif;
     QImage gifFrame;
     int gifIndex=-1;
@@ -35,7 +38,13 @@ struct PreviewPlayback::Session {
             if(count<=0)throw std::runtime_error("Cannot read GIF frames");
             return count;
         }
-        recording=std::make_unique<sms::SerReader>(path.toStdWString(),&cancelled,sms::SequenceMetadata::Preview);
+        const QFileInfo input(path);
+        if(input.isDir()||input.suffix().compare("smslist",Qt::CaseInsensitive)==0){
+            images=sms::imageSequencePaths(path.toStdWString());
+            return int(images.size());
+        }
+        recording=std::make_unique<sms::SerReader>(path.toStdWString(),&cancelled,
+            exportedMovie?sms::SequenceMetadata::VideoPlayback:sms::SequenceMetadata::Preview);
         if(recording->info.frames>INT_MAX)throw std::runtime_error("素材帧数超出播放器范围");
         return int(recording->info.frames);
     }
@@ -65,19 +74,24 @@ struct PreviewPlayback::Session {
             frame.pixels=(!request.native&&(gifFrame.width()>1400||gifFrame.height()>1000))?
                 gifFrame.scaled(1400,1000,Qt::KeepAspectRatio,Qt::FastTransformation):gifFrame;
             frame.duration=qMax(1,gif->nextImageDelay());
+        }else if(!images.empty()){
+            sms::RasterSize original;
+            const auto limit=request.native||request.inspect?sms::RasterSize{}:sms::RasterSize{1400,1000};
+            const auto image=sms::readImageSampled(images.at(index),nullptr,limit,original);
+            frame.original={original.w,original.h};
+            const auto size=original.fit(request.native?sms::RasterSize{}:sms::RasterSize{1400,1000});
+            frame.pixels=previewPixels(image,{size.w,size.h},{},&cancelled);
+            if(request.inspect){
+                const auto region=request.region.intersected(QRect(QPoint(),frame.original));
+                frame.statistics=imageStatistics(image,{region.x(),region.y(),region.width(),region.height()});
+            }
         }else{
             const auto& info=recording->info;
             frame.original={info.w,info.h};
             frame.duration=duration(uint32_t(index));
             const auto size=sms::RasterSize{info.w,info.h}.fit(request.native?sms::RasterSize{}:sms::RasterSize{1400,1000});
-            const auto file=recording->imagePath(index);
             sms::Image image;
-            if(!file.empty()&&!request.inspect){
-                sms::RasterSize original;
-                image=sms::readImageSampled(file,nullptr,{size.w,size.h},original);
-                if(original.w!=info.w||original.h!=info.h||image.c!=info.channels())
-                    throw std::runtime_error("序列中此帧的尺寸或通道数与首帧不一致");
-            }else if(!request.inspect&&(size.w!=info.w||size.h!=info.h)){
+            if(!request.inspect&&(size.w!=info.w||size.h!=info.h)){
                 image=recording->sampledFrame(index,size.w,size.h);
             }else image=recording->frame(index);
             frame.pixels=previewPixels(image,{size.w,size.h});
@@ -138,10 +152,10 @@ void PreviewPlayback::close(){
 bool PreviewPlayback::matches(const QString& path) const{
     return session&&session->path==path;
 }
-void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease,double fps){
+void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease,double fps,bool exportedMovie){
     close();
     animationFps=fps;
-    session=std::make_shared<Session>();session->path=path;session->lease=std::move(lease);
+    session=std::make_shared<Session>();session->path=path;session->lease=std::move(lease);session->exportedMovie=exportedMovie;
     desired=qMax(0,initialFrame);busy=true;row->show();total->setText({});refreshControls();
     const auto id=generation;
     QMetaObject::invokeMethod(decoderWorker,[this,state=session,id]{

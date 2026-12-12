@@ -35,10 +35,10 @@ public:
     void requestAlignmentPoints(const QString& path,const ProcessStep& step,QWidget* source,
                                 std::function<QString(const QVector<QRect>*)> save);
     bool followsAlignment(QWidget* source) const {return alignmentPreview&&follows(source);}
-    bool follows(QWidget* source) const {return isVisible() && owner==source;}
+    bool follows(QWidget* source) const {return !isHidden() && owner==source;}
     bool rendering() const {return pending||!serviceRequestId.isEmpty()||!serviceBeforeId.isEmpty()||process.state()!=QProcess::NotRunning;}
-    bool followsDocument() const {return isVisible() && documentPreview;}
-    bool standaloneView() const {return isVisible() && ((rawStatic&&!containerPreview)||documentPreview||pointOwner);}
+    bool followsDocument() const {return !isHidden() && documentPreview;}
+    bool standaloneView() const {return !isHidden() && ((rawStatic&&!containerPreview)||documentPreview||pointOwner);}
     void showStatistics();
     void setJointSteps(const QStringList& names,int selected);
     std::function<void(int,int)> moveStep;
@@ -53,6 +53,7 @@ protected:
     void closeEvent(QCloseEvent* event) override;
 private:
     void startPending();
+    void reportFrameFailure(const QString& details);
     void startJob();
     void clearJob();
     void presentJob(const Tool&,const QString& output,const QByteArray& reply);
@@ -75,6 +76,7 @@ private:
     QString servicePath;
     int serviceFrame=0;
     quint64 serviceStamp=0;
+    bool solarSequence=false;
     QJsonArray serviceSteps;
     QString originalRenderKey;
     QCheckBox* roiOnly=nullptr;
@@ -107,6 +109,10 @@ private:
     ImageView* view;
     QLabel* message;
     QLabel* caption;
+    QWidget* frameProblem;
+    QLabel* frameProblemText;
+    QPushButton* frameProblemDetails;
+    QString frameError,displayedSource;
     QStackedWidget* pages;
     QWidget* jointControls;
     QComboBox* jointSteps;
@@ -150,6 +156,6 @@ private:
     QWidget* alignmentControls;
     QLabel* alignmentCount;
     QLabel* alignmentHint;
-    QCheckBox* alignmentOutlines;
+    QCheckBox *alignmentOutlines,*alignmentGaps,*alignmentDensity;
     QPushButton* alignmentReset;
 };

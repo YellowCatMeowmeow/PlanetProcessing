@@ -124,10 +124,22 @@ Image correctCloud(const Image& in,const Image& ref,const Profile& p,double amou
         if(out.color())for(int c=0;c<3;++c)out.rgb[(size_t(y)*out.w+x)*3+c]*=gain;
     }});return out;
 }
-Image processLinear(const Image& in,const Image& reference,const Profile& p,const Settings& settings,const Transform& transform,double gain){
+Image processLinear(const Image& in,const Image& reference,const Profile& p,const Settings& settings,const Transform& transform,double gain,const Image* localGain){
     const bool identity=transform.a==1&&transform.d==1&&transform.b==0&&transform.c==0&&transform.tx==0&&transform.ty==0;
     Image work=identity&&in.w==reference.w&&in.h==reference.h?in:warp(in,reference.w,reference.h,transform);
-    if(settings.cloud>.001)work=correctCloud(work,reference,p,settings.cloud,settings.cloudScale);
+    if(localGain&&!localGain->empty()){
+        // One scalar per pixel keeps RGB ratios intact. Do not lift the black floor.
+        Concurrency::parallel_for(0,work.h,[&](int y){
+            const double sy=std::clamp((y+.5)*localGain->h/work.h-.5,0.,double(localGain->h-1));
+            for(int x=0;x<work.w;++x){
+                size_t i=size_t(y)*work.w+x;
+                const double sx=std::clamp((x+.5)*localGain->w/work.w-.5,0.,double(localGain->w-1));
+                float k=1+(sample(*localGain,sx,sy)-1)*std::clamp(work.p[i]/float(std::max(.00001,p.mid*.15)),0.f,1.f);
+                work.p[i]*=k;
+                if(work.color())for(int c=0;c<3;++c)work.rgb[i*3+c]*=k;
+            }
+        });
+    }else if(!settings.flat.strength&&settings.cloud>.001)work=correctCloud(work,reference,p,settings.cloud,settings.cloudScale);
     const auto multiplier=float(1-settings.match+std::clamp(gain,.35,2.85)*settings.match);
     if(multiplier!=1){
         Concurrency::parallel_for(size_t(0),work.p.size(),[&](size_t i){work.p[i]*=multiplier;});

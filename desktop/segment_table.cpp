@@ -36,7 +36,7 @@ public:
 }
 void Workspace::segmentTable(const QString& path){
     const QString absolute=QFileInfo(path).absoluteFilePath();
-    for(auto* doc:area->subWindowList())if(doc->property("segmentPlan")==absolute){revealWindow(doc);area->setActiveSubWindow(doc);return;}
+    for(auto* doc:workspaceWindows())if(doc->property("segmentPlan")==absolute){activateDocument(doc);return;}
     auto* pane=new QWidget;auto* layout=new QVBoxLayout(pane);
     auto* summary=new QLabel("正在读取分段表…");summary->setTextFormat(Qt::PlainText);summary->setWordWrap(true);layout->addWidget(summary);
     auto* table=new QTableView;table->setObjectName("segmentTable");table->setAlternatingRowColors(true);
@@ -53,7 +53,7 @@ void Workspace::segmentTable(const QString& path){
     auto* intoContainer=new QPushButton("加入图像容器");intoContainer->setObjectName("segmentTableToContainer");
     intoContainer->hide();delivery->addWidget(intoContainer);
     auto* copy=new QCheckBox("生成副本");copy->setChecked(true);delivery->addWidget(copy);
-    auto* stop=new QPushButton("停止");stop->setEnabled(false);delivery->addWidget(stop);
+    auto* stop=new QPushButton("停止");stop->setObjectName("stop");stop->setEnabled(false);delivery->addWidget(stop);
     auto* exportButton=new QPushButton("导出所选片段");exportButton->setObjectName("segmentExport");delivery->addWidget(exportButton);
     auto* runner=new ContainerRun(pane);
     auto* jobProgress=new ProgressPanel(pane);
@@ -116,7 +116,7 @@ void Workspace::segmentTable(const QString& path){
         connect(table->selectionModel(),&QItemSelectionModel::selectionChanged,pane,refreshActions);
         runner->progress=[this](const QString& message){note(message);};
         runner->publish=[=,this](const JobTarget& target,const Tool& tool,const QString& output,const QByteArray& reply,bool makeCopy){
-            addResult(tool,output,reply,target.window,target.path,makeCopy);
+            addResult(tool,output,reply,target.destination(),target.path,makeCopy);
             folder->setProperty("path",output);folder->show();
             const auto files=exportedSegments(output,reply);
             intoContainer->setProperty("paths",files);intoContainer->setVisible(!files.isEmpty());

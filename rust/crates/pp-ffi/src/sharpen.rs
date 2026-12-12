@@ -342,6 +342,35 @@ pub unsafe extern "C" fn pp_protect_limb(
     })
 }
 
+/// # Safety
+/// Both source planes must contain sample_count floats. The output must not overlap either source.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pp_blend_adjustment(
+    io: *const PpImageBuffers,
+    enhanced: *const f32,
+    disk: *const PpLimb,
+    mode: u32,
+    opacity: f32,
+    invert: u32,
+    actual: *mut PpComputeResult,
+) -> Status {
+    guard(|| {
+        let count = unsafe { value(io) }?.sample_count;
+        let filter = Filter::Blend {
+            enhanced: unsafe { pixels(enhanced, count) }?,
+            disk: if disk.is_null() {
+                None
+            } else {
+                Some(unsafe { value(disk) }?.into())
+            },
+            mode,
+            opacity,
+            invert: invert != 0,
+        };
+        unsafe { execute(io, filter, std::ptr::null(), actual) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

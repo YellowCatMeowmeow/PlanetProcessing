@@ -224,6 +224,34 @@ fn main(@builtin(global_invocation_id) global: vec3<u32>) {
             if (i%3u==1u) { result[i] = l-(0.2126*original[i-1u]+0.0722*original[i+1u])/0.7152; }
             else { result[i] = l+a; }
         }
+        case 22u: {
+            var mask = 1.0;
+            if ((params[6u] & 2u) != 0u) {
+                let d = vec2<f32>(f32(x)-parameter(8u),f32(y)-parameter(9u));
+                let sn = parameter(12u);
+                let cs = parameter(13u);
+                let uv = vec2<f32>(dot(d,vec2<f32>(cs,sn)),dot(d,vec2<f32>(sn,-cs)));
+                let r = vec2<f32>(parameter(10u),parameter(11u));
+                mask = clamp(0.5+((1.0-length(uv/r))*min(r.x,r.y)-parameter(14u))/parameter(15u),0.0,1.0);
+            }
+            if ((params[6u] & 1u) != 0u) {mask=1.0-mask;}
+            let s = second[i];
+            let lo = clamp(a,0.0,1.0);
+            let hi = clamp(s,0.0,1.0);
+            var value = s;
+            switch params[5u] {
+                case 1u: {value=1.0-(1.0-lo)*(1.0-hi);}
+                case 2u: {value=lo*hi;}
+                case 3u: {value=select(1.0-2.0*(1.0-lo)*(1.0-hi),2.0*lo*hi,lo<0.5);}
+                case 4u: {value=(1.0-2.0*hi)*lo*lo+2.0*hi*lo;}
+                case 5u: {value=max(a,s);}
+                case 6u: {value=min(a,s);}
+                case 7u: {value=a+s;}
+                case 8u: {value=abs(a-s);}
+                default: {}
+            }
+            result[i]=mix(a,value,parameter(16u)*mask);
+        }
         case 21u: { result[i] = parameter(9u)*(second[i/3u]+parameter(8u)*(a-third[i/3u])); }
         default: {
             let delta = vec2<f32>(f32(x) - parameter(8u), f32(y) - parameter(9u));

@@ -1,9 +1,11 @@
 #pragma once
 #include <filesystem>
+#include <cstdint>
 #include <algorithm>
 #include <cwctype>
 #include <fstream>
 #include <optional>
+#include <vector>
 #include <sstream>
 #include <string>
 
@@ -13,6 +15,7 @@ struct SolarSequenceHints {
         int x=0,y=0,w=0,h=0;
         bool valid() const {return w>0&&h>0;}
     };
+    std::vector<size_t> originals; // one-based source indices after screening
     std::optional<size_t> reference; // zero-based
     std::optional<Area> validArea;
 
@@ -33,6 +36,14 @@ struct SolarSequenceHints {
                 std::istringstream row(line.substr(15));
                 if(row>>value;value&&(row>>std::ws).eof())hints.reference=value-1;
             }
+            if(line.starts_with("# pp-originals ")){
+                std::istringstream row(line.substr(15));
+                size_t value=0;
+                while(row>>value){
+                    if(!value||value>UINT32_MAX){hints.originals.clear();break;}
+                    hints.originals.push_back(value);
+                }
+            }
             if(line.starts_with("# pp-valid-area ")){
                 Area value;
                 std::istringstream row(line.substr(16));
@@ -46,6 +57,11 @@ struct SolarSequenceHints {
         std::ostringstream out;
         if(reference)out<<"# pp-reference "<<*reference+1<<'\n';
         if(validArea)out<<"# pp-valid-area "<<validArea->x<<' '<<validArea->y<<' '<<validArea->w<<' '<<validArea->h<<'\n';
+        if(!originals.empty()){
+            out<<"# pp-originals";
+            for(auto value:originals)out<<' '<<value;
+            out<<'\n';
+        }
         return out.str();
     }
 };

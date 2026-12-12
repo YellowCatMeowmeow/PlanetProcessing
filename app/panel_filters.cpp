@@ -2,6 +2,9 @@
 #include "rust_post.h"
 #include "fourier.hpp"
 #include <QPolygonF>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QTransform>
 #include <bit>
 #include <numeric>
@@ -227,8 +230,36 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
     if(spectrum)im=sms::gray(std::move(im));
     const double fx=number(p,"fx",.125,-.5,.5),fy=number(p,"fy",0,-.5,.5);
     const double sigma=number(p,"band",.01,.0001,.25),strength=number(p,"strength",1,0,1);
-    if(!spectrum&&!strength)return im;
-    if(!spectrum&&fx==0&&fy==0)throw std::runtime_error("请选择直流中心以外的噪声频率");
+    struct Peak {double fx,fy,sigma,amount;};
+    std::vector<Peak> peaks;
+    auto add=[&](double x,double y,double width,double amount){
+        if(!amount)return;
+        if(x==0&&y==0)throw std::runtime_error("请选择直流中心以外的噪声频率");
+        for(const auto& a:peaks)for(double sign:{-1.,1.})
+            if(std::hypot(std::remainder(x-sign*a.fx,1.),std::remainder(y-sign*a.fy,1.))<1e-7)return;
+        peaks.push_back({x,y,width,amount});
+    };
+    if(!spectrum){
+        const auto text=p.value("notches");
+        if(!text.isEmpty()){
+            const auto doc=QJsonDocument::fromJson(text.toUtf8());
+            if(!doc.isArray())throw std::runtime_error("请重新选择频谱中的噪声峰");
+            for(auto element:doc.array()){
+                auto item=element.toObject();
+                if(!item.value("on").toBool(true))continue;
+                double x=item.value("fx").toDouble(2),y=item.value("fy").toDouble(2);
+                double width=item.value("band").toDouble(),amt=item.value("strength").toDouble(-1);
+                if(std::abs(x)>.5||std::abs(y)>.5||width<.0001||width>.25||amt<0||amt>1)
+                    throw std::runtime_error("噪声峰参数超出范围，请重新选择");
+                add(x,y,width,amt);
+            }
+        }
+        add(fx,fy,sigma,strength);
+        if(peaks.empty()){
+            if(p.value("show-removed")=="1")std::fill(im.p.begin(),im.p.end(),.5f);
+            return im;
+        }
+    }
     const int w=fftSize(im.w),h=fftSize(im.h);
     std::vector<solar::Complex> bins(size_t(w)*h);
     std::vector<float> gain;
@@ -238,8 +269,12 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
         #pragma omp parallel for if(w*h>350000)
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){
             const double u=double(x)/w,v=double(y)/h;
-            auto dist=[&](double sign){const double dx=wrap(u-sign*fx),dy=wrap(v-sign*fy);return dx*dx+dy*dy;};
-            gain[size_t(y)*w+x]=float(1-strength*std::exp(-std::min(dist(1),dist(-1))/(2*sigma*sigma)));
+            double k=1;
+            for(auto peak:peaks){
+                auto dist=[&](double sign){const double dx=wrap(u-sign*peak.fx),dy=wrap(v-sign*peak.fy);return dx*dx+dy*dy;};
+                k*=1-peak.amount*std::exp(-std::min(dist(1),dist(-1))/(2*peak.sigma*peak.sigma));
+            }
+            gain[size_t(y)*w+x]=float(k);
         }
         gain[0]=1;
     }
@@ -253,9 +288,10 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
             if(peak>0)for(auto& v:out.p)v/=peak;
             return out;
         }
-        for(size_t i=0;i<bins.size();++i)bins[i]*=gain[i];
+        bool residual=p.value("show-removed")=="1";
+        for(size_t i=0;i<bins.size();++i)bins[i]*=residual?1-gain[i]:gain[i];
         solar::fft2(bins,w,h,true);
-        for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x)im.at(x,y,c)=bins[size_t(y)*w+x].real();
+        for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x)im.at(x,y,c)=residual?.5f+bins[size_t(y)*w+x].real()*4:bins[size_t(y)*w+x].real();
     }
     return im;
 }

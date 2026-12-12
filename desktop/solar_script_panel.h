@@ -22,6 +22,7 @@ class SolarScriptPanel final : public QWidget {
     Q_OBJECT
 public:
     explicit SolarScriptPanel(QWidget* parent);
+    void reportProblem(const QString&);
     QFormLayout* section(const QString& key) const;
     void synchronize(const Tool&,const QVariantMap& settings);
     QVariantList detailSteps() const;

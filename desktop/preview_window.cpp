@@ -28,6 +28,18 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
     jobProgress=new ProgressPanel(pane);
     layout->addWidget(jobProgress);
     caption=new QLabel;caption->setTextFormat(Qt::PlainText);caption->setWordWrap(true);layout->addWidget(caption);
+    frameProblem=new QWidget;
+    auto* problemRow=new QHBoxLayout(frameProblem);problemRow->setContentsMargins(0,0,0,0);
+    frameProblemText=new QLabel;frameProblemText->setObjectName("previewFrameProblem");
+    frameProblemText->setTextFormat(Qt::PlainText);frameProblemText->setWordWrap(true);problemRow->addWidget(frameProblemText,1);
+    frameProblemDetails=new QPushButton("详情…");problemRow->addWidget(frameProblemDetails);
+    layout->addWidget(frameProblem);frameProblem->hide();
+    connect(frameProblemDetails,&QPushButton::clicked,this,[this]{
+        QMessageBox dialog(QMessageBox::Information,"预览详情",frameProblemText->text(),QMessageBox::Ok,this);
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.setDetailedText(property("source").toString()+"\n"+frameError);
+        dialog.exec();
+    });
     alignmentControls=new QWidget;
     auto* alignmentLayout=new QVBoxLayout(alignmentControls);alignmentLayout->setContentsMargins(0,0,0,0);
     auto* alignmentRow=new QHBoxLayout;alignmentLayout->addLayout(alignmentRow);
@@ -35,6 +47,10 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
     alignmentOutlines=new QCheckBox("显示对齐框");alignmentOutlines->setObjectName("automaticApOutlines");
     alignmentReset=new QPushButton("恢复自动打点");alignmentReset->setObjectName("resetAutomaticAp");
     alignmentRow->addWidget(alignmentCount,1);alignmentRow->addWidget(alignmentOutlines);alignmentRow->addWidget(alignmentReset);
+    alignmentGaps=new QCheckBox("显示盲区");alignmentGaps->setObjectName("apGaps");
+    alignmentDensity=new QCheckBox("Shift 框选加密");alignmentDensity->setObjectName("apDensify");
+    alignmentRow->addWidget(alignmentGaps);alignmentRow->addWidget(alignmentDensity);
+    connect(alignmentGaps,&QCheckBox::toggled,this,&PreviewWindow::showAlignmentMarkers);
     alignmentHint=new QLabel;alignmentHint->setWordWrap(true);alignmentHint->setTextFormat(Qt::PlainText);
     alignmentLayout->addWidget(alignmentHint);
     layout->addWidget(alignmentControls);alignmentControls->hide();
@@ -82,6 +98,11 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
     jointControls=new QWidget;auto* stepsRow=new QHBoxLayout(jointControls);stepsRow->setContentsMargins(0,0,0,0);
     stepsRow->addWidget(new QLabel("预览顺序"));jointSteps=new QComboBox;jointSteps->setObjectName("jointSteps");
     stepsRow->addWidget(jointSteps,1);
+    auto* enabled=new QCheckBox("显示效果");enabled->setObjectName("jointEffectVisible");
+    enabled->setToolTip("仅影响联合预览，保留当前位置与参数");stepsRow->addWidget(enabled);
+    connect(jointSteps,&QComboBox::currentIndexChanged,this,[=,this](int i){
+        enabled->setChecked(i>=0&&!jointSteps->itemText(i).endsWith("（隐藏）"));
+    });
     auto* earlier=new QPushButton("上移");auto* later=new QPushButton("下移");auto* remove=new QPushButton("移除");
     earlier->setObjectName("jointEarlier");later->setObjectName("jointLater");remove->setObjectName("jointRemove");
     for(auto* action:{earlier,later,remove})stepsRow->addWidget(action);
@@ -168,6 +189,9 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
     statistics=new StatisticsPanel;statistics->hide();layout->addWidget(statistics);
     playback->frameReady=[this](QImage raster,QSize sourceSize,int frame,const QJsonObject& record){
         const auto size=raster.size();
+        const auto region=statsRegion.intersected(QRect(QPoint(),sourceSize));
+        if(region!=statsRegion){statsRegion=region;view->setInspectionRegion(region);}
+        displayedSource=property("source").toString();frameProblem->hide();
         setProperty("sequenceFrame",frame);setProperty("rasterSize",size);setProperty("loaded",true);
         view->setFrame(std::move(raster),sourceSize);pages->setCurrentWidget(view);
         if(stats->isChecked()){
@@ -176,11 +200,7 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
         }
         updateComparison();
     };
-    playback->failed=[this](const QString& error){
-        const auto text=QString("无法读取预览帧")+ (error.isEmpty()?QString():(" · "+error));
-        if(property("loaded").toBool())caption->setText(text);
-        else {message->setText(text);pages->setCurrentWidget(message);}
-    };
+    playback->failed=[this](const QString& error){reportFrameFailure(error);};
     view->viewChanged=[this]{
         if(playback->active())playback->configure(stats->isChecked(),statsRegion,view->needsDetail());
     };
@@ -196,6 +216,23 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
         }
     };
     view->regionSelected=[this](QRect r){
+        if(alignmentPreview&&alignmentDensity->isChecked()&&alignmentReference&&saveAlignment){
+            int side=alignmentParameters.value("ap-size").toInt(),half=side/2;
+            if(side<2)return;
+            auto area=r.intersected(QRect(0,0,alignmentReference->w,alignmentReference->h));
+            if(alignmentParameters.value("edge-aps")!="启用")
+                area=area.intersected(QRect(half,half,alignmentReference->w-2*half,alignmentReference->h-2*half));
+            if(area.isEmpty())return;
+            auto before=alignmentBoxes;
+            const auto step=qMax(1,side/3);
+            QSet<QPair<int,int>> occupied;
+            for(auto box:before)occupied.insert(qMakePair((box.x()+box.width()/2)/step,(box.y()+box.height()/2)/step));
+            for(int y=area.top();y<=area.bottom();y+=step)for(int x=area.left();x<=area.right();x+=step){
+                if(occupied.contains(qMakePair(x/step,y/step)))continue;
+                alignmentBoxes.push_back(QRect(x-half,y-half,side,side));
+            }
+            saveAlignmentEdit(before);return;
+        }
         if(alignmentPreview||pointOwner)return;
         statsRegion=r;updateRoiControls();
         if(stats->isChecked()||roiOnly->isChecked())rerender();
@@ -223,8 +260,7 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
         if(error!=QProcess::FailedToStart)return;
         if (running==requested) {
             if(!jobRunner)jobProgress->finish(false);
-            message->setText("无法启动预览："+process.errorString());
-            pages->setCurrentWidget(message);
+            reportFrameFailure(process.errorString());
         }
         startPending();
     });
@@ -237,12 +273,13 @@ PreviewWindow::PreviewWindow(PreviewClient* client):service(client){
             QImage raster;
             if(!code && status==QProcess::NormalExit)raster.load(directory.filePath("frame.bmp"));
             if(!jobRunner)jobProgress->finish(!raster.isNull());
-            if(raster.isNull()){message->setText("预览失败："+(errors.isEmpty()?QString("无法读取图像"):errors));pages->setCurrentWidget(message);}
+            if(raster.isNull())reportFrameFailure(errors);
             else{
                 if(stfAutomatic&&stfToggle->isChecked())acceptAutoStf(metadata);
                 const auto before=directory.filePath("original.bmp");
                 if(QFileInfo::exists(before))original.load(before);
                 if(!original.isNull()&&original.size()!=raster.size()){original={};comparable=false;}
+                displayedSource=property("source").toString();frameProblem->hide();
                 const auto size=raster.size();setProperty("rasterSize",size);view->setFrame(std::move(raster),size);pages->setCurrentWidget(view);
                 if(stats->isChecked()){statistics->setRecord(metadata["statistics"].toObject());statistics->setEnabled(true);}
                 setProperty("loaded",true);updateComparison();
@@ -270,7 +307,7 @@ QString PreviewWindow::currentRenderKey() const{
         QString("stf:%1/%2/%3").arg(stfShadows->value()).arg(stfMidtones->value()).arg(stfHighlights->value()):QString("linear");
     const QString roiKey=(roiOnly->isChecked()&&comparable&&!statsRegion.isEmpty())?
         QString("|roi:%1,%2,%3,%4").arg(statsRegion.x()).arg(statsRegion.y()).arg(statsRegion.width()).arg(statsRegion.height()):QString();
-    return stfKey+roiKey;
+    return QString::number(serviceFrame)+'|'+stfKey+roiKey+QString::fromUtf8(QJsonDocument::fromVariant(property("layerManifest")).toJson(QJsonDocument::Compact));
 }
 void PreviewWindow::applyStfToRequest(QJsonObject& req) const{
     if(!stfToggle->isChecked())return;
@@ -301,10 +338,13 @@ void PreviewWindow::request(const QString& path,const Tool* tool,const QVariantM
     }
     owner=source;++requested;pending=false;delay.stop();cancelService();
     clearJob();stats->show();
+    frameProblem->hide();
+    solarSequence=params.value("solar-sequence").toBool();
     const QFileInfo file(path);
     const auto key=file.absoluteFilePath()+'|'+QString::number(file.size())+'|'+QString::number(file.lastModified().toMSecsSinceEpoch());
     if(key!=originalKey){original={};originalKey=key;originalRenderKey.clear();view->setComparison({},.5);}
     QString context=key+"|"+(tool?tool->id:QString())+"|"+params.value("map-width").toString();
+    if(sequenceFrame>=0)context+="|frame/"+QString::number(sequenceFrame);
     auto cropKey=[](const QVariantMap& v){return QString("|crop/%1/%2/%3/%4").arg(v.value("crop-x").toInt()).arg(v.value("crop-y").toInt()).arg(v.value("crop-width").toInt()).arg(v.value("crop-height").toInt());};
     rawStatic=!tool&&sequenceFrame<0;
     auto sameCoordinates=[](const QString& id){return id!="diskmap"&&id!="crop"&&id!="panel-spectrum"&&id!="panel-psf"&&id!="panel-perspective"&&id!="panel-resample"&&id!="panel-dimensions"&&id!="resize"&&id!="panel-canvas"&&id!="drift-chart"&&id!="drift-track";};
@@ -330,10 +370,11 @@ void PreviewWindow::request(const QString& path,const Tool* tool,const QVariantM
         regionContext=context;statsRegion={};view->setInspectionRegion({});
         if(roiOnly->isChecked()){const QSignalBlocker b(roiOnly);roiOnly->setChecked(false);}
     }
-    setProperty("loaded",false);setProperty("source",path);setWindowTitle("预览 · "+(tool?tool->name:QString("原图")));
+    setProperty("loaded",false);setProperty("source",path);
+    setWindowTitle(solarSequence?"预览 · 太阳代表帧":"预览 · "+(tool?tool->name:QString("原图")));
     const auto name=assetName?assetName(path):QFileInfo(path).fileName();
     caption->setText(name);caption->setToolTip(path);
-    if(!same||(sequenceFrame>=0&&!sameFrame))pages->setCurrentWidget(message);
+    if((!same||(sequenceFrame>=0&&!sameFrame))&&displayedSource!=path)pages->setCurrentWidget(message);
     statistics->setEnabled(false);
     arguments.clear();servicePath=path;serviceFrame=qMax(0,sequenceFrame);serviceStamp=stamp;
     if(process.state()==QProcess::Running)process.kill();
@@ -344,6 +385,7 @@ void PreviewWindow::request(const QString& path,const Tool* tool,const QVariantM
     if(sequenceFrame>=0){
         arguments<<"frame"<<QString::number(sequenceFrame);
         if(stamp)arguments<<"source-stamp"<<QString::number(stamp);
+        if(solarSequence)arguments<<"solar-sequence"<<"1";
         caption->setText(name+QString("   ·   第 %1 帧").arg(sequenceFrame+1));
     }
     setProperty("sequenceFrame",sequenceFrame);
@@ -361,6 +403,7 @@ void PreviewWindow::request(const QString& path,const Tool* tool,const QVariantM
 void PreviewWindow::showStatistics(){stats->setChecked(true);}
 void PreviewWindow::clearJob(){
     resetAlignment();
+    solarSequence=false;
     disconnect(animationOwner);
     animationFps=0;
     playback->close();
@@ -376,6 +419,7 @@ void PreviewWindow::requestJob(const QString& path,const QVector<ProcessStep>& s
                                double fps,const QString& animationRange){
     clearPoints();owner=source;++requested;pending=false;delay.stop();cancelService();
     clearJob();pipeline.clear();arguments.clear();servicePath.clear();serviceSteps=QJsonArray{};jobSteps=steps;
+    frameProblem->hide();
     alignmentPreview=alignment;
     documentPreview=containerPreview=rawStatic=comparable=false;
     statsRegion={};regionContext.clear();view->setInspectionRegion({});statistics->setEnabled(false);
@@ -440,7 +484,7 @@ void PreviewWindow::resetAlignment(){
     alignmentPath.clear();
     alignmentSettings.clear();alignmentParameters.clear();alignmentBoxes.clear();
     alignmentBeforeDrag.clear();alignmentDragged.clear();saveAlignment={};
-    alignmentReference.reset();
+    alignmentReference.reset();view->setUncoveredRegion({});setProperty("apCoverage",QVariant());
     alignmentControls->hide();
     setProperty("apCount",QVariant());setProperty("apReference",QVariant());
 }
@@ -498,6 +542,18 @@ void PreviewWindow::showAlignmentMarkers(){
     const auto count=alignmentBoxes.size();
     const bool custom=!alignmentParameters.value("aps").toString().isEmpty();
     alignmentCount->setText(QString(custom?"自定义 AP %1 个 · 叠加将使用":"自动 AP %1 个").arg(count));
+    if(alignmentReference){
+        const QRect bounds(0,0,alignmentReference->w,alignmentReference->h);
+        QRegion footprint;
+        for(const auto& box:alignmentBoxes)footprint+=box.intersected(bounds);
+        view->setUncoveredRegion(alignmentGaps->isChecked()?QRegion(bounds).subtracted(footprint):QRegion());
+        qint64 area=0;
+        for(const auto& box:footprint)area+=qint64(box.width())*box.height();
+        double ratio=double(area)/(qint64(bounds.width())*bounds.height());
+        alignmentCount->setText(alignmentCount->text()+QString(" · 画幅覆盖 %1%").arg(ratio*100,0,'f',1));
+        alignmentCount->setToolTip("对齐框在参考画幅中的并集占比，不代表最终有效权重或叠加质量。");
+        setProperty("apCoverage",ratio);
+    }
     alignmentHint->setText("左击空白处加点 · 右击中心删点 · 拖动中心移动");
     setProperty("apCount",int(count));
     if(alignmentOutlines->isChecked())view->setLandmarks(alignmentBoxes,true);
@@ -643,7 +699,8 @@ void PreviewWindow::startJob(){
     };
     jobRunner->finished=[this](int,int failures,bool){
         if(failures){
-            message->setText("预览未完成\n"+message->text());
+            if(alignmentPreview)message->setText("预览未完成\n"+message->text());
+            else reportFrameFailure(message->text());
             if(alignmentPreview)alignmentCount->setText("参考图生成失败");
         }
         else if(previewOutputs->count()>0){
@@ -651,7 +708,7 @@ void PreviewWindow::startJob(){
             selectJobOutput(previewOutputs->currentIndex());
         }
     };
-    jobRunner->start({{source,{}}},recipe,true,jobDirectory->path(),alignmentPreview?(full?0:240):-1);
+    jobRunner->start({{source,{}}},recipe,true,jobDirectory->path(),alignmentPreview?(full?0:240):-1,true);
 }
 void PreviewWindow::presentText(const QString& text){
     stats->setChecked(false);stats->hide();message->setText(text);pages->setCurrentWidget(message);
@@ -757,6 +814,7 @@ void PreviewWindow::selectJobOutput(int row){
     ++requested;pending=false;delay.stop();cancelService();arguments.clear();playback->close();
     if(process.state()==QProcess::Running)process.kill();
     setProperty("loaded",false);statistics->setEnabled(false);stats->show();
+    frameProblem->hide();
     const bool still=isImage(media);
     jobCaption=previewOutputs->count()>1?previewOutputs->itemText(row):jobResultName;
     if(jobCaption.isEmpty())jobCaption=still?"处理结果":"处理后序列";
@@ -812,6 +870,18 @@ void PreviewWindow::updateComparison(){
         (stfToggle->isChecked()?QString("   ·   STF"):QString())+
         (on&&!original.isNull()?QString("   ·   左：原图    右：处理结果"):QString()));
 }
+void PreviewWindow::reportFrameFailure(const QString& details){
+    frameError=details;
+    const bool sameSource=displayedSource==property("source").toString()&&!view->currentFrame().isNull();
+    const bool sequence=property("sequenceFrame").toInt()>=0||playback->active();
+    const auto action=sequence?QString("当前帧暂时无法预览，可切换到其他帧。"):QString("暂时无法生成预览，请检查素材和参数后重试。");
+    frameProblemText->setText(sameSource?action+" 当前显示上一张可用画面。":action);
+    frameProblemDetails->setVisible(!details.isEmpty());frameProblem->show();
+    setProperty("loaded",false);statistics->setEnabled(false);
+    if(sameSource)pages->setCurrentWidget(view);
+    else {message->setText("暂无可用预览画面");pages->setCurrentWidget(message);}
+    updateComparison();
+}
 void PreviewWindow::startPending(){
     if(!pending || delay.isActive() || process.state()!=QProcess::NotRunning)return;
     pending=false;running=requested;QFile::remove(directory.filePath("frame.bmp"));
@@ -824,6 +894,8 @@ void PreviewWindow::startPending(){
         const bool needBefore=comparable&&compare->isChecked()&&(automatic||original.isNull()||originalRenderKey!=currentRenderKey());
         const bool useRoi=roiOnly->isChecked()&&comparable&&!statsRegion.isEmpty();
         QJsonObject req{{"op","preview"},{"path",servicePath},{"frame",serviceFrame},{"native",true}};
+        if(property("layerSource")==servicePath&&property("layerManifest").isValid())req["manifest"]=QJsonObject::fromVariantMap(property("layerManifest").toMap());
+        if(solarSequence)req["solar_sequence"]=true;
         if(!serviceSteps.isEmpty())req["steps"]=serviceSteps;
         if(stats->isChecked()){
             req["statistics"]=true;
@@ -839,12 +911,15 @@ void PreviewWindow::startPending(){
             if(ticket!=requested||!state->second||state->first.isNull())return;
             QImage raster=state->first;
             if(!original.isNull()&&original.size()!=raster.size()){original={};originalRenderKey.clear();comparable=false;}
+            displayedSource=property("source").toString();frameProblem->hide();
             const auto size=raster.size();setProperty("rasterSize",size);view->setFrame(std::move(raster),size);
             pages->setCurrentWidget(view);setProperty("loaded",true);updateComparison();
         };
         auto startBefore=[this,ticket,state,useRoi,finishDaemon]{
             const auto renderKey=currentRenderKey();
             QJsonObject beforeReq{{"op","preview"},{"path",servicePath},{"frame",serviceFrame},{"native",true}};
+            if(property("layerSource")==servicePath&&property("layerManifest").isValid())beforeReq["manifest"]=QJsonObject::fromVariantMap(property("layerManifest").toMap());
+            if(solarSequence)beforeReq["solar_sequence"]=true;
             if(useRoi){
                 beforeReq["roi"]=QJsonArray{statsRegion.x(),statsRegion.y(),statsRegion.width(),statsRegion.height()};
                 beforeReq["padding"]=64;
@@ -867,14 +942,12 @@ void PreviewWindow::startPending(){
             if(ticket!=requested)return;
             if(!reply.value("ok").toBool()){
                 if(reply.value("cancelled").toBool())return;
-                message->setText("预览失败："+reply.value("error").toString("无法读取图像"));
-                pages->setCurrentWidget(message);
+                reportFrameFailure(reply.value("error").toString());
                 return;
             }
             QImage raster=PreviewClient::decodeImage(reply);
             if(raster.isNull()){
-                message->setText("预览失败：无法解码图像");
-                pages->setCurrentWidget(message);
+                reportFrameFailure("无法解码预览图像");
                 return;
             }
             if(automatic)acceptAutoStf(reply);
@@ -915,6 +988,7 @@ void PreviewWindow::closeEvent(QCloseEvent* event){
     clearPoints();
     ++requested;pending=false;delay.stop();cancelService();owner.clear();original={};originalKey.clear();originalRenderKey.clear();view->setComparison({},.5);
     clearJob();
+    displayedSource.clear();frameProblem->hide();
     if(process.state()==QProcess::Running)process.kill();
     QMdiSubWindow::closeEvent(event);
     if(event->isAccepted()&&dismissed)dismissed();

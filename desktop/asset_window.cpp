@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "document_manager.h"
 #include "workspace_state.h"
 #include "workspace_support.h"
 #include "process_drag.h"
@@ -140,12 +141,8 @@ QString Workspace::assetName(const QString& path) const{
     return QFileInfo(QDir::cleanPath(path)).fileName();
 }
 void Workspace::syncAssets(){
-    if(!lastAsset){
-        const auto windows=area->subWindowList(QMdiArea::ActivationHistoryOrder);
-        for(auto i=windows.crbegin();i!=windows.crend();++i){
-            if(dynamic_cast<AssetWindow*>(*i)&&(*i)->isVisible()){lastAsset=*i;break;}
-        }
-    }
+    if(restoringProject)return;
+    if(!lastAsset||lastAsset->property("closingDocument").toBool())lastAsset=documents->currentAsset();
     emit assetSelectionChanged(assets(),selectedAsset());
     if(!previewSteps.isEmpty()&&preview&&preview->property("source")!=selectedAsset())refreshJointPreview();
     if(preview&&preview->standaloneView()){
@@ -159,8 +156,8 @@ void Workspace::syncAssets(){
     updateHistoryActions();
 }
 QMdiSubWindow* Workspace::assetWindow(const QString& path) const{
-    if(lastAsset&&!path.isEmpty()&&lastAsset->property("asset").toString()==path)return lastAsset;
-    if(!path.isEmpty())for(auto* w:area->subWindowList())if(w->property("asset").toString()==path)return w;
+    if(lastAsset&&!lastAsset->property("closingDocument").toBool()&&!path.isEmpty()&&lastAsset->property("asset").toString()==path)return lastAsset;
+    if(!path.isEmpty())for(auto* w:workspaceWindows())if(w->property("asset").toString()==path)return w;
     return nullptr;
 }
 int Workspace::frameForPreview(const QString& path) const{
@@ -170,10 +167,10 @@ int Workspace::frameForPreview(const QString& path) const{
 }
 QStringList Workspace::assets() const {
     QStringList list;
-    for(auto* w:area->subWindowList()){auto p=w->property("asset").toString();if(!p.isEmpty()&&!list.contains(p))list<<p;}
+    for(auto* w:workspaceWindows()){auto p=w->property("asset").toString();if(!p.isEmpty()&&!list.contains(p))list<<p;}
     return list;
 }
-void Workspace::openAsset(const QString& path,bool recordRecent){
+void Workspace::openAsset(const QString& path,bool recordRecent,bool asCopy){
     if(path.endsWith(".ppworkspace",Qt::CaseInsensitive)){
         QString message;if(loadWorkspace(path,message))settings.setValue("sessionDirectory",QFileInfo(path).absolutePath());
         note(message);return;
@@ -186,7 +183,7 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
         analysisPlot(path);return;
     }
     const QString source=QFileInfo(path).absoluteFilePath();
-    for(auto* child:area->subWindowList())if(child->property("asset")==source){revealWindow(child);area->setActiveSubWindow(child);return;}
+    if(!asCopy)if(auto* child=assetWindow(source)){activateDocument(child);return;}
     auto* pane=new QWidget;pane->setObjectName("assetPane");auto* box=new QVBoxLayout(pane);box->setContentsMargins(4,4,4,4);
     pane->setProperty("documentPreview",true);
     auto* picture=new Picture;box->addWidget(picture,1);pane->setFocusProxy(picture);
@@ -379,7 +376,7 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
         if(service)service->cancel(*readoutReqId);
         readoutReqId->clear();
     };
-    auto present=[=](const QJsonObject& meta,QImage frame,bool full,bool automatic,const QString& transport){
+    auto present=[=,this](const QJsonObject& meta,QImage frame,bool full,bool automatic,const QString& transport){
         if(automatic){stf.sync(meta);render->autoStf=false;}
         window->setProperty("stfApplied",stfButton->isChecked());
         window->setProperty("previewTransport",transport);
@@ -389,8 +386,10 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
             window->setProperty("previewScale",qMin(double(frame.width())/sourceSize.width(),double(frame.height())/sourceSize.height()));
         }
         window->setProperty("loaded",true);
+        window->setProperty("frameCount",count);
         window->setProperty("rasterSize",sourceSize);
         window->setProperty("channels",meta["channels"].toInt());
+        window->setProperty("sourceBits",meta["source_bits"].toInt());
         window->setProperty("sourceChannels",meta["source_channels"].toInt(meta["channels"].toInt()));
         {
             const QSignalBlocker block(slider),blockNumber(frameNumber);
@@ -431,6 +430,7 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
         if(const auto saved=window->property("pendingView");saved.isValid()){
             window->setProperty("pendingView",{});picture->restoreView(saved.toMap());
         }
+        emit documentPixelsChanged();
     };
     auto load=[=,this](int number,bool full){
         frameDelay->stop();cancelRender();cancelReadout();
@@ -440,10 +440,19 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
         const auto ticket=render->generation;
         const bool automatic=stfButton->isChecked()&&render->autoStf;
         QJsonObject request{{"op","preview"},{"path",path},{"frame",number-1},{"native",full},{"raw_sequence",true}};
+        if(window->property("manifest").isValid()){
+            auto m=QJsonObject::fromVariantMap(window->property("manifest").toMap());
+            m["checker"]=true;
+            if(!window->property("maskView").toString().isEmpty()){
+                m["maskView"]=window->property("maskView").toString();m["viewMode"]=window->property("viewMode").toString();
+            }
+            request["op"]="compose_layers";request["manifest"]=m;
+        }
         QJsonObject transfer;
         if(stfButton->isChecked())stf.addTo(transfer,automatic);
         for(auto it=transfer.begin();it!=transfer.end();++it)request[it.key()]=it.value();
         auto fallback=[=,this]{
+            if(request.contains("manifest")){info->setText("图层预览暂不可用，请检查图层资源");return;}
             auto* proc=worker(pane);
             render->fallback=proc;
             const auto output=QDir(previewFolder).filePath(QUuid::createUuid().toString(QUuid::Id128)+".bmp");
@@ -477,9 +486,12 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
             render->id.clear();
             auto raster=reply["ok"].toBool()?PreviewClient::decodeImage(reply):QImage{};
             if(raster.isNull()){
-                if(!reply["cancelled"].toBool())fallback();
+                if(request.contains("manifest")&&!reply["cancelled"].toBool()){
+                    info->setText("请检查图层  "+reply["error"].toString());window->setProperty("layerError",reply["error"].toString());
+                }else if(!reply["cancelled"].toBool())fallback();
                 return;
             }
+            window->setProperty("layerError",{});window->setProperty("geometryInfo",reply["geometry"].toObject().toVariantMap());
             present(reply,std::move(raster),full,automatic,"service");
         });
     };
@@ -493,9 +505,9 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
         else stfButton->setChecked(true);
     };
     connect(stfAuto,&QPushButton::clicked,pane,automaticStf);
-    connect(stfButton,&QToolButton::toggled,pane,[=](bool on){
+    connect(stfButton,&QToolButton::toggled,pane,[=,this](bool on){
         stfBar->setVisible(on);
-        render->autoStf=on;
+        render->autoStf=on&&!restoringProject;
         loadFrame(slider->value());
     });
     auto onStfSlide=[=]{
@@ -513,8 +525,10 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
         const auto path=window->property("asset").toString();
         if(path.isEmpty())return;
         if(!readoutReqId->isEmpty()){service->cancel(*readoutReqId);readoutReqId->clear();}
+        emit probeChanged(window,*readoutPoint);
         QJsonObject req{{"op","inspect"},{"path",path},{"kind","pixel"},{"frame",qMax(0,slider->value()-1)},{"raw_sequence",true},
                         {"x",readoutPoint->x()},{"y",readoutPoint->y()},{"radius",0}};
+        if(window->property("manifest").isValid())req["manifest"]=QJsonObject::fromVariantMap(window->property("manifest").toMap());
         *readoutReqId=service->send(req,[=,this](const QJsonObject& reply){
             readoutReqId->clear();
             if(!reply.value("ok").toBool())return;
@@ -575,14 +589,21 @@ void Workspace::openAsset(const QString& path,bool recordRecent){
         info->setCursor(Qt::OpenHandCursor);
         window->setProperty("previewScale",0.);window->setToolTip(path);info->setText("正在读取素材…");load(requestedFrame,false);
     };
+    window->refreshPixels=[=]{load(slider->value(),false);};
+    window->hibernate=[=]{
+        frameDelay->stop();cancelRender();cancelReadout();
+        window->setProperty("pendingView",picture->viewState());
+        window->setProperty("sleeping",true);window->setProperty("loaded",false);
+        picture->setFrame({},{});window->setProperty("loaded",false);
+    };
     window->history.push_back({source,window->windowTitle()});
-    window->display(source,1);window->show();area->setActiveSubWindow(window);picture->setFocus();
+    window->display(source,1);window->show();activateDocument(window);picture->setFocus();
     if(lastAsset!=window){lastAsset=window;syncAssets();}
 }
 void Workspace::syncLinkedViews(QMdiSubWindow* source,const QVariantMap& state){
     if(syncingLinkedViews)return;
     syncingLinkedViews=true;
-    for(auto* w:area->subWindowList()){
+    for(auto* w:workspaceWindows()){
         if(w==source||!dynamic_cast<AssetWindow*>(w))continue;
         auto* link=w->findChild<QToolButton*>("linkView");
         auto* view=dynamic_cast<ImageView*>(w->findChild<QWidget*>("picture"));
@@ -591,9 +612,13 @@ void Workspace::syncLinkedViews(QMdiSubWindow* source,const QVariantMap& state){
     syncingLinkedViews=false;
 }
 void Workspace::exportImage(){
-    const auto source=selectedAsset();if(!isImage(source)){note("请先激活一幅静态图像");return;}
-    auto name=QFileDialog::getSaveFileName(this,"图像另存为",QDir(resultsDir).filePath(QFileInfo(source).completeBaseName()+".tif"),"16 位 TIFF (*.tif);;浮点 FITS (*.fits);;16 位 PNG (*.png)");
+    auto source=selectedAsset();if(!isImage(source)){note("请先激活一幅静态图像");return;}
+    auto name=QFileDialog::getSaveFileName(this,"图像另存为",QDir(resultsDir).filePath(QFileInfo(source).completeBaseName()+".tif"),"16 位 TIFF (*.tif);;浮点 FITS (*.fits);;16 位 PNG (*.png);;有损 JPEG (*.jpg *.jpeg)");
     if(name.isEmpty())return;
+    if(auto* w=currentDocument();w&&w->property("manifest").isValid()){
+        if(QMessageBox::question(this,"导出可见合成","透明区域将填充黑色，JPEG 为有损格式。继续导出？")!=QMessageBox::Yes)return;
+        source=visibleSource(w);if(source.isEmpty())return;
+    }
     const QFileInfo target(name);
     const bool overwrite=target.exists();
     const QString destination=overwrite?target.dir().filePath("."+target.completeBaseName()+"-"+QUuid::createUuid().toString(QUuid::Id128).left(8)+"."+target.suffix()):name;

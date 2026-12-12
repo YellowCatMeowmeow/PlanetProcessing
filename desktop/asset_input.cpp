@@ -32,7 +32,7 @@ AssetInput::AssetInput(const Tool& tool,std::function<QString(const QString&)> n
     });
     connect(this,&QComboBox::activated,this,[this](int row){
         const auto value=itemData(row).toString();
-        held=!value.isEmpty();populate(held?value:active);
+        held=!value.isEmpty();document=held&&resolveDocument?resolveDocument(value):nullptr;populate(held?value:active);
     });
     connect(this,&QComboBox::currentIndexChanged,this,[this]{
         setToolTip(path());emit pathChanged(path());
@@ -55,13 +55,14 @@ void AssetInput::populate(const QString& selected){
     if(before!=path())emit pathChanged(path());
 }
 void AssetInput::setPath(const QString& path,bool hold){
-    held=hold;populate(path);
+    held=hold;document=hold&&resolveDocument?resolveDocument(path):nullptr;populate(path);
 }
 void AssetInput::updateAssets(const QStringList& open,const QString& selected){
     paths.clear();for(const auto& path:open)if(accepts(tool,path))paths<<path;
     active=accepts(tool,selected)?selected:QString();
     const auto current=path();
-    populate(held?current:active.isEmpty()&&tool.id=="analyze"&&accepts(tool,current)?current:active);
+    const auto bound=document?document->property("asset").toString():QString();
+    populate(held?(bound.isEmpty()?current:bound):active.isEmpty()&&tool.id=="analyze"&&accepts(tool,current)?current:active);
 }
 QString AssetInput::droppedPath(const QMimeData* mime) const{
     const auto path=localPath(mime);return !path.isEmpty()&&accepts(tool,path)?path:QString();

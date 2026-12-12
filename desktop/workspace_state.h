@@ -8,7 +8,8 @@
 class AssetWindow final : public QMdiSubWindow {
 public:
     AssetWindow();
-    struct Revision {QString path,title;int frame=1;};
+    struct Revision {QString path,title;int frame=1;QVariantList layers;QString layerId;};
+    std::function<void()> refreshPixels,hibernate;
     QVector<Revision> history;
     int revision=0;
     std::function<void(const QString&,int)> display;

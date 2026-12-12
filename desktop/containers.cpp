@@ -1,5 +1,8 @@
 #include "workspace.h"
+#include "parameter_compare.h"
+#include "solar_layer_plan.h"
 #include "container_drop_list.h"
+#include "effect_controls.h"
 #include "workspace_state.h"
 #include "process_drag.h"
 #include "process_job.h"
@@ -30,6 +33,10 @@ protected:
     virtual void updateButtons()=0;
     void start(QVector<JobTarget> targets,QVector<ProcessStep> steps,bool copy){
         if(runner->busy() || targets.isEmpty() || steps.isEmpty())return;
+        for(auto& t:targets)if(t.window&&t.window->property("manifest").isValid()){
+            t.path=host.visibleSource(t.window);if(t.path.isEmpty())return;
+            copy=true;
+        }
         setProperty("completed",false);stop->setEnabled(true);
         runner->start(std::move(targets),std::move(steps),copy,host.resultsDir);
         updateButtons();
@@ -214,6 +221,7 @@ public:
         connect(asSequence,&QPushButton::clicked,this,[this]{openSequence();});
         list->setDragDropMode(QAbstractItemView::InternalMove);list->setDefaultDropAction(Qt::MoveAction);
         for(auto* rows:{static_cast<QListWidget*>(list),results}){
+            rows->setDragEnabled(true);
             rows->setSelectionMode(QAbstractItemView::ExtendedSelection);
             rows->setProperty("containerPreview",true);
             connect(rows->model(),&QAbstractItemModel::rowsInserted,this,[this]{updateButtons();});
@@ -260,8 +268,8 @@ public:
             auto* row=findPath(*list,source.path);if(!row&&!copy)return;
             const auto paths=tool.id=="segment-export"?exportedSegments(output,reply):productPaths(tool,output,reply);
             const auto title=(row?row->text():QFileInfo(source.path).fileName())+" · "+tool.name;
-            if(paths.isEmpty()){this->host.addResult(tool,output,reply,source.window,source.path,copy);return;}
-            if(!copy&&source.window)this->host.addResult(tool,output,reply,source.window,source.path,false);
+            if(paths.isEmpty()){this->host.addResult(tool,output,reply,source.destination(),source.path,copy);return;}
+            if(!copy&&source.window)this->host.addResult(tool,output,reply,source.destination(),source.path,false);
             for(int i=0;i<paths.size();++i){
                 const auto& path=paths[i];
                 if(copy||i>0||tool.id=="segment-export")append(*results,path,paths.size()>1?QFileInfo(path).fileName():title);
@@ -285,21 +293,29 @@ class ProgramContainer final : public ContainerPanel {
     QPushButton *up,*down,*remove,*apply,*previewChain,*exportSteps;
     QTimer refreshPreview;
     QMap<QString,QPointer<QMdiSubWindow>> editors;
+    QCheckBox* bypass=new QCheckBox("旁路全部");
     QVariantList stored() const{
-        QVariantList items;for(int i=0;i<list->count();++i)items<<list->item(i)->data(Step);
+        QVariantList items;
+        for(int i=0;i<list->count();++i){
+            auto* row=list->item(i);auto data=row->data(Step).toMap();
+            if(row->checkState()!=Qt::Checked)data["enabled"]=false;
+            if(!row->data(effectLabelRole).toString().isEmpty())data["label"]=row->data(effectLabelRole);
+            items<<data;
+        }
         return items;
     }
-    QVariantMap preset() const override{return {{"steps",stored()},{"createCopy",copy->isChecked()}};}
+    QVector<ProcessStep> effective() const{return bypass->isChecked()?QVector<ProcessStep>{}:activeSteps(stored());}
+    QVariantMap preset() const override{return {{"steps",stored()},{"bypass",bypass->isChecked()},{"createCopy",copy->isChecked()}};}
     bool canExportSteps(const QVector<ProcessStep>& steps) const{
         return !steps.isEmpty()&&std::all_of(steps.begin(),steps.end(),[](const auto& step){
             return step.tool->engine==Engine::Image&&step.tool->input==Input::Image;
         });
     }
     QVariantMap previewParameters() const{
-        return {{"recipe",stored()}};
+        return {{"recipe",storeSteps(effective())}};
     }
     QVariantList singleImageEffects() const{
-        const auto steps=restoreSteps(stored());
+        const auto steps=effective();
         QVariantList effects;
         if(canExportSteps(steps)){
             for(const auto& step:steps){
@@ -313,17 +329,18 @@ class ProgramContainer final : public ContainerPanel {
     void updateButtons() override{
         const int row=list->currentRow();const bool idle=!runner->busy();
         up->setEnabled(idle&&row>0);down->setEnabled(idle&&row>=0&&row+1<list->count());
-        remove->setEnabled(idle&&row>=0);handle->setEnabled(idle&&list->count());apply->setEnabled(handle->isEnabled());
-        const auto steps=restoreSteps(stored());
-        const bool available=!steps.isEmpty();
-        if(!available)previewChain->setChecked(false);
-        previewChain->setEnabled(available);
+        remove->setEnabled(idle&&row>=0);handle->setEnabled(idle&&!effective().isEmpty());apply->setEnabled(handle->isEnabled());
+        const auto steps=effective();
+        if(!list->count())previewChain->setChecked(false);
+        previewChain->setEnabled(list->count());
         exportSteps->setEnabled(canExportSteps(steps));
         list->setDragEnabled(idle);
     }
-    void append(const ProcessStep& step){
+    void append(const ProcessStep& step,bool enabled=true,QString label={}){
         auto* row=new QListWidgetItem(step.tool->name,list);
         row->setSizeHint({1,list->fontMetrics().height()+10});
+        row->setCheckState(enabled?Qt::Checked:Qt::Unchecked);
+        if(!label.isEmpty())row->setData(effectLabelRole,label);
         updateStep(row,step);row->setData(RowId,QUuid::createUuid().toString());
     }
     static void updateStep(QListWidgetItem* row,const ProcessStep& step){
@@ -333,13 +350,22 @@ class ProgramContainer final : public ContainerPanel {
             if(!value.isEmpty())fields<<f.label+" "+(f.file?QFileInfo(value).fileName():value);
         }
         row->setData(Step,storeSteps({step}).front());
+        if(step.tool->id=="layer-recipe"){
+            QStringList names;
+            auto layers=QJsonDocument::fromJson(step.values.value("manifest").toString().toUtf8()).object()["layers"].toArray();
+            for(auto v:layers)if(v.toObject()["id"]!="bg"&&v.toObject()["visible"].toBool(true))names<<v.toObject()["name"].toString();
+            fields={names.join(" → ")};
+        }
         row->setToolTip(fields.join('\n'));
         row->setText(fields.isEmpty()?step.tool->name:step.tool->name+"    "+fields.first());
     }
     void edit(QListWidgetItem* row){
         const auto id=row->data(RowId).toString();
-        if(auto editor=editors.value(id)){editor->showNormal();this->host.area->setActiveSubWindow(editor);return;}
+        if(auto editor=editors.value(id)){editor->showNormal();this->host.activateDocument(editor);return;}
         const auto step=restoreSteps({row->data(Step)}).front();
+        if(step.tool->id=="layer-recipe"){
+            state->setText("在图层面板载入配方可编辑图层，当前节点可独立开关和排序。");return;
+        }
         auto params=step.values;params["createCopy"]=step.copy;
         auto writeBack=[rows=QPointer<QListWidget>(list),id,tool=step.tool](QVariantMap values){
             if(!rows)return;
@@ -362,15 +388,37 @@ class ProgramContainer final : public ContainerPanel {
     }
 public:
     ProgramContainer(Workspace& host,const Tool& type,const QVariantMap& saved):ContainerPanel(host,type,
-        "将已设好参数的处理按钮拖入列表。点击步骤可编辑参数，拖动列表项可调整执行顺序。"){
+        "勾选启用效果，单击名称编辑。右键查看更多操作，按 S 独显或恢复。"){
         list->setDragDropMode(QAbstractItemView::InternalMove);list->setDefaultDropAction(Qt::MoveAction);
+        bypass->setObjectName("bypassEffects");bypass->setChecked(saved.value("bypass").toBool());tools->addWidget(bypass);
         up=button(tools,"up","上移");down=button(tools,"down","下移");tools->addStretch();remove=button(tools,"remove","移除");
         auto* runRow=new QHBoxLayout;layout->insertLayout(layout->indexOf(actions),runRow);runRow->addWidget(handle);runRow->addStretch();runRow->addWidget(copy);
-        handle->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));handle->setToolTip("拖到图像、序列或图像容器，依次执行所有步骤");
+        runRow->insertWidget(1,parameterCompare(this,host,type,[this]{return this->host.selectedAsset();},[this]{return preset();},[this](QVariantMap p){
+            for(auto editor:editors)if(editor)editor->close();
+            editors.clear();list->clear();bypass->setChecked(p.value("bypass").toBool());
+            for(const auto& value:p.value("steps").toList()){
+                auto entry=value.toMap();
+                for(const auto& step:restoreSteps({entry}))append(step,entry.value("enabled",true).toBool(),entry["label"].toString());
+            }
+            updateButtons();
+        }));
+        runRow->insertWidget(1,attachEffectControls(list,RowId,up,down,remove,bypass));
+        handle->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));handle->setToolTip("拖到图像、序列或图像容器，依次执行已启用的步骤");
         copy->setObjectName("createCopy");copy->setChecked(saved.value("createCopy",true).toBool());
         copy->setToolTip("勾选时生成最终结果的副本；取消时更新目标图像");
         apply=button(actions,"run","应用到当前图像");
         previewChain=button(actions,"previewChain","预览整条流程");
+        auto* addPreset=button(tools,"importLayerPreset","图层配方…");
+        connect(addPreset,&QPushButton::clicked,this,[this]{
+            auto path=QFileDialog::getOpenFileName(this,"加入图层配方",{},"图层配方 (*.pplayer.json)");
+            if(path.isEmpty())return;
+            QString error;auto p=Presets::load(path,error);
+            auto plan=SolarLayerPlan::compile(p);
+            if(error.isEmpty())error=plan.problem;
+            if(!error.isEmpty()){state->setText(error);return;}
+            for(int stage:plan.blocks.keys())append(plan.process(stage));
+            updateButtons();
+        });
         exportSteps=button(tools,"exportSteps","导出流程…");
         connect(exportSteps,&QPushButton::clicked,this,[this]{
             const auto path=QFileDialog::getSaveFileName(this,"导出单图处理流程",{},"处理流程 (*.json)");
@@ -385,13 +433,16 @@ public:
         refreshPreview.setSingleShot(true);refreshPreview.setInterval(0);
         connect(&refreshPreview,&QTimer::timeout,this,[this]{updateButtons();if(previewChain->isChecked())this->host.updatePreviewStep(previewChain,previewParameters());});
         auto changed=[this]{refreshPreview.start();};
+        connect(bypass,&QCheckBox::toggled,this,changed);
         connect(list->model(),&QAbstractItemModel::rowsInserted,this,changed);
         connect(list->model(),&QAbstractItemModel::rowsRemoved,this,changed);
         connect(list->model(),&QAbstractItemModel::rowsMoved,this,changed);
-        connect(list->model(),&QAbstractItemModel::dataChanged,this,changed);
+        connect(list->model(),&QAbstractItemModel::dataChanged,this,[changed](auto,auto,const QList<int>& roles){
+            if(roles.isEmpty()||roles.contains(Qt::CheckStateRole)||roles.contains(Step))changed();
+        });
         connect(apply,&QPushButton::clicked,this,[this]{
             auto* w=this->host.assetWindow(this->host.selectedAsset());
-            applyTo(w,restoreSteps(stored()),copy->isChecked());
+            applyTo(w,effective(),copy->isChecked());
         });
         connect(up,&QPushButton::clicked,this,[this]{moveRow(-1);});connect(down,&QPushButton::clicked,this,[this]{moveRow(1);});
         connect(remove,&QPushButton::clicked,this,[this]{
@@ -400,12 +451,14 @@ public:
         });
         connect(list,&QListWidget::currentRowChanged,this,[this]{updateButtons();});
         connect(list->model(),&QAbstractItemModel::rowsMoved,this,[this]{updateButtons();});
-        connect(list,&QListWidget::itemClicked,this,[this](QListWidgetItem* row){edit(row);});
+        connect(list,&QListWidget::itemClicked,this,[this](QListWidgetItem* row){
+            if(!list->checkboxPress)edit(row);
+        });
         list->externalDrop=[this](const QMimeData* mime,bool submit){
             if(runner->busy())return false;
             if(auto* batch=dynamic_cast<const ImageBatchDrop*>(ApplyDrop::from(mime))){
                 if(!batch->availableIn(&this->host)||!handle->isEnabled())return false;
-                const auto steps=restoreSteps(stored());if(steps.isEmpty())return false;
+                const auto steps=effective();if(steps.isEmpty())return false;
                 return batch->apply(steps,copy->isChecked(),submit);
             }
             if(auto* drop=ProcessDrop::from(mime);drop&&drop->handle==handle)return false;
@@ -415,15 +468,19 @@ public:
             return true;
         };
         handle->snapshot=[this]()->ProcessDrop*{
-            auto steps=restoreSteps(stored());if(steps.isEmpty())return nullptr;
+            auto steps=effective();if(steps.isEmpty())return nullptr;
             auto* payload=new ProcessDrop(steps,handle,copy->isChecked());
             payload->run=[this,steps](QMdiSubWindow* target,const QVariantMap&,bool copy){applyTo(target,steps,copy);};
             return payload;
         };
         runner->publish=[this](const JobTarget& input,const Tool& tool,const QString& output,const QByteArray& reply,bool copy){
-            this->host.addResult(tool,output,reply,input.window,input.path,copy);
+            this->host.addResult(tool,output,reply,input.destination(),input.path,copy);
         };
-        for(const auto& step:restoreSteps(saved.value("steps").toList()))append(step);
+        const auto items=saved.value("steps").toList();int i=0;
+        for(const auto& step:restoreSteps(items)){
+            auto entry=items[i++].toMap();
+            append(step,entry.value("enabled",true).toBool(),entry["label"].toString());
+        }
         updateButtons();
     }
 };
@@ -432,7 +489,7 @@ QMdiSubWindow* Workspace::openContainer(const Tool& tool,const QVariantMap& pres
     ContainerPanel* pane;
     if(tool.id=="image-container")pane=new ImageContainer(*this,tool,preset);
     else{
-        if(auto* doc=assetWindow(target))area->setActiveSubWindow(doc);
+        if(auto* doc=assetWindow(target))activateDocument(doc);
         pane=new ProgramContainer(*this,tool,preset);
     }
     pane->setObjectName(tool.id);auto* w=addWorkspaceWindow(pane);w->setAttribute(Qt::WA_DeleteOnClose);

@@ -153,9 +153,9 @@ void QualityReview::redraw(){
 }
 void Workspace::analysisPlot(const QString& path){
     const auto absolute=QFileInfo(path).absoluteFilePath();
-    for(auto* window:area->subWindowList()){
+    for(auto* window:workspaceWindows()){
         if(window->property("rankingReport")==absolute||window->property("rankingFile")==absolute){
-            area->setActiveSubWindow(window);return;
+            activateDocument(window);return;
         }
     }
     openTool(*findTool("analyze"),{{"ranking",absolute}});

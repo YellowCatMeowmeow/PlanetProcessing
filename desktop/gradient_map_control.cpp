@@ -1,7 +1,7 @@
 #include "gradient_map_control.h"
 #include <QtWidgets>
 #include <QSaveFile>
-#include <QStandardPaths>
+#include "workspace_paths.h"
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -12,17 +12,16 @@ const std::array<std::pair<const char*,solar::Palette>,5> builtins{{
     {"Hα 橙红",solar::Palette::Halpha},{"金黄白光",solar::Palette::Gold},{"炽红日珥",solar::Palette::Red},
     {"CaK 蓝紫",solar::Palette::CaK},{"黑白灰度",solar::Palette::Mono}}};
 
-QString libraryFile(){return QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath("solar_gradients.json");}
-QJsonObject library(){
-    QFile file(libraryFile());
+QJsonObject library(const QString& path){
+    QFile file(path);
     return file.open(QIODevice::ReadOnly)&&file.size()<1024*1024?QJsonDocument::fromJson(file.readAll()).object():QJsonObject{};
 }
 bool writeJson(const QString& path,const QByteArray& json){
     QSaveFile file(path);
     return file.open(QIODevice::WriteOnly)&&file.write(json)==json.size()&&file.commit();
 }
-bool saveLibrary(const QJsonObject& records){
-    return QDir().mkpath(QFileInfo(libraryFile()).absolutePath())&&writeJson(libraryFile(),QJsonDocument(records).toJson());
+bool saveLibrary(const QString& path,const QJsonObject& records){
+    return QDir().mkpath(QFileInfo(path).absolutePath())&&writeJson(path,QJsonDocument(records).toJson());
 }
 QColor swatch(const std::array<double,3>& color){return QColor::fromRgbF(color[0],color[1],color[2]);}
 class PresetChoice final : public QComboBox {
@@ -134,6 +133,7 @@ GradientMapControl::GradientMapControl(QWidget* parent):QWidget(parent),stops(so
     setObjectName("gradientMapControl");
     auto* column=new QVBoxLayout(this);column->setContentsMargins(0,0,0,0);column->setSpacing(4);
     auto* top=new QHBoxLayout;
+    libraryPath=workspaceResource(this,"solar_gradients.json");
     auto* choices=new PresetChoice;presets=choices;presets->setObjectName("gradientPresets");
     choices->refresh=[this]{loadLibrary(presets->currentText());};
     presets->setAccessibleName("渐变预设");top->addWidget(presets,1);
@@ -178,17 +178,17 @@ GradientMapControl::GradientMapControl(QWidget* parent):QWidget(parent),stops(so
         for(const auto& item:builtins)if(name==QString::fromUtf8(item.first)){
             QMessageBox::warning(this,"保存渐变预设","请选择与内置预设不同的名称。");return;
         }
-        auto records=library();
+        auto records=library(libraryPath);
         if(records.contains(name)&&QMessageBox::question(this,"覆盖渐变预设","用当前渐变覆盖此预设？")!=QMessageBox::Yes)return;
         records[name]=QJsonDocument::fromJson(value().toUtf8()).array();
-        if(saveLibrary(records))loadLibrary(name);else QMessageBox::warning(this,"保存渐变预设","无法写入渐变预设库。");
+        if(saveLibrary(libraryPath,records))loadLibrary(name);else QMessageBox::warning(this,"保存渐变预设","无法写入渐变预设库。");
     });
     connect(deletePreset,&QPushButton::clicked,this,[this]{
         if(presets->currentIndex()<=int(builtins.size()))return;
         const auto name=presets->currentText();
         if(QMessageBox::question(this,"删除渐变预设","删除自定义预设「"+name+"」？")!=QMessageBox::Yes)return;
-        auto records=library();records.remove(name);
-        if(saveLibrary(records))loadLibrary();else QMessageBox::warning(this,"删除渐变预设","无法写入渐变预设库。");
+        auto records=library(libraryPath);records.remove(name);
+        if(saveLibrary(libraryPath,records))loadLibrary();else QMessageBox::warning(this,"删除渐变预设","无法写入渐变预设库。");
     });
     connect(read,&QAction::triggered,this,[this]{
         const auto path=QFileDialog::getOpenFileName(this,"导入渐变",{},"渐变 (*.json)");
@@ -199,14 +199,14 @@ GradientMapControl::GradientMapControl(QWidget* parent):QWidget(parent),stops(so
             const auto json=file.readAll();
             auto imported=solar::parseGradient(json.toStdString());
             const auto base=QFileInfo(path).completeBaseName();
-            auto name=base;auto records=library();
+            auto name=base;auto records=library(libraryPath);
             const auto exists=[&](const QString& candidate){
                 return records.contains(candidate)||std::any_of(builtins.begin(),builtins.end(),
                     [&](const auto& item){return candidate==QString::fromUtf8(item.first);});
             };
             for(int index=2;exists(name);++index)name=base+" ("+QString::number(index)+")";
             records[name]=QJsonDocument::fromJson(json).array();
-            if(!saveLibrary(records))throw std::runtime_error("cannot save imported preset");
+            if(!saveLibrary(libraryPath,records))throw std::runtime_error("cannot save imported preset");
             stops=std::move(imported);selected=0;edited();loadLibrary(name);
         }catch(const std::exception&){QMessageBox::warning(this,"导入渐变","文件不是有效的渐变色标列表。");}
     });
@@ -231,7 +231,7 @@ void GradientMapControl::loadLibrary(const QString& name){
     presets->clear();presets->addItem("当前渐变");
     for(const auto& item:builtins)
         presets->addItem(QString::fromUtf8(item.first),QString::fromStdString(solar::gradientJson(solar::paletteGradient(item.second))));
-    const auto records=library();
+    const auto records=library(libraryPath);
     for(auto it=records.begin();it!=records.end();++it){
         const auto json=QJsonDocument(it.value().toArray()).toJson(QJsonDocument::Compact);
         try{solar::parseGradient(json.toStdString());presets->addItem(it.key(),QString::fromUtf8(json));}

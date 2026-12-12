@@ -9,8 +9,8 @@
 
 void Workspace::solarTransitReview(const QString& path){
     const QString absolute=QFileInfo(path).absoluteFilePath();
-    for(auto* window:area->subWindowList())if(window->property("solarTransitRecord")==absolute){
-        revealWindow(window);area->setActiveSubWindow(window);return;
+    for(auto* window:workspaceWindows())if(window->property("solarTransitRecord")==absolute){
+        activateDocument(window);return;
     }
     QFile file(absolute);
     if(!file.open(QIODevice::ReadOnly)||file.size()>64*1024*1024){note("无法打开凌日记录");return;}

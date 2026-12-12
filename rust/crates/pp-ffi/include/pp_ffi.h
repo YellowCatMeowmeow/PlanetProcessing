@@ -107,6 +107,10 @@ PpStatus pp_wavelet(const PpImageBuffers *, const PpWavelet *, const PpSharpenOp
 PpStatus pp_richardson_lucy(const PpImageBuffers *, const PpRichardsonLucy *, const PpSharpenOptions *, PpComputeResult *actual);
 PpStatus pp_wiener(const PpImageBuffers *, const PpWiener *, const PpSharpenOptions *, PpComputeResult *actual);
 PpStatus pp_unsharp(const PpImageBuffers *, const PpUnsharp *, const PpSharpenOptions *, PpComputeResult *actual);
+/* Adjustment on an opaque canvas. Optional ellipse uses a centered linear feather.
+   Modes 0..8: normal, screen, multiply, overlay, softlight, lighten, darken, add, difference. */
+PpStatus pp_blend_adjustment(const PpImageBuffers *, const float *enhanced, const PpLimb *ellipse,
+                             uint32_t mode, float opacity, uint32_t invert, PpComputeResult *actual);
 PpStatus pp_protect_limb(const PpImageBuffers *, const float *enhanced, const PpLimb *, PpComputeResult *actual);
 
 typedef struct {

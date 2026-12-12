@@ -1,4 +1,5 @@
 #include "script_workflow.h"
+#include "solar_layer_plan.h"
 #include "framewise_operations.h"
 #include <algorithm>
 
@@ -15,6 +16,12 @@ QVector<ProcessStep> restoreSteps(const QVariantList& items){
         steps<<ProcessStep{tool,params,data.value("copy",true).toBool()};
     }
     return steps;
+}
+
+QVector<ProcessStep> activeSteps(const QVariantList& items){
+    QVariantList enabled;
+    for(const auto& v:items)if(v.toMap().value("enabled",true).toBool())enabled<<v;
+    return restoreSteps(enabled);
 }
 
 bool isSolarDetailTool(const Tool& tool){
@@ -86,22 +93,35 @@ QVector<WorkflowStage> solarStages(const ProcessStep& step,bool preview=false){
         append("solar-photometry",{{"mode",mode},{"reference",reference},{"manifest-reference",screen},
             {"match",photo?p["match"]:QVariant(0)},{"cloud",photo&&mode!="texture"?p["cloud"]:QVariant(0)},
             {"cloud-scale",p["cloud-scale"]},{"linear","1"},{"solar-format","fits"}});
+        if(photo&&p["temporal-flat"].toDouble()>0){
+            auto& params=stages.back().process.values;
+            params["cloud"]=0;
+            for(const auto* key:{"temporal-flat","flat-radius","flat-scale","flat-limit","flat-anchor","flat-gap","flat-meter","flat-protect"})
+                params[key]=p[key];
+        }
     }
     // Curves are always evaluated before detail processing, including the single-frame preview.
-    if(has("enable-curve")){
+    const auto plan=SolarLayerPlan::compile(p["layer-recipe"].toMap());
+    if(!plan.problem.isEmpty())return {};
+    auto usePlan=[&](int stage){
+        if(!plan.blocks.contains(stage))return false;
+        stages.push_back({plan.process(stage)});return true;
+    };
+    if(has("enable-curve")&&!usePlan(3)){
         if(p["curve-mode"]=="levels")append("stretch",{{"stretch-mode","levels"},{"black",p["black"]},
             {"white",p["white"]},{"gamma",p["gamma"]}});
         else append("imppg-points",p);
     }
-    if(has("enable-detail")&&validSolarDetailRecipe(p["detail-steps"])){
-        for(const auto& detail:restoreSteps(p["detail-steps"].toList()))append(detail.tool->id,detail.values);
+    if(has("enable-detail")&&!usePlan(4)&&validSolarDetailRecipe(p["detail-steps"])){
+        for(const auto& detail:activeSteps(p["detail-steps"].toList()))append(detail.tool->id,detail.values);
     }
-    if(has("enable-colorize"))append("solar-colorize",p);
+    if(has("enable-colorize")&&!usePlan(5))append("solar-colorize",p);
     const bool geometry=has("enable-geometry")||(!step.values.contains("enable-geometry")&&
         (p["north-mode"]!="none"||has("north-mirror")||has("auto-crop")||has("enable-crop")||has("enable-resize")));
     if(geometry){
         if(!preview&&(p["north-mode"]!="none"||has("north-mirror")||has("auto-crop")))
             append("solar-north",{{"north-mode",p["north-mode"]},{"north-angle",p["north-angle"]},{"gong-utc",p["gong-utc"]},
+                {"north-timezone",p["north-timezone"]},
                 {"mirror",has("north-mirror")?"1":"0"},{"auto-crop",has("auto-crop")?"1":"0"},{"reference",reference},
                 {"manifest-reference",screen||align||photo}});
         if(has("enable-crop"))append("crop",p);

@@ -21,10 +21,11 @@ public:
     explicit PreviewPlayback(QWidget* parent);
     ~PreviewPlayback() override;
     QWidget* controls() const {return row;}
-    void open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease={},double animationFps=0);
+    void open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease={},double animationFps=0,bool exportedMovie=false);
     bool matches(const QString& path) const;
     bool active() const {return bool(session);}
     void seek(int index);
+    void togglePlay();
     void configure(bool inspect,QRect region,bool native);
     void close();
     std::function<void(QImage,QSize,int,const QJsonObject&)> frameReady;
@@ -39,7 +40,6 @@ private:
     };
     void updatePosition(int index);
     void decode();
-    void togglePlay();
     void pause();
     void refreshControls();
     void scheduleNext();

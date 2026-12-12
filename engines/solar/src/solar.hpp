@@ -52,7 +52,20 @@ struct StackOptions {
     bool normalizeBrightness=true;
     double percentile=10,trimPercent=10,sigma=2.5,trailThreshold=.03;
 };
+struct FlatRegion {
+    double x=0,y=0,w=0,h=0;
+    bool enabled()const{return w>0&&h>0;}
+    bool valid()const{return x>=0&&y>=0&&w>=0&&h>=0&&x+w<=1.000001&&y+h<=1.000001&&((w==0&&h==0)||enabled());}
+    bool contains(double u,double v)const{return u>=x&&v>=y&&u<x+w&&v<y+h;}
+};
+struct FlatSettings {
+    FlatRegion meter,protect;
+    double strength=0,scale=.16,limit=1.35,anchor=0,gap=0;
+    int radius=3;
+    bool valid() const;
+};
 struct Settings {
+    FlatSettings flat;
     AlignMode mode=AlignMode::Hybrid;
     int jitterWindow=21, brightnessWindow=5;
     double match=0.85,cloud=0,cloudScale=0.2;
@@ -114,7 +127,7 @@ fs::path writePreviewSequence(const Sequence&,const fs::path&,size_t reference,s
 std::vector<GradientStop> parseGradient(std::string_view);
 std::string gradientJson(std::span<const GradientStop>);
 std::vector<float> colorize(std::span<const float> luminance,std::span<const GradientStop>,bool invert,double saturation);
-Image processLinear(const Image&,const Image&,const Profile&,const Settings&,const Transform&,double gain);
+Image processLinear(const Image&,const Image&,const Profile&,const Settings&,const Transform&,double gain,const Image* localGain=nullptr);
 struct StackSource {
     size_t index=0;fs::path path;uintmax_t bytes=0;int64_t writeTicks=0;
     Transform transform;double gain=1;
@@ -126,6 +139,10 @@ struct StackResult {
 struct RGB {
     int w=0,h=0;
     std::vector<uint16_t> p; // RGB, 16 bits per channel throughout export.
+};
+struct ExportEffects {
+    const Image* reference=nullptr;
+    std::function<Image(Image,size_t)> beforeGeometry,afterGeometry;
 };
 RGB pixelCodes(const Image&);
 struct Shift {double x=0,y=0,confidence=0;};
@@ -185,6 +202,7 @@ std::string formatUtc(int64_t seconds);
 std::optional<std::string> captureTime(const fs::path& path,int utcOffsetMinutes=480);
 SolarEphemeris solarEphemeris(int64_t utc);
 GongReference fetchGong(const std::string& utc,const fs::path& cache,Progress progress={},const std::atomic_bool* cancel=nullptr);
+OrientationResult calibrateNorth(Settings&,const Image&,const std::string& utc,const fs::path& cache,Progress progress={});
 RGB process(const Image& in,const Image& reference,const Profile& p,const Settings& settings,
             const Transform& transform,double gain);
 std::vector<uint32_t> bgra(const RGB& rgb,int maximum=1400);
@@ -223,7 +241,8 @@ void loadProject(const fs::path& path,Sequence& sequence,Settings& settings);
 fs::path exportSequence(const Sequence& sequence,const Settings& settings,const fs::path& output,
                         bool tiff16,int maximumWidth=0,Progress progress={},const std::atomic_bool* cancel=nullptr);
 fs::path exportSequence(const Sequence& sequence,const Settings& settings,const fs::path& output,
-                        ExportFormat format,int maximumWidth=0,double fps=15,Progress progress={},const std::atomic_bool* cancel=nullptr);
+                        ExportFormat format,int maximumWidth=0,double fps=15,Progress progress={},const std::atomic_bool* cancel=nullptr,
+                        const ExportEffects& effects={});
 class VideoWriter {
 public:
     VideoWriter(const fs::path& path,int w,int h,double fps,bool gif,const std::atomic_bool* cancel=nullptr);

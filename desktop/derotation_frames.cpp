@@ -8,7 +8,7 @@
 #include <atomic>
 
 namespace {
-struct Frame {QString path;uint64_t ticks=0;};
+struct Frame {QString path;uint64_t ticks=0;QString basis;};
 struct FrameList {QVector<Frame> rows;QString error;};
 
 FrameList readFrames(const QString& source,const std::shared_ptr<std::atomic_bool>& cancelled){
@@ -20,9 +20,15 @@ FrameList readFrames(const QString& source,const std::shared_ptr<std::atomic_boo
             if(path.empty())break;
             const auto name=QFileInfo(QString::fromStdWString(path.wstring())).absoluteFilePath();
             uint64_t ticks=0;
-            try{ticks=derotationObservation(name,sms::readObservation(path)).ticks;}
+            QString basis;
+            try{
+                auto time=derotationObservation(name,sms::readObservation(path));
+                ticks=time.ticks;basis=QString::fromStdString(time.basis);
+                if(basis=="capture midpoint")basis="采集记录中点";
+                if(ticks&&basis.isEmpty())basis="图像头时间";
+            }
             catch(const std::exception&){}
-            list.rows.push_back({name,ticks});
+            list.rows.push_back({name,ticks,basis});
         }
     }catch(const std::exception& error){list.error=QString::fromUtf8(error.what());}
     return list;
@@ -31,13 +37,13 @@ FrameList readFrames(const QString& source,const std::shared_ptr<std::atomic_boo
 class FrameWeights final : public QAbstractTableModel {
 public:
     using QAbstractTableModel::QAbstractTableModel;
-    enum Columns {Enabled,Name,Utc,Offset,Weight,ColumnCount};
+    enum Columns {Enabled,Name,Utc,Offset,Weight,Source,ColumnCount};
     std::function<void(const QString&)> changed;
     int rowCount(const QModelIndex& parent={}) const override{return parent.isValid()?0:int(rows.size());}
     int columnCount(const QModelIndex& parent={}) const override{return parent.isValid()?0:ColumnCount;}
     QVariant headerData(int column,Qt::Orientation orientation,int role) const override{
         if(orientation!=Qt::Horizontal||role!=Qt::DisplayRole)return {};
-        return QStringList{"启用","文件名","UTC","时差（分钟）","权重"}.value(column);
+        return QStringList{"启用","文件名","UTC","时差（分钟）","权重","时间来源"}.value(column);
     }
     Qt::ItemFlags flags(const QModelIndex& index) const override{
         auto flags=QAbstractTableModel::flags(index);
@@ -49,6 +55,8 @@ public:
         if(!index.isValid())return {};
         const auto& entry=rows[index.row()];
         const auto column=index.column();
+        if(role==Qt::ForegroundRole&&!entry.frame.ticks&&entry.enabled)return QColor("#dd8844");
+        if(role==Qt::DisplayRole&&column==Source)return entry.frame.ticks?entry.frame.basis:QString("待确认");
         if(role==Qt::ToolTipRole&&column==Name)return entry.frame.path;
         if(role==Qt::CheckStateRole&&column==Enabled)return entry.enabled?Qt::Checked:Qt::Unchecked;
         if(role==Qt::EditRole&&column==Weight)return entry.enabled?entry.weight:0.;

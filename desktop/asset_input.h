@@ -3,6 +3,7 @@
 #include <QComboBox>
 #include <QLineEdit>
 #include <functional>
+#include <QPointer>
 
 inline constexpr auto assetDragMime="application/x-planetprocessing-asset";
 
@@ -11,6 +12,8 @@ class AssetInput final : public QComboBox {
 public:
     AssetInput(const Tool& tool,std::function<QString(const QString&)> displayName);
     QString path() const {return currentData().toString();}
+    QPointer<QObject> document;
+    std::function<QObject*(QString)> resolveDocument;
     bool hasHeldPath() const {return held;}
     void setPath(const QString& path,bool hold=false);
     void updateAssets(const QStringList& paths,const QString& selected);

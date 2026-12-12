@@ -10,6 +10,7 @@
 #include <cstring>
 #include <bit>
 #include <cwctype>
+#include <cerrno>
 namespace sms {
 using Microsoft::WRL::ComPtr;
 static void check(HRESULT hr,const char* what){if(FAILED(hr)){std::ostringstream s;s<<what<<" (0x"<<std::hex<<uint32_t(hr)<<")";throw std::runtime_error(s.str());}}
@@ -152,19 +153,41 @@ void writeFits(const fs::path& path,const Image& im,const std::string& observati
     writeFits(path,im,referenceObservation({},time.ticks,"UTC"));
 }
 void writeFits(const fs::path& path,const Image& im,const Observation& observation){
-    if(fs::exists(path))throw std::runtime_error("FITS output already exists");std::ofstream f(path,std::ios::binary);if(!f)throw std::runtime_error("Cannot write FITS");
+    writeFitsRows(path,im.w,im.h,im.c,observation,[&](int c,int y,float* line){
+        for(int x=0;x<im.w;++x)line[x]=im.at(x,y,c);
+    });
+}
+void writeFitsRows(const fs::path& path,int w,int h,int channels,const Observation& observation,
+                   const std::function<void(int,int,float*)>& fill){
+    if(w<=0||h<=0||(channels!=1&&channels!=3))throw std::runtime_error("Invalid FITS dimensions");
+    if(fs::exists(path))throw std::runtime_error("FITS output already exists");
+    std::ofstream f(path,std::ios::binary);
+    if(!f)throw std::runtime_error("无法创建 FITS 文件，请检查输出目录是否可写："+utf8(path.wstring()));
+    auto checkWrite=[&]{
+        if(f)return;
+        const auto failure=errno;
+        if(f.is_open())f.close();
+        std::error_code ignored;
+        fs::remove(path,ignored);
+        const auto space=fs::space(path.parent_path().empty()?fs::path(L"."):path.parent_path(),ignored);
+        if(failure==ENOSPC||(!ignored&&space.available==0))throw std::runtime_error("磁盘空间不足，无法写完 FITS 文件："+utf8(path.wstring()));
+        throw std::runtime_error("无法写完 FITS 文件，请检查磁盘和输出目录："+utf8(path.wstring()));
+    };
     std::string header;auto card=[&](std::string key,std::string value){key.resize(8,' ');std::string s=key+"= "+value;s.resize(80,' ');header+=s;};
-    card("SIMPLE","                   T");card("BITPIX","                 -32");card("NAXIS",im.c==1?"                   2":"                   3");
-    card("NAXIS1",std::string(20-std::to_string(im.w).size(),' ')+std::to_string(im.w));card("NAXIS2",std::string(20-std::to_string(im.h).size(),' ')+std::to_string(im.h));if(im.c==3)card("NAXIS3","                   3");
+    card("SIMPLE","                   T");card("BITPIX","                 -32");card("NAXIS",channels==1?"                   2":"                   3");
+    card("NAXIS1",std::string(20-std::to_string(w).size(),' ')+std::to_string(w));card("NAXIS2",std::string(20-std::to_string(h).size(),' ')+std::to_string(h));if(channels==3)card("NAXIS3","                   3");
     for(const auto& item:observation.cards)header+=item;
-    std::string end="END";end.resize(80,' ');header+=end;header.resize(((header.size()+2879)/2880)*2880,' ');f.write(header.data(),header.size());
-    std::vector<char> row(size_t(im.w)*4);
-    for(int c=0;c<im.c;++c)for(int y=im.h-1;y>=0;--y){
-        for(int x=0;x<im.w;++x){float v=im.at(x,y,c);uint32_t u;std::memcpy(&u,&v,4);auto* b=row.data()+size_t(x)*4;
+    std::string end="END";end.resize(80,' ');header+=end;header.resize(((header.size()+2879)/2880)*2880,' ');f.write(header.data(),header.size());checkWrite();
+    std::vector<float> line(w);
+    std::vector<char> row(size_t(w)*4);
+    for(int c=0;c<channels;++c)for(int y=h-1;y>=0;--y){
+        fill(c,y,line.data());
+        for(int x=0;x<w;++x){float v=line[x];uint32_t u;std::memcpy(&u,&v,4);auto* b=row.data()+size_t(x)*4;
             b[0]=char(u>>24);b[1]=char(u>>16);b[2]=char(u>>8);b[3]=char(u);}
-        f.write(row.data(),std::streamsize(row.size()));
+        f.write(row.data(),std::streamsize(row.size()));checkWrite();
     }
-    size_t bytes=im.p.size()*4,pad=(2880-bytes%2880)%2880;std::string zeros(pad,'\0');f.write(zeros.data(),zeros.size());if(!f)throw std::runtime_error("FITS write failed");
+    size_t bytes=size_t(w)*h*channels*4,pad=(2880-bytes%2880)%2880;std::string zeros(pad,'\0');f.write(zeros.data(),zeros.size());
+    f.close();checkWrite();
 }
 static void writeRanking(const fs::path& report,const Analysis& a,const SerInfo& s){
     auto dest=report;dest.replace_extension(".pprank");

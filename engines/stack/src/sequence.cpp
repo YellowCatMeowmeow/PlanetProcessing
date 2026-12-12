@@ -23,6 +23,24 @@ static bool naturalLess(const fs::path& a,const fs::path& b){
         }else {wchar_t xc=wchar_t(towlower(x[i++])),yc=wchar_t(towlower(y[j++]));if(xc!=yc)return xc<yc;}
     }return i==x.size()&&j<y.size();
 }
+std::vector<fs::path> imageSequencePaths(const fs::path& path){
+    std::vector<fs::path> paths;
+    if(fs::is_directory(path)){
+        for(const auto& item:fs::directory_iterator(path))
+            if(item.is_regular_file()&&isImagePath(item.path()))paths.push_back(item.path());
+        std::stable_sort(paths.begin(),paths.end(),naturalLess);
+    }else if(extension(path)==L".smslist"){
+        std::ifstream f(path);if(!f)throw std::runtime_error("Cannot open image-sequence list");std::string line;
+        bool firstLine=true;
+        while(std::getline(f,line)){if(firstLine&&line.starts_with("\xEF\xBB\xBF"))line.erase(0,3);firstLine=false;
+            if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty()||line[0]=='#')continue;
+            fs::path image=wide(line);if(image.is_relative())image=path.parent_path()/image;
+            if(!isImagePath(image))throw std::runtime_error("Sequence list contains unsupported image type");
+            paths.push_back(std::move(image));}
+    }else if(isImagePath(path))paths.push_back(path);else throw std::runtime_error("Unsupported input; use SER, AVI, an image directory or .smslist");
+    if(paths.empty()||paths.size()>0x7fffffff)throw std::runtime_error("No supported images in sequence");
+    return paths;
+}
 struct SequenceSource::Impl {
     std::vector<fs::path> paths;
     std::unique_ptr<DecodedVideo> video;
@@ -61,7 +79,7 @@ SequenceSource::SequenceSource(const fs::path& path,std::atomic<bool>* cancel,Se
     }
     auto& d=*data;
     if(!fs::is_directory(path)&&isVideoPath(path)){
-        d.video=decodeVideo(path,cancel);
+        d.video=decodeVideo(path,cancel,metadata==SequenceMetadata::VideoPlayback);
         info=d.video->reader->info;
         info.source=fs::absolute(path);
         info.format="FFmpeg video";
@@ -69,20 +87,13 @@ SequenceSource::SequenceSource(const fs::path& path,std::atomic<bool>* cancel,Se
         info.fileBytes=fs::file_size(path);
         return;
     }
-    if(fs::is_directory(path)){for(const auto& item:fs::directory_iterator(path))if(item.is_regular_file()&&isImagePath(item.path()))d.paths.push_back(item.path());std::stable_sort(d.paths.begin(),d.paths.end(),naturalLess);}
-    else if(extension(path)==L".smslist"){
-        std::ifstream f(path);if(!f)throw std::runtime_error("Cannot open image-sequence list");std::string line;
-        bool firstLine=true;
-        while(std::getline(f,line)){if(firstLine&&line.starts_with("\xEF\xBB\xBF"))line.erase(0,3);firstLine=false;
-            if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty()||line[0]=='#')continue;fs::path image=wide(line);if(image.is_relative())image=path.parent_path()/image;if(!isImagePath(image))throw std::runtime_error("Sequence list contains unsupported image type");d.paths.push_back(image);}
-    }else if(isImagePath(path))d.paths.push_back(path);else throw std::runtime_error("Unsupported input; use SER, AVI, an image directory or .smslist");
-    if(d.paths.empty()||d.paths.size()>0x7fffffff)throw std::runtime_error("No supported images in sequence");
+    d.paths=imageSequencePaths(path);
     const auto first=inspectRaster(d.paths.front());
     info.w=first.w;info.h=first.h;info.bits=32;info.color=first.channels==3?100:first.bayer;
     info.frames=uint32_t(d.paths.size());info.format="image sequence";
     // Ordinary browsing needs the list order and the requested image. Ranking, processing
     // and explicit inspection also validate every entry and compute the sequence fingerprint.
-    if(metadata==SequenceMetadata::Preview)return;
+    if(metadata!=SequenceMetadata::Full)return;
     info.sourceStamp=14695981039346656037ull;
     for(auto& p:d.paths){
         const auto bytes=fs::file_size(p);info.fileBytes+=bytes;

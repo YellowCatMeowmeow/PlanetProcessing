@@ -1,4 +1,5 @@
 #include "solar.hpp"
+#include <sstream>
 #include "solar_frame_selection.h"
 #include "work_progress.h"
 #include <windows.h>
@@ -52,6 +53,22 @@ int wmain(int argc,wchar_t** argv){
             else if(arg==L"--mode"){auto v=value();if(v==L"disk")settings.mode=AlignMode::Disk;else if(v==L"hybrid")settings.mode=AlignMode::Hybrid;else if(v==L"texture")settings.mode=AlignMode::Texture;else if(v==L"none")settings.mode=AlignMode::None;else throw std::runtime_error("Unknown alignment mode");}
             else if(arg==L"--format"){auto v=value();if(v==L"png")format=ExportFormat::Png;else if(v==L"tiff")format=ExportFormat::Tiff16;else if(v==L"mp4")format=ExportFormat::Mp4;else if(v==L"gif")format=ExportFormat::Gif;else if(v==L"fits")format=ExportFormat::Fits;else throw std::runtime_error("Format must be png, tiff, fits, mp4 or gif");}
             else if(arg==L"--match")settings.match=scalar();
+            else if(arg==L"--temporal-flat")settings.flat.strength=scalar();
+            else if(arg==L"--flat-scale")settings.flat.scale=scalar();
+            else if(arg==L"--flat-limit")settings.flat.limit=scalar();
+            else if(arg==L"--flat-anchor")settings.flat.anchor=scalar();
+            else if(arg==L"--flat-gap")settings.flat.gap=scalar();
+            else if(arg==L"--flat-meter"||arg==L"--flat-protect"){
+                auto& roi=arg==L"--flat-meter"?settings.flat.meter:settings.flat.protect;
+                auto text=utf8(value());std::replace(text.begin(),text.end(),',',' ');
+                std::istringstream in(text);std::string extra;
+                if(!(in>>roi.x>>roi.y>>roi.w>>roi.h)||in>>extra||!roi.valid())throw std::runtime_error("请在时间轴重新框选测光区或保护区");
+            }
+            else if(arg==L"--flat-radius"){
+                double n=scalar();
+                if(n<1||n>15||std::floor(n)!=n)throw std::runtime_error("Flat window radius must be an integer from 1 to 15");
+                settings.flat.radius=int(n);
+            }
             else if(arg==L"--preview-frames")previewFrames=std::stoi(value());
             else if(arg==L"--cloud-scale")settings.cloudScale=scalar();
             else if(arg==L"--saturation")settings.saturation=scalar();
@@ -101,17 +118,17 @@ int wmain(int argc,wchar_t** argv){
             else if(arg==L"--stack-no-normalize")stackOptions.normalizeBrightness=false;
             else if(arg==L"--stack-percentile")stackOptions.percentile=std::stod(value());else if(arg==L"--stack-trim")stackOptions.trimPercent=std::stod(value());else if(arg==L"--stack-sigma")stackOptions.sigma=std::stod(value());else if(arg==L"--stack-threshold")stackOptions.trailThreshold=std::stod(value())/100;
             else if(arg==L"--cloud")settings.cloud=std::stod(value());else if(arg==L"--mono")settings.palette=Palette::Mono;else if(arg==L"--color")settings.palette=Palette::Original;
-            else if(arg==L"--help"){std::cout<<"solar_cli --input DIR [--mode hybrid|disk|texture|none] [--limit N] [--stride N]\n  [--reference N (1 based)] [--threshold 60] [--benchmark] [--report FILE.json]\n  [--export DIR --format tiff|png|fits|mp4|gif --width 0 --fps 15] [--cloud 0.4] [--mono]\n  [--linear --match 0.85 --cloud-scale 0.20 | --passthrough] [--flat-output]\n  [--palette original|mono|halpha|gold|red|cak|custom] [--gradient JSON] [--saturation 1] [--invert]\n  [--screen-only --require-disk] [--auto-crop]\n  [--wiener 2 --psf 1 --hf-size 1 --hf-strength 120 --lf-size 12 --lf-strength 25]\n  [--noise-prefilter 0 --adaptive-noise 20] [--legacy-sharpen]\n  [--stf-auto --stf-export] [--gong-utc 2026-10-10T07:52:30Z --north-up]\n  [--gong-cache DIR] [--north-angle 37 --mirror --north-up] [--save-project FILE.sunproj]\n  [--stack min|max|mean|median|percentile|dark-trail|light-trail|...]\n  [--stack-first 1 --stack-last 134 --stack-step 6] [--stack-frames 1,7,13,25] [--stack-count 37]\n  [--stack-align disk|none|current] [--stack-no-normalize]\n  [--stack-percentile 10 --stack-trim 10 --stack-sigma 2.5 --stack-threshold 3]\n";return 0;}
+            else if(arg==L"--help"){std::cout<<"solar_cli --input DIR [--mode hybrid|disk|texture|none] [--limit N] [--stride N]\n  [--reference N (1 based)] [--threshold 60] [--benchmark] [--report FILE.json]\n  [--export DIR --format tiff|png|fits|mp4|gif --width 0 --fps 15] [--cloud 0.4] [--mono]\n  [--linear --match 0.85 --cloud-scale 0.20 | --passthrough] [--flat-output]\n  [--palette original|mono|halpha|gold|red|cak|custom] [--gradient JSON] [--saturation 1] [--invert]\n  [--linear --temporal-flat 0.8 --flat-radius 3 --flat-scale 0.16 --flat-limit 1.35 --flat-gap 0 --flat-anchor 0] [--flat-meter x,y,w,h --flat-protect x,y,w,h]\n  [--screen-only --require-disk] [--auto-crop]\n  [--wiener 2 --psf 1 --hf-size 1 --hf-strength 120 --lf-size 12 --lf-strength 25]\n  [--noise-prefilter 0 --adaptive-noise 20] [--legacy-sharpen]\n  [--stf-auto --stf-export] [--gong-utc 2026-10-10T07:52:30Z --north-up]\n  [--gong-cache DIR] [--north-angle 37 --mirror --north-up] [--save-project FILE.sunproj]\n  [--stack min|max|mean|median|percentile|dark-trail|light-trail|...]\n  [--stack-first 1 --stack-last 134 --stack-step 6] [--stack-frames 1,7,13,25] [--stack-count 37]\n  [--stack-align disk|none|current] [--stack-no-normalize]\n  [--stack-percentile 10 --stack-trim 10 --stack-sigma 2.5 --stack-threshold 3]\n";return 0;}
             else throw std::runtime_error("Unknown argument: "+utf8(arg));
         }
         if(input.empty()||stride<1||limit<0||width<0||!std::isfinite(settings.cloud)||settings.cloud<0||settings.cloud>1||
-           settings.match<0||settings.match>1||settings.cloudScale<.05||settings.cloudScale>.8||
+           !settings.flat.valid()||settings.match<0||settings.match>1||settings.cloudScale<.05||settings.cloudScale>.8||
            settings.saturation<0||settings.saturation>3||threshold < -1||threshold>100)
             throw std::runtime_error("Specify --input; numeric arguments must be in range");
         if(previewFrames<0||previewFrames>240||(previewFrames&&output.empty())||
            (!screenOnly&&(manualOnly||!exclusionFile.empty()))||
            (screenOnly&&(previewFrames||!exclusionFile.empty())&&(stride!=1||limit!=0))||
-           (settings.linear&&settings.passthrough)||(settings.autoCrop&&!settings.linear)||
+           (settings.flat.strength>0&&!settings.linear)||(settings.linear&&settings.passthrough)||(settings.autoCrop&&!settings.linear)||
            (settings.passthrough&&(settings.northUp||threshold>=0))||(screenOnly&&(output.empty()||doStack))||
            (format==ExportFormat::Fits&&!settings.linear&&!settings.passthrough))
             throw std::runtime_error("Incompatible solar screening, linear processing, or export settings");
@@ -150,10 +167,7 @@ int wmain(int argc,wchar_t** argv){
         };
         if(!std::isfinite(settings.northAngle)||std::abs(settings.northAngle)>180)throw std::runtime_error("North angle must be between -180 and 180 degrees");
         if(!gongUTC.empty()){
-            auto gong=fetchGong(gongUTC,gongCache,progress);auto image=readFrame(seq,reference);
-            orientation=estimateSolarOrientation(image,detectDisk(image),gong.image,gong.disk);
-            settings.observationUtc=formatUtc(*parseUtc(gongUTC));settings.gongUtc=gong.utc;settings.gongId=gong.id;settings.gongPath=utf8(gong.path.wstring());
-            if(orientation->accepted){settings.northAngle=signedDegrees(orientation->angleDegrees+gong.rotation);settings.solarMirror=settings.solarMirror||orientation->mirrored;settings.northCalibrated=true;settings.showAxis=true;}
+            orientation=calibrateNorth(settings,readFrame(seq,reference),gongUTC,gongCache,progress);
             std::cerr<<"GONG orientation accepted="<<orientation->accepted<<" angle="<<orientation->angleDegrees<<" mirrored="<<orientation->mirrored<<" anchors="<<orientation->matchedAnchorCount<<" correlation="<<orientation->score<<'\n';
         }
         if(settings.northUp&&!settings.northCalibrated)throw std::runtime_error("North-up requested without a reliable or manual solar orientation");

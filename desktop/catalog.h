@@ -40,6 +40,7 @@ struct ProcessStep {
 };
 QVariantList storeSteps(const QVector<ProcessStep>&);
 QVector<ProcessStep> restoreSteps(const QVariantList&);
+QVector<ProcessStep> activeSteps(const QVariantList&);
 const QVector<Tool>& catalog();
 const QVector<Tool>& containerTools();
 const QVector<Tool>& scriptTools();

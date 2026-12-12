@@ -1,6 +1,9 @@
 #include "appearance.h"
+#include "appearance_checks.h"
+#include "display_font.h"
 #include "image_view.h"
 #include "process_drag.h"
+#include "process_job.h"
 #include "workspace.h"
 #include "workspace_state.h"
 #include "workspace_support.h"
@@ -17,6 +20,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QTimeZone>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -249,6 +253,11 @@ static void checkParameterControls(Workspace& host){
                 continue;
             }
             if(f.initial.metaType().id()==QMetaType::QString){
+                if(f.key=="gong-utc"){
+                    require(!slider&&window->findChild<QPushButton*>("chooseGongUtc")&&
+                            request(window)->values[f.key].toString().isEmpty(),"GONG time must default to the reference filename");
+                    continue;
+                }
                 if(f.key=="gradient-stops"){
                     auto* gradient=window->findChild<GradientMapControl*>();
                     require(!slider&&gradient&&QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()>=2,
@@ -1741,6 +1750,25 @@ static void checkManualSolarScreen(Workspace& host,const QDir& dir,const QString
     table->setCurrentIndex(frames->index(1,2));
     auto* picture=window->findChild<QWidget*>("solarScreenPicture");
     until([&]{return picture&&picture->property("previewedFrame").toInt()==2;});
+    auto excluded=[window]{return request(window)->values["screen-selection"].toMap()["excluded"].toString();};
+    table->setFocus();
+    QTest::keyClick(table,Qt::Key_X);
+    require(table->currentIndex().row()==2&&excluded()=="2","keyboard reject did not advance");
+    QTest::keyClick(table,Qt::Key_R);
+    until([&]{return window->findChild<QSpinBox*>("solarReference")->value()==3;});
+    QTest::keyClick(table,Qt::Key_BracketLeft);
+    require(table->currentIndex().row()==1,"cannot find a rejected frame");
+    QTest::keyClick(table,Qt::Key_R);
+    require(request(window)->values["reference"].toInt()==3,"reference set to excluded frame");
+    QTest::keyClick(table,Qt::Key_Space);
+    require(excluded().isEmpty()&&table->currentIndex().row()==1,"toggle must not advance");
+    QTest::keyClick(table,Qt::Key_Z,Qt::ControlModifier);require(excluded()=="2","local screening undo");
+    QTest::keyClick(table,Qt::Key_Y,Qt::ControlModifier);require(excluded().isEmpty(),"local screening redo");
+    window->findChild<QPushButton*>("solarSetReference")->click();
+    until([&]{return request(window)->values["reference"].toInt()==2;});
+    QTest::keyClick(table,Qt::Key_P);
+    require(table->currentIndex().row()==2&&excluded().isEmpty(),"keep and advance");
+    table->setCurrentIndex(frames->index(1,2));
     require(frames->setData(frames->index(1,0),Qt::Unchecked,Qt::CheckStateRole),"exclude checkbox rejected edit");
     table->selectRow(2);
     window->findChild<QPushButton*>("solarExcludeFrames")->click();
@@ -1772,11 +1800,63 @@ static void checkManualSolarScreen(Workspace& host,const QDir& dir,const QString
     QFile manifest(output);require(manifest.open(QIODevice::ReadOnly),"manual screening list unreadable");
     auto lines=QString::fromUtf8(manifest.readAll()).split('\n',Qt::SkipEmptyParts);
     require(lines.takeFirst()=="# pp-reference 1","excluded reference was not remapped to the nearest retained frame");
+    QStringList originals;
+    for(int i=1;i<=total;++i)if(i!=2&&i!=3)originals<<QString::number(i);
+    require(lines.takeFirst()=="# pp-originals "+originals.join(' '),"original indices changed by screening");
     require(lines.size()==total-2&&!lines.contains(secondPath),"formal workflow did not exclude the selected frames");
     std::cout<<"Manual solar screening retained "<<lines.size()<<" / "<<total<<" frames.\n";
     QStringList sourceFrames;
     for(int row=0;row<total;++row)sourceFrames<<frames->index(row,2).data(Qt::ToolTipRole).toString();
     checkSolarScreenScrolling(host,dir,sourceFrames);
+}
+
+static void checkSolarAdaptivePreview(Workspace& host,const QDir& dir){
+    const auto first=dir.filePath("adaptive-rgb.fits"),second=dir.filePath("adaptive-mono.fits");
+    sms::writeFits(first.toStdWString(),sms::Image(83,73,3,.38f));
+    sms::writeFits(second.toStdWString(),sms::Image(47,31,1,.28f));
+    const auto list=dir.filePath("adaptive-solar.smslist");
+    QFile manifest(list);require(manifest.open(QIODevice::WriteOnly),"could not write the mixed solar list");
+    manifest.write("adaptive-rgb.fits\nadaptive-mono.fits\nmissing-solar.fits\n");manifest.close();
+    auto* window=host.openTool(*findTool("script-solar-timelapse"),{{"reference",2}},list);
+    auto* reference=window->findChild<QSpinBox*>("solarReference");
+    window->findChild<QPushButton*>("solarPreviewFrame")->click();
+    auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+    auto* problem=preview->findChild<QLabel*>("previewFrameProblem");
+    auto* view=static_cast<ImageView*>(preview->findChild<QWidget*>("previewPicture"));
+    require(problem&&view,"missing adaptive preview controls");
+    until([&]{return preview->property("loaded").toBool()&&preview->property("rasterSize")==QSize(47,31);});
+    const auto last=view->currentFrame();
+    reference->setValue(3);
+    until([&]{return problem->isVisible();});
+    require(problem->text().contains("切换到其他帧")&&view->isVisible()&&view->currentFrame()==last,
+        "An unreadable frame must preserve the last image and show a useful recovery message");
+    reference->setValue(1);
+    until([&]{return preview->property("loaded").toBool()&&preview->property("rasterSize")==QSize(83,73)&&!problem->isVisible();});
+    preview->close();window->close();
+
+    require(manifest.open(QIODevice::WriteOnly|QIODevice::Truncate),"could not update the mixed solar list");
+    manifest.write("adaptive-rgb.fits\nadaptive-mono.fits\n");manifest.close();
+    auto* animator=host.openTool(*findTool("animate"),{{"format","gif"},{"width",83},{"passthrough","启用"}},list);
+    auto* run=animator->findChild<QPushButton*>("run");run->click();
+    until([&]{return run->isEnabled()&&animator->property("completed").toBool();});
+    const QDir movieRoot(dir.filePath("PlanetProcessing"));
+    QDirIterator outputs(movieRoot.path(),{"animation.gif"},QDir::Files,QDirIterator::Subdirectories);
+    require(outputs.hasNext(),"mixed-size frames must export to GIF beside the source list");
+    const auto animation=outputs.next();
+    QMdiSubWindow* movie=nullptr;
+    until([&]{
+        for(auto* window:host.findChildren<QMdiSubWindow*>("exportedAnimation"))
+            if(window->property("animationPath")==animation&&window->isVisible()){movie=window;return true;}
+        return false;
+    });
+    auto* next=movie->findChild<QPushButton*>("previewNext");
+    auto* pixels=static_cast<ImageView*>(movie->findChild<QWidget*>("exportedAnimationPicture"));
+    until([&]{return pixels->isVisible()&&next->isEnabled();});
+    next->click();until([&]{return pixels->property("frameIndex").toInt()==1;});
+    const auto image=pixels->currentFrame();
+    require(image.size()==QSize(83,73)&&image.pixelColor(0,0).value()<image.pixelColor(image.rect().center()).value(),
+            "the smaller frame should be centered on the video canvas");
+    movie->close();animator->close();
 }
 
 static void checkSolarScript(Workspace& host,const QDir& dir,const QString& realSource,const QString& results){
@@ -1791,7 +1871,7 @@ static void checkSolarScript(Workspace& host,const QDir& dir,const QString& real
                 const auto rho=std::hypot(x-84-i%3,y-74+i%2)/49.;
                 if(rho<1)image.at(x,y)=float(.17+.42*std::sqrt(1-rho*rho)+.035*std::sin(x*.61+y*.47));
             }
-            const auto path=QDir(source).filePath(QString("solar-%1.fits").arg(i+1));
+            const auto path=QDir(source).filePath(QString("2026-12-05_10-17-%1_太阳.fits").arg(50+i,2,10,QChar('0')));
             sms::writeFits(path.toStdWString(),image,sms::referenceObservation({},sms::parseUtc("2026-07-14T05:16:49.1234567Z")+i*40000000ull,"solar test"));
             if(!i)firstImage=path;
         }
@@ -1817,8 +1897,49 @@ static void checkSolarScript(Workspace& host,const QDir& dir,const QString& real
     auto* reference=window->findChild<QSpinBox*>("solarReference");
     auto* run=window->findChild<QPushButton*>("run");
     require(list&&list->count()==8&&summary&&reference&&run,"solar script panel controls missing");
+    auto* solarSource=window->findChild<AssetInput*>("input");
+    solarSource->setPath(source,true);
     for(int i=0;i<8;++i)require(list->item(i)->checkState()==Qt::Checked,"enabled step not reflected in navigation");
     require(reference->value()==2&&summary->text().contains("去薄云"),"reference or photometry did not reach the panel");
+    if(realSource.isEmpty()){
+        auto* north=window->findChild<QButtonGroup*>("value_north-mode");
+        auto* utc=window->findChild<QLabel*>("value_gong-utc");
+        auto* choose=window->findChild<QPushButton*>("chooseGongUtc");
+        require(north&&utc&&choose,"solar time controls missing");
+        list->setCurrentRow(6);north->button(2)->click();
+        const auto local=QDateTime(QDate(2026,12,5),QTime(10,17,51),QTimeZone::systemTimeZone()).toUTC();
+        until([&]{return utc->text().contains(local.toString("yyyy-MM-dd HH:mm:ss 'UTC'"));});
+        reference->setValue(3);
+        until([&]{return utc->toolTip().contains("10-17-52");});
+        window->findChild<QButtonGroup*>("value_north-timezone")->button(1)->click();
+        until([&]{return utc->text().contains("2026-12-05 10:17:52 UTC");});
+        auto northStage=workflowStages({&tool,request(window)->values}).at(5).process;
+        require(resolveSolarNorthTime(*northStage.tool,source,northStage.values).isEmpty()&&
+                northStage.values["gong-utc"]=="2026-12-05T10:17:52Z","script did not resolve the original reference filename");
+        QFile manifest(dir.filePath("ordered-reference.smslist"));
+        require(manifest.open(QIODevice::WriteOnly),"could not create ordered solar input");
+        manifest.write("solar-frames/2026-12-05_10-17-52_太阳.fits\n");
+        manifest.write("solar-frames/2026-12-05_10-17-50_太阳.fits\n");
+        manifest.close();
+        QVariantMap ordered{{"north-mode","gong"},{"reference",2},{"north-timezone","utc"},{"gong-utc","2026-12-05"}};
+        require(resolveSolarNorthTime(*northStage.tool,manifest.fileName(),ordered).isEmpty()&&ordered["gong-utc"]=="2026-12-05T10:17:50Z",
+                "ordered manifest did not select the reference filename or legacy date prevented automatic UTC");
+        QTimer::singleShot(0,[]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if(!dialog)return;
+            auto* date=dialog->findChild<QDateEdit*>("gongCaptureDate");
+            auto* time=dialog->findChild<QTimeEdit*>("gongCaptureTime");
+            if(!date||!date->calendarPopup()||!time){dialog->reject();return;}
+            date->setDate(QDate(2026,7,14));time->setTime(QTime(5,16,49));dialog->accept();
+        });
+        choose->click();
+        require(request(window)->values["gong-utc"]=="2026-07-14T05:16:49Z","calendar and time did not set a valid UTC override");
+        reference->setValue(2);
+        require(utc->text().contains("2026-07-14 05:16:49 UTC"),"reference change overwrote the manual time");
+        window->findChild<QPushButton*>("useReferenceUtc")->click();
+        until([&]{return utc->text().contains("2026-12-05 10:17:51 UTC");});
+        north->button(1)->click();
+    }
     window->findChild<QPushButton*>("solarPreviewFrame")->click();
     auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
     until([&]{return preview&&preview->property("loaded").toBool()&&preview->property("sequenceFrame").toInt()==1;},
@@ -1929,13 +2050,78 @@ static void checkSolarScript(Workspace& host,const QDir& dir,const QString& real
     else qputenv("SOLARTIMELAB_FFMPEG",savedEncoder);
     run->click();
     until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),180000);
-    QDirIterator movies(host.resultsDir,{"timelapse.mp4"},QDir::Files,QDirIterator::Subdirectories);
-    require(movies.hasNext(),"solar workflow did not create MP4");
-    const auto movie=movies.next();
+    const QFileInfo material(source);
+    const QDir resultRoot(QDir(material.isDir()?material.absoluteFilePath():material.absolutePath()).filePath("PlanetProcessing"));
+    auto checkMovie=[&](const QString& suffix,QString expectedDirectory={}){
+        const QDir expected=expectedDirectory.isEmpty()?resultRoot:QDir(expectedDirectory);
+        QMdiSubWindow* media=nullptr;
+        until([&]{
+            for(auto* candidate:host.findChildren<QMdiSubWindow*>("exportedAnimation")){
+                const auto path=candidate->property("animationPath").toString();
+                if(path.endsWith(suffix)&&candidate->isVisible()){media=candidate;break;}
+            }
+            return media!=nullptr;
+        });
+        const auto path=media->property("animationPath").toString();
+        require(!expected.relativeFilePath(path).startsWith(".."),"animation was exported outside the source result folder");
+        auto* picture=media->findChild<QWidget*>("exportedAnimationPicture");
+        auto* playMovie=media->findChild<QPushButton*>("previewPlay");
+        require(picture&&playMovie,"animation result has no player");
+        until([&]{return picture->isVisible()&&!static_cast<ImageView*>(picture)->currentFrame().isNull()&&playMovie->isEnabled();});
+        playMovie->click();
+        until([&]{return picture->property("frameIndex").toInt()>0;});
+        media->close();
+        return path;
+    };
+    const auto movie=checkMovie(".mp4");
     require(QFileInfo(movie).size()>1000,"solar MP4 is empty");
+    const auto solarCaches=[&]{return QDir(host.resultsDir).entryList({"solar-work-*"},QDir::Dirs|QDir::NoDotAndDotDot);};
+    require(solarCaches().isEmpty(),"successful solar export kept its intermediate files");
+    require(QFileInfo(QFileInfo(movie).dir().filePath("../../solar-movie.json")).isFile(),"solar MP4 did not use the streaming export recipe");
     std::cout<<"Solar workflow MP4: "<<movie.toStdString()<<'\n';
     checkManualSolarScreen(host,dir,source);
     if(!realSource.isEmpty())return;
+    window->findChild<QButtonGroup*>("value_export-format")->button(1)->click();
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),35000);
+    require(QFileInfo(checkMovie(".gif")).size()>0,"solar GIF is empty");
+    require(solarCaches().isEmpty(),"successful solar GIF export kept its intermediate files");
+    const QDir blocked(dir.filePath("blocked-export"));
+    require(QDir().mkpath(blocked.path()),"could not create blocked export fixture");
+    QFile unavailable(blocked.filePath("PlanetProcessing"));
+    require(unavailable.open(QIODevice::WriteOnly),"could not block the export folder");unavailable.close();
+    QFile blockedList(blocked.filePath("source.smslist"));
+    require(blockedList.open(QIODevice::WriteOnly),"could not create blocked export list");
+    for(const auto& path:QDir(source).entryInfoList({"*.fits"},QDir::Files,QDir::Name))
+        blockedList.write(path.absoluteFilePath().toUtf8()+'\n');
+    blockedList.close();
+    solarSource->setPath(blockedList.fileName(),true);
+    run->click();require(!run->isEnabled(),"failed-export fixture did not start a processing job");
+    until([&]{return run->isEnabled();});
+    const auto retained=solarCaches();
+    require(!window->property("completed").toBool()&&retained.size()==1,"failed solar export must keep the job's intermediate files");
+    QDirIterator retainedFrames(QDir(host.resultsDir).filePath(retained.front()),{"sequence.smslist"},QDir::Files,QDirIterator::Subdirectories);
+    require(retainedFrames.hasNext(),"failure lost the completed linear sequence");
+    const auto checkpoint=latestSolarCheckpoint(host.resultsDir,blockedList.fileName());
+    require(checkpoint&&checkpoint->completed.size()==2,"failure must record both completed preparatory steps");
+    const auto savedInput=QDir(checkpoint->folder).filePath(checkpoint->completed.last().toObject()["input"].toString());
+    require(unavailable.remove(),"could not restore the export directory fixture");
+    auto* retry=host.openTool(tool,{{"enable-export","0"}},blockedList.fileName());
+    retry->findChild<AssetInput*>("input")->setPath(blockedList.fileName(),true);
+    auto* resume=retry->findChild<QPushButton*>("resumeSolarScript");
+    require(resume,"the solar script has no resume action");
+    resume->click();
+    until([&]{return resume->isEnabled()&&retry->property("completed").toBool();});
+    const auto resumed=checkMovie(".gif",blocked.filePath("PlanetProcessing"));
+    const auto resumeJob=QFileInfo(resumed).dir().filePath("../../process.json");
+    QFile resumedRecord(resumeJob);
+    require(resumedRecord.open(QIODevice::ReadOnly),"missing resumed job record");
+    require(QJsonDocument::fromJson(resumedRecord.readAll()).object()["input"].toString()==savedInput,
+            "resume repeated completed work instead of using the saved sequence");
+    require(!QFileInfo::exists(checkpoint->folder)&&solarCaches().isEmpty(),"successful resume must remove its checkpoint cache");
+    retry->close();
+    solarSource->setPath(source,true);
+    checkSolarAdaptivePreview(host,dir);
 
     for(int i:{0,5,6,7})list->item(i)->setCheckState(Qt::Unchecked);
     until([&]{return !summary->text().contains("上色")&&!summary->text().contains("导出");});
@@ -1962,11 +2148,14 @@ static void checkSolarScript(Workspace& host,const QDir& dir,const QString& real
         "dragging the gradient midpoint did not update its relative position");
 }
 
+bool checkStudio(Workspace&,const QDir&,QString);
+bool checkWorkbenchLayout(Workspace&,const QDir&,QString);
 int main(int argc,char** argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     std::cout<<std::unitbuf;
     QApplication app(argc,argv);
     app.setApplicationVersion(PP_VERSION_STRING);
+    if(app.arguments().value(1).contains("layer")||app.arguments().value(1).contains("tray")||app.arguments().value(1).contains("layout")||app.arguments().value(1)=="--mixed-desktop"||app.arguments().contains("--appearance")||app.arguments().contains("--custom-icons"))app.setFont(displayFont(9));
     try{
         if(app.arguments().contains("--dark")){
             QPalette dark;
@@ -1984,6 +2173,10 @@ int main(int argc,char** argv) {
         QImage fixture(56,40,QImage::Format_RGB32);fixture.fill(QColor(90,40,20));require(fixture.save(a),"write image A");
         fixture.fill(QColor(45,112,96));require(fixture.save(b),"write image B");
         Workspace host(dir.filePath("settings.ini"));host.resultsDir=dir.filePath("results");
+        if(checkStudio(host,dir,app.arguments().value(1)))return 0;
+        if(checkWorkbenchLayout(host,dir,app.arguments().value(1)))return 0;
+        if(app.arguments().value(1)=="--appearance"){checkAppearance(host,dir);return 0;}
+        if(app.arguments().value(1)=="--custom-icons"){checkCustomIcons(host,dir);return 0;}
         if(app.arguments().value(1)=="--solar-script"){checkSolarScript(host,dir,app.arguments().value(2),app.arguments().value(3));return 0;}
         if(app.arguments().value(1)=="--library"){checkReleaseHelp(host,dir);checkLibrary(host);checkWorkspaceComfort(dir);return 0;}
         if(app.arguments().value(1)=="--p1-ui"){
@@ -2170,6 +2363,15 @@ int main(int argc,char** argv) {
             auto* chain=host.openTool(*findTool("process-container"),{{"steps",chainValues}});
             auto* chainToggle=chain->findChild<QPushButton*>("previewChain");
             chainToggle->click();size({8,10});
+            auto* enabled=preview->findChild<QCheckBox*>("jointEffectVisible");
+            enabled->click();size({16,20});
+            require(steps->count()==2&&chainToggle->isChecked()&&!enabled->isChecked(),"hidden step was removed");
+            enabled->click();size({8,10});
+            auto* effect=chain->findChild<QListWidget*>("containerList")->item(0);
+            effect->setCheckState(Qt::Unchecked);size({16,20});
+            effect->setCheckState(Qt::Checked);size({8,10});
+            auto* bypass=chain->findChild<QCheckBox*>("bypassEffects");
+            bypass->click();size({16,20});bypass->click();size({8,10});
             require(cropToggle->isChecked()&&chainToggle->isChecked(),"chain did not join live process");
             chainToggle->click();size({16,20});
             require(chain->isVisible()&&crop->isVisible(),"turning off the chain closed a window");

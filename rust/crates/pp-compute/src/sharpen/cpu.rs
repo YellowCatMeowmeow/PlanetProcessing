@@ -270,6 +270,41 @@ fn run_pixel(
             let factor = (min + (max - min) * t * t * (3. - 2. * t)) - 1.;
             a[i] + (factor * f64::from(a[i] - b[i])) as f32
         }),
+        Kernel::LayerBlend {
+            disk,
+            mode,
+            opacity,
+            invert,
+        } => {
+            let (sin, cos) = disk.map_or((0., 1.), |d| d.angle_rad.sin_cos());
+            fill(output, |i| {
+                let mask = disk.map_or(1., |d| {
+                    let site = i / channels;
+                    let x = (site % width) as f64 - d.cx;
+                    let y = (site / width) as f64 - d.cy;
+                    let u = (x * cos + y * sin) / d.rx;
+                    let v = (x * sin - y * cos) / d.ry;
+                    (0.5 + ((1. - (u * u + v * v).sqrt()) * d.rx.min(d.ry) - d.inset) / d.feather)
+                        .clamp(0., 1.) as f32
+                });
+                let weight = opacity * if *invert { 1. - mask } else { mask };
+                let lo = a[i].clamp(0., 1.);
+                let hi = b[i].clamp(0., 1.);
+                let mix = match mode {
+                    1 => 1. - (1. - lo) * (1. - hi),
+                    2 => lo * hi,
+                    3 if lo < 0.5 => 2. * lo * hi,
+                    3 => 1. - 2. * (1. - lo) * (1. - hi),
+                    4 => (1. - 2. * hi) * lo * lo + 2. * hi * lo,
+                    5 => a[i].max(b[i]),
+                    6 => a[i].min(b[i]),
+                    7 => a[i] + b[i],
+                    8 => (a[i] - b[i]).abs(),
+                    _ => b[i],
+                };
+                a[i] * (1. - weight) + mix * weight
+            });
+        }
         Kernel::Limb(disk) => {
             let (sin, cos) = disk.angle_rad.sin_cos();
             let minor = disk.rx.min(disk.ry);

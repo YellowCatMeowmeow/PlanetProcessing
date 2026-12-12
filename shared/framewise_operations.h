@@ -3,7 +3,7 @@
 
 inline bool supportsFramewiseProcessing(const QString& operation){
     static const QStringList operations{
-        "crop","debayer","panel-perspective","panel-canvas","panel-swap","panel-clone","panel-arithmetic",
+        "layer-recipe","crop","debayer","panel-perspective","panel-canvas","panel-swap","panel-clone","panel-arithmetic",
         "panel-dimensions","panel-levels","panel-resample","panel-spectrum","panel-notch","panel-kernel","panel-psf-apply",
         "menu-orient","menu-bin","menu-resize","menu-translate","menu-rotate","menu-gaussian","menu-median",
         "menu-impulse","menu-vancittert","menu-invert","menu-gamma","menu-rgb-gain","menu-saturation","menu-threshold",
@@ -19,7 +19,7 @@ inline bool supportsFramewiseProcessing(const QString& operation){
 
 inline bool supportsSolarDetailProcessing(const QString& operation){
     static const QStringList otherStagesOrProducts{
-        "crop","debayer","panel-perspective","panel-canvas","panel-swap","panel-arithmetic",
+        "layer-recipe","crop","debayer","panel-perspective","panel-canvas","panel-swap","panel-arithmetic",
         "panel-dimensions","panel-levels","panel-resample","panel-spectrum","menu-orient","menu-bin",
         "menu-resize","menu-translate","menu-rotate","menu-invert","menu-gamma","menu-rgb-gain",
         "menu-saturation","menu-threshold","rgbalign","rgb-shift","register","difference","lrgb","rgb-combine",

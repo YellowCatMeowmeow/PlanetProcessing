@@ -3,7 +3,7 @@
 
 void Workspace::locateByUtc(QMdiSubWindow* document){
     const QString path=document->property("asset").toString();
-    for(auto* window:area->subWindowList())if(window->property("utcLookupSource")==path){area->setActiveSubWindow(window);return;}
+    for(auto* window:workspaceWindows())if(window->property("utcLookupSource")==path){activateDocument(window);return;}
     auto* pane=new QWidget;auto* layout=new QVBoxLayout(pane);auto* form=new QFormLayout;layout->addLayout(form);
     auto* input=new QLineEdit(document->property("frameUtc").toString());input->setObjectName("lookupUtc");
     input->setPlaceholderText("2026-12-01T22:15:06.1234567Z");form->addRow("拍摄 UTC",input);

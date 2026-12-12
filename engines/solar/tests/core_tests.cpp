@@ -1,4 +1,5 @@
 #include "solar.hpp"
+#include "temporal_flat.hpp"
 #include <windows.h>
 #include <fstream>
 #include <iostream>
@@ -30,6 +31,64 @@ int main(int argc,char** argv){
     test("disk translation and scale",[&]{Transform motion;motion.a=motion.d=.94;motion.tx=17;motion.ty=-11;Image source=warp(ref,ref.w,ref.h,motion);auto t=diskTransform(source,ref,detectDisk(source),detectDisk(ref));require(mae(ref,warp(source,ref.w,ref.h,t))<.015,"alignment error");});
     test("FFT subpixel translation",[&]{Transform motion;motion.tx=5.25;motion.ty=-3.5;auto source=warp(ref,ref.w,ref.h,motion);auto s=phaseShift(ref,source);std::cout<<"phase "<<s.x<<' '<<s.y<<' '<<s.confidence<<'\n';require(std::abs(s.x-5.25)<.8&&std::abs(s.y+3.5)<.8&&s.confidence>.15,"phase shift inaccurate");});
     test("temporal filter retains smooth motion",[&]{std::vector<double> p(81);for(size_t i=0;i<p.size();++i)p[i]=i*.08+(i%2?1.5:-1.5);auto c=jitterCorrections(p,40,15);double before=0,after=0;for(size_t i=10;i+10<p.size();++i){before+=std::abs(p[i+1]-2*p[i]+p[i-1]);after+=std::abs(p[i+1]+c[i+1]-2*(p[i]+c[i])+p[i-1]+c[i-1]);}require(after<before*.25&&std::abs(c[40])<1e-8,"jitter filter failed");require(std::abs((p[65]+c[65]-p[15]-c[15])-4)<.4,"smooth drift lost");});
+    test("local temporal flat removes transparency without averaging a transient",[&]{
+        Image quiet(160,160);Disk disk{80,80,72,true};
+        for(int y=0;y<160;++y)for(int x=0;x<160;++x)if(std::hypot(x-80,y-80)<72)quiet.at(x,y)=.48f;
+        Image cloudy=quiet;
+        for(int y=0;y<160;++y)for(int x=0;x<160;++x)cloudy.at(x,y)*=float(.8+.18*std::sin((x-80)*.031));
+        for(int y=74;y<=78;++y)for(int x=48;x<=52;++x)cloudy.at(x,y)*=1.65f;
+        Settings s;s.flat.strength=1;s.flat.scale=.13;s.linear=true;
+        auto field=estimateFlat(cloudy,{&quiet,&quiet,&quiet,&cloudy},nullptr,disk,s.flat);
+        require(!field.review&&field.peak<=s.flat.limit&&field.neighbors==4,"unreliable flat");
+        cloudy.rgb.resize(3*cloudy.p.size());
+        for(size_t i=0;i<cloudy.p.size();++i)for(int c=0;c<3;++c)cloudy.rgb[3*i+c]=cloudy.p[i]*(1+c*.1f);
+        auto out=processLinear(cloudy,quiet,{},s,{},1,&field.gain);
+        double before=0,after=0;
+        for(int x=30;x<=130;++x){
+            before+=std::abs(cloudy.at(x,90)-.384);
+            after+=std::abs(out.at(x,90)-.384);
+        }
+        double ratio=out.at(50,76)/out.at(50,82);
+        std::cout<<"flat residual "<<before/101<<" -> "<<after/101<<" event ratio "<<ratio<<std::endl;
+        require(after<before*.5&&std::abs(ratio/1.65-1)<.05,"local variation or event peak");
+        require(out.at(0,0)==0&&out.at(8,80)==cloudy.at(8,80)&&std::abs(out.rgb[(76*160+50)*3+2]/out.at(50,76)-1.2)<1e-5,"limb or color changed");
+        auto custom=s.flat;custom.meter={.48,.44,.1,.1};custom.protect={.25,.42,.1,.1};
+        auto limited=estimateFlat(cloudy,{&quiet,&quiet,&quiet},nullptr,disk,custom);
+        require(limited.meterSamples>100&&limited.gain.at(50,76)==1,"protected event or quiet region");
+        custom.meter={.01,.01,.03,.03};
+        require(estimateFlat(cloudy,{&quiet,&quiet},nullptr,disk,custom).review,"meter off disk");
+        auto missing=estimateFlat(cloudy,{&quiet},nullptr,disk,s.flat);
+        require(missing.gain.empty()&&missing.review,"single neighbor accepted");
+        auto persistent=estimateFlat(cloudy,{&cloudy,&cloudy},nullptr,disk,s.flat);
+        require(persistent.peak<1.0001,"unstable at steady state");
+        s.flat.anchor=1;
+        auto anchored=estimateFlat(cloudy,{&cloudy,&cloudy},&quiet,disk,s.flat);
+        require(anchored.peak>1.1,"anchor failed to correct persistent gradient");
+        Image black(160,160);
+        require(estimateFlat(black,{&quiet,&quiet},nullptr,disk,s.flat).gain.empty(),"black frame amplified");
+    });
+    if(auto file=_wgetenv(L"PP_SOLAR_INJECTION"))test("measured solar proxy cloud and event injection",[&]{
+        auto original=thumbnail(readImage(file),192);
+        auto disk=detectDisk(original);require(disk.valid,"real solar disk");
+        Image cloudy=original;
+        for(int y=0;y<original.h;++y)for(int x=0;x<original.w;++x){
+            double k=.78-.15*std::sin((x-disk.x)*2/disk.r);
+            if(std::hypot(x-disk.x-.25*disk.r,y-disk.y)<4)k*=1.55;
+            cloudy.at(x,y)*=float(k);
+        }
+        Settings s;s.flat.strength=.8;s.flat.radius=3;s.linear=true;
+        auto field=estimateFlat(cloudy,{&original,&original,&original,&original},nullptr,disk,s.flat);
+        auto out=processLinear(cloudy,original,profile(original),s,{},1,&field.gain);
+        double after=0,before=0,count=0,event=0,samples=0;
+        for(int y=0;y<original.h;++y)for(int x=0;x<original.w;++x){
+            if(std::hypot(x-disk.x,y-disk.y)>.7*disk.r||original.at(x,y)<.02)continue;
+            const double ratio=out.at(x,y)/original.at(x,y)/.78;
+            if(std::hypot(x-disk.x-.25*disk.r,y-disk.y)<4){event+=ratio;++samples;continue;}
+            before+=std::abs(cloudy.at(x,y)/original.at(x,y)/.78-1);after+=std::abs(ratio-1);++count;
+        }
+        std::cout<<"injected real proxy error "<<before/count<<" -> "<<after/count<<" peak "<<event/samples<<" vs 1.55"<<std::endl;
+        require(after<before*.5&&std::abs(event/samples/1.55-1)<.05,"real injection exceeded tolerance");
+    });
     test("cloud gradient reduction",[&]{Image cloudy=ref;for(int y=0;y<ref.h;++y)for(int x=0;x<ref.w;++x)cloudy.at(x,y)*=float(.58+.42*x/(ref.w-1));auto corrected=correctCloud(cloudy,ref,profile(ref),1,.16);auto spread=[&](const Image& in){Image low=blur(in,18),base=blur(ref,18);double sum=0,sq=0,n=0;for(int y=0;y<ref.h;++y)for(int x=0;x<ref.w;++x)if(std::hypot(x-205,y-170)<85){double v=std::log(std::max(low.at(x,y),1e-6f)/std::max(base.at(x,y),1e-6f));sum+=v;sq+=v*v;++n;}return std::sqrt(sq/n-sum*sum/(n*n));};double before=spread(cloudy),after=spread(corrected);std::cout<<"cloud "<<before<<" -> "<<after<<'\n';require(after<before*.55,"cloud gradient not reduced");});
     test("16-bit TIFF unicode roundtrip",[&]{fs::path path=root/L"精度 测试.tif";writeGray16(path,ref);auto read=readImage(path);require(read.w==ref.w&&read.h==ref.h&&mae(read,ref)<1./65535,"16-bit precision lost");});
     test("48-bit TIFF and PNG roundtrip",[&]{Settings s;s.palette=Palette::Mono;s.sharpen=0;s.match=0;auto rgb=process(ref,ref,profile(ref),s,{},1);writeRGB(root/L"彩色16.tif",rgb,true);writeRGB(root/L"preview.png",rgb,false);auto read=readImage(root/L"彩色16.tif");require(read.w==ref.w&&std::abs(read.p[50000]-rgb.p[150000]/65535.)<2./65535,"RGB16 precision lost");require(readImage(root/L"preview.png").w==ref.w,"PNG read failed");});

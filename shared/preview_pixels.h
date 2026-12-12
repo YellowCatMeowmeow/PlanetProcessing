@@ -18,8 +18,8 @@ struct PreviewStf {
     }
 };
 
-inline QSize previewDimensions(QSize input,bool native) {
-    const auto size=sms::RasterSize{input.width(),input.height()}.fit(native?sms::RasterSize{}:sms::RasterSize{1400,1000});
+inline QSize previewDimensions(QSize input,bool native,int limit=0) {
+    const auto size=sms::RasterSize{input.width(),input.height()}.fit(native?sms::RasterSize{}:limit>0?sms::RasterSize{limit,limit}:sms::RasterSize{1400,1000});
     return {size.w,size.h};
 }
 

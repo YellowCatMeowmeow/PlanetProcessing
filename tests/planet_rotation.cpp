@@ -86,7 +86,11 @@ int main(int argc,char** argv){
               result("fits-stack.fits").p==result("stack.fits").p,"nonuniform FITS stack matches SER");
         const auto calibration=path("calibrations.json");
         run("derotation-calibrate",timed,calibration,geom+QStringList{"target","Jupiter","geometry-mode","manual"});
-        run("derotate-combine",timed,path("weighted.fits"),{"calibrations",calibration,"weights","1,2,0","limb-darkening",".85"});
+        run("derotate-combine",timed,path("weighted.fits"),{"calibrations",calibration,"weights","1,2,0","limb-darkening",".85","contribution","1",
+            "satellite-radius","4","satellite-x","67","satellite-y","48"});
+        auto counts=sms::readImage(path("weighted_count.fits").toStdWString());
+        auto dominant=sms::readImage(path("weighted_dominant.fits").toStdWString());
+        check(counts.at(48,48)==2&&dominant.at(48,48)==2&&counts.at(0,0)==0,"incorrect contribution map");
         const auto weighted=sms::readObservation(path("weighted.fits").toStdWString());
         check(weighted.ticks==original.timestamp(0)+8000000000ull,"Incorrect weighted FITS reference time");
         const auto cards=sms::readFitsHeaderCards(path("weighted.fits").toStdWString());

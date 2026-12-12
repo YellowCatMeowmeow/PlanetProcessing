@@ -120,4 +120,15 @@ GongReference fetchGong(const std::string& utc,const fs::path& cache,Progress pr
     if(result.disk.r<16||result.disk.r>std::min(result.image.w,result.image.h)*.51)throw std::runtime_error("GONG disk geometry is invalid");
     if(progress)progress(3,3,L"GONG 参考图已下载 · 时差 "+std::to_wstring(std::abs(*actual-*requested))+L" 秒");return result;
 }
+OrientationResult calibrateNorth(Settings& settings,const Image& image,const std::string& utc,const fs::path& cache,Progress progress){
+    const auto gong=fetchGong(utc,cache,progress);
+    const auto orientation=estimateSolarOrientation(image,detectDisk(image),gong.image,gong.disk);
+    settings.observationUtc=formatUtc(*parseUtc(utc));settings.gongUtc=gong.utc;settings.gongId=gong.id;settings.gongPath=utf8(gong.path.wstring());
+    if(orientation.accepted){
+        settings.northAngle=signedDegrees(orientation.angleDegrees+gong.rotation);
+        settings.solarMirror=settings.solarMirror||orientation.mirrored;
+        settings.northCalibrated=true;settings.showAxis=true;
+    }
+    return orientation;
+}
 }

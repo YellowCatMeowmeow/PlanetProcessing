@@ -7,7 +7,6 @@
 #include "catalog.h"
 
 struct Tool;
-QIcon glyph(const Tool&);
 QString drizzleSummary(const QString& result);
 QString stackFramesSummary(const QString& result,bool globallyRanked=false);
 inline const QString mimePin="application/x-planetprocessing-shortcut";

@@ -1,4 +1,4 @@
-add_library(solar_core src/image.cpp src/processing.cpp src/sequence.cpp src/video.cpp src/enhancement.cpp
+add_library(solar_core src/image.cpp src/processing.cpp src/temporal_flat.cpp src/sequence.cpp src/video.cpp src/enhancement.cpp
   src/playback.cpp src/solar_tools.cpp src/solar_orientation.cpp src/stacking.cpp src/gradient_json.cpp)
 target_include_directories(solar_core PUBLIC src)
 target_include_directories(solar_core PRIVATE ../../shared)

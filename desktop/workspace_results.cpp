@@ -1,13 +1,50 @@
 #include "workspace.h"
+#include "roi_matrix.h"
+#include "layer_stack.h"
 #include "workspace_state.h"
 #include "process_job.h"
 #include "workspace_support.h"
 #include "image_view.h"
+#include "preview_playback.h"
 #include "core.h"
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QtWidgets>
 
+namespace {
+class ExportedAnimation final : public QWidget {
+public:
+    explicit ExportedAnimation(const QString& path):player(this){
+        auto* layout=new QVBoxLayout(this);
+        auto* image=new ImageView;image->setObjectName("exportedAnimationPicture");
+        auto* status=new QLabel("正在打开动画…",this);status->setAlignment(Qt::AlignCenter);status->setWordWrap(true);
+        auto* pages=new QStackedWidget(this);pages->addWidget(status);pages->addWidget(image);layout->addWidget(pages,1);
+        layout->addWidget(player.controls());
+        auto* location=new QHBoxLayout;layout->addLayout(location);
+        auto* name=new QLabel(QFileInfo(path).fileName(),this);name->setTextFormat(Qt::PlainText);name->setToolTip(QDir::toNativeSeparators(path));
+        location->addWidget(name,1);
+        auto* open=new QPushButton("打开输出目录",this);location->addWidget(open);
+        connect(open,&QPushButton::clicked,this,[path]{QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));});
+        image->togglePlay=[this]{player.togglePlay();};
+        player.frameReady=[=](QImage frame,QSize original,int index,const QJsonObject&){
+            image->setFrame(std::move(frame),original);pages->setCurrentWidget(image);
+            image->setProperty("frameIndex",index);
+        };
+        player.failed=[=](const QString&){
+            status->setText("工作台无法播放此动画。可以打开输出目录，使用系统播放器查看。");pages->setCurrentWidget(status);
+        };
+        player.open(path,0,{},0,true);
+    }
+private:
+    PreviewPlayback player;
+};
+}
+
+QMdiSubWindow* Workspace::openAnimation(const QString& path){
+    auto* window=openSubWindow(new ExportedAnimation(path),QFileInfo(path).fileName(),{760,560});
+    window->setObjectName("exportedAnimation");window->setProperty("animationPath",path);
+    return window;
+}
 void Workspace::updateHistoryActions(){
     auto* doc=dynamic_cast<AssetWindow*>(lastAsset.data());
     renameImage->setEnabled(doc);
@@ -28,8 +65,10 @@ void Workspace::showRevision(QMdiSubWindow* target,int index){
     const auto next=doc->history.at(index);
     if(!QFileInfo::exists(next.path)){note("历史版本文件已移动或删除  "+next.path);return;}
     if(auto* frame=doc->findChild<QSpinBox*>("frameNumber"))doc->history[doc->revision].frame=frame->value();
-    doc->revision=index;doc->display(next.path,next.frame);doc->setWindowTitle(doc->property("assetAlias").isValid()?doc->property("assetAlias").toString():next.title);
-    area->setActiveSubWindow(doc);lastAsset=doc;syncAssets();
+    doc->setProperty("revisionId",doc->property("revisionId").toULongLong()+1);
+    doc->revision=index;doc->setProperty("asset",next.path);doc->setProperty("gesture",{});doc->setProperty("maskView",{});
+    Layers::install(doc,next.layers,next.layerId);doc->display(next.path,next.frame);doc->setWindowTitle(doc->property("assetAlias").isValid()?doc->property("assetAlias").toString():next.layers.isEmpty()?next.title:doc->property("originalName").toString());
+    activateDocument(doc);lastAsset=doc;syncAssets();
 }
 void Workspace::addResult(const Tool& tool,const QString& output,const QByteArray& bytes,
                           QMdiSubWindow* target,const QString& input,bool copy,bool openAnalysis){
@@ -40,7 +79,7 @@ void Workspace::addResult(const Tool& tool,const QString& output,const QByteArra
     auto present=[&](const QString& file){
         if(file.isEmpty()||!QFileInfo::exists(file))return;
         const auto path=QFileInfo(file).absoluteFilePath();
-        if(!replace){openAsset(path,false);return;}
+        if(!replace){openAsset(path,false);if(auto* result=assetWindow(path))result->setProperty("inputRecord",input);return;}
         const auto name=replace->property("originalName").toString();
         replace->history.resize(replace->revision+1);
         replace->history.push_back({path,name+" · "+tool.name});
@@ -48,6 +87,15 @@ void Workspace::addResult(const Tool& tool,const QString& output,const QByteArra
         replace=nullptr;
     };
     const auto paths=productPaths(tool,output,bytes);
+    if((tool.id=="animate"||tool.id=="solar-stream-movie")&&!paths.isEmpty()){
+        const QFileInfo media(paths.front());
+        const auto suffix=media.suffix().toLower();
+        if(suffix=="mp4"||suffix=="gif"){
+            const auto path=media.absoluteFilePath();
+            openAnimation(path);
+            return;
+        }
+    }
     for(const auto& path:paths)present(path);
     if(tool.engine==Engine::Stack&&tool.command=="stack"&&paths.size()>1)showStackResults(paths);
     if(tool.id=="analyze"&&openAnalysis)analysisPlot(QDir(output).filePath("analysis.json"));
@@ -142,6 +190,16 @@ void Workspace::showStackResults(const QStringList& paths){
     connect(table,&QTableWidget::itemSelectionChanged,pane,[=]{
         auto rows=selection();compare->setEnabled(rows.size()==2);
         cover->setEnabled(rows.size()==1&&!coverage[rows.first().row()].isEmpty());
+    });
+    auto* matrix=new QPushButton("多档局部对照");matrix->setObjectName("roiMatrixButton");actions->addWidget(matrix);
+    connect(matrix,&QPushButton::clicked,pane,[=,this]{
+        QStringList chosen,labels;
+        auto rows=selection();
+        for(int i=0;i<paths.size();++i)if(rows.size()<2||table->selectionModel()->isRowSelected(i)){
+            chosen<<paths[i];
+            labels<<QString("%1 · 每点 %2 / 全图 %3").arg(table->item(i,0)->text(),table->item(i,1)->text(),table->item(i,2)->text());
+        }
+        openSubWindow(makeRoiMatrix(*this,chosen,labels),"多档叠加 · 局部对照",{880,650});
     });
     connect(compare,&QPushButton::clicked,pane,[=,this]{auto rows=selection();if(rows.size()==2)compareStackResults(paths[rows[0].row()],paths[rows[1].row()]);});
     connect(cover,&QPushButton::clicked,pane,[=,this]{auto rows=selection();if(rows.size()==1&&!coverage[rows.first().row()].isEmpty())openAsset(coverage[rows.first().row()]);});

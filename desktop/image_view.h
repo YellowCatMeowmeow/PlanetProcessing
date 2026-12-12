@@ -1,5 +1,6 @@
 #pragma once
 #include <QImage>
+#include <QRegion>
 #include <QWidget>
 #include <QVariantMap>
 #include <functional>
@@ -19,6 +20,7 @@ public:
     void fit();
     QVariantMap viewState() const;
     void restoreView(const QVariantMap& state);
+    void setUncoveredRegion(QRegion r){uncovered=std::move(r);update();}
     void setLandmarks(QVector<QRect> boxes,bool compact=false);
     std::function<void(QPoint,Qt::MouseButton)> pointPicked;
     std::function<bool(QPoint)> beginPointDrag;
@@ -55,6 +57,7 @@ private:
     QRect region;
     QPoint regionStart;
     bool selecting=false;
+    QRegion uncovered;
     QVector<QRect> landmarks;
     bool compactLandmarks=false;
     QPointF pointOrigin;

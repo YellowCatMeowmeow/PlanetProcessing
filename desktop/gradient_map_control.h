@@ -16,6 +16,7 @@ signals:
     void valueChanged();
 private:
     class Ramp;
+    QString libraryPath;
     Ramp* ramp;
     QComboBox* presets;
     QDoubleSpinBox *position,*midpoint;

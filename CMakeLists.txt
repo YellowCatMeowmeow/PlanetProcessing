@@ -36,8 +36,8 @@ add_library(processing_records shared/quality_ranking.cpp shared/segment_plan.cp
 target_include_directories(processing_records PUBLIC shared)
 target_link_libraries(processing_records PUBLIC Qt6::Core)
 target_include_directories(capture_calibration PUBLIC engines/capture)
-add_executable(pp_image app/image_worker.cpp app/native_filters.cpp app/sequence_filters.cpp app/menu_processing.cpp app/panel_filters.cpp app/drift.cpp app/compat_processing.cpp app/planet_disk.cpp app/map_ephemeris.cpp app/image_statistics.cpp app/segment_recording.cpp app/frame_registration.cpp app/background_model.cpp)
-target_sources(pp_image PRIVATE app/imppg_recipe.cpp app/solar_transit.cpp app/observing_overlay.cpp app/preview_service.cpp)
+add_executable(pp_image app/image_worker.cpp app/lunar_mosaic.cpp app/native_filters.cpp app/sequence_filters.cpp app/menu_processing.cpp app/panel_filters.cpp app/drift.cpp app/compat_processing.cpp app/planet_disk.cpp app/map_ephemeris.cpp app/image_statistics.cpp app/segment_recording.cpp app/frame_registration.cpp app/background_model.cpp)
+target_sources(pp_image PRIVATE app/imppg_recipe.cpp app/solar_transit.cpp app/observing_overlay.cpp app/preview_service.cpp app/layer_compose.cpp)
 target_link_libraries(pp_image PRIVATE stack_core solar_core capture_calibration processing_records planet_lua observing_core Qt6::Gui)
 option(PP_RUST_SHARPEN "Use the Rust image processing backend in pp_image" ON)
 if(PP_RUST_SHARPEN)
@@ -67,14 +67,20 @@ if(PP_RUST_SHARPEN)
   target_link_libraries(pp_image PRIVATE
     "${pp_rust_library}" "${pp_windows_import}" ws2_32 bcrypt userenv ntdll dbghelp synchronization)
 endif()
-add_library(process_catalog STATIC desktop/catalog.cpp desktop/catalog_consolidation.cpp desktop/stack_modes.cpp desktop/script_workflow.cpp desktop/solar_programs.cpp)
+add_library(process_catalog STATIC desktop/catalog.cpp desktop/catalog_consolidation.cpp desktop/stack_modes.cpp desktop/script_workflow.cpp desktop/solar_programs.cpp desktop/layer_preset.cpp desktop/solar_layer_plan.cpp)
 target_include_directories(process_catalog PRIVATE shared)
 target_link_libraries(process_catalog PUBLIC Qt6::Core)
-set(desktop_sources desktop/workspace.cpp desktop/asset_window.cpp desktop/program_library.cpp desktop/process_window.cpp desktop/derotation_frames.cpp desktop/fits_header_dialog.cpp desktop/workspace_session.cpp desktop/workspace_results.cpp desktop/point_measurement.cpp desktop/process_drag.cpp desktop/asset_input.cpp desktop/appearance.cpp desktop/stack_script_panel.cpp desktop/job_progress.cpp desktop/processing_queue.cpp desktop/result_cache.cpp
+set(desktop_sources desktop/layers_dock.cpp desktop/layer_stack.cpp
+  desktop/image_tray_dock.cpp desktop/thumbnail_scheduler.cpp desktop/history_dock.cpp
+                    desktop/compare_view.cpp desktop/parameter_compare.cpp desktop/histogram_inspector_dock.cpp
+                    desktop/document_manager.cpp desktop/pane_registry.cpp desktop/dock_layout.cpp
+                    desktop/workspace_layout.cpp desktop/layout_gestures.cpp desktop/layout_presets.cpp
+                    desktop/workspace_paths.cpp desktop/appearance_dialog.cpp desktop/tool_icon_registry.cpp desktop/tool_icon_dialog.cpp
+                    desktop/workspace.cpp desktop/workbench_toolbar.cpp desktop/asset_window.cpp desktop/program_library.cpp desktop/process_window.cpp desktop/derotation_frames.cpp desktop/planet_fit.cpp desktop/fits_header_dialog.cpp desktop/workspace_session.cpp desktop/workspace_results.cpp desktop/roi_matrix.cpp desktop/personal_profile.cpp desktop/lunar_workbench.cpp desktop/point_measurement.cpp desktop/process_drag.cpp desktop/asset_input.cpp desktop/appearance.cpp desktop/stack_script_panel.cpp desktop/job_progress.cpp desktop/processing_queue.cpp desktop/result_cache.cpp
                     desktop/gradient_map_control.cpp desktop/gradient_map_control.h
-                    desktop/solar_script_panel.cpp desktop/solar_frame_list.cpp
+                    desktop/solar_script_panel.cpp desktop/solar_frame_list.cpp desktop/solar_review.cpp desktop/solar_timeline.cpp desktop/solar_regions.cpp desktop/solar_estimate.cpp desktop/solar_time.cpp desktop/solar_checkpoint.cpp
                     desktop/image_view.cpp desktop/parameter_control.cpp desktop/preview_client.cpp desktop/preview_window.cpp desktop/preview_playback.cpp app/image_statistics.cpp
-                    desktop/process_job.cpp desktop/containers.cpp desktop/ephemeris.cpp desktop/quality_review.cpp desktop/statistics_panel.cpp desktop/segment_table.cpp desktop/measurement_table.cpp desktop/utc_lookup.cpp
+                    desktop/process_job.cpp desktop/containers.cpp desktop/effect_controls.cpp desktop/ephemeris.cpp desktop/quality_review.cpp desktop/statistics_panel.cpp desktop/segment_table.cpp desktop/measurement_table.cpp desktop/utc_lookup.cpp
                     desktop/observing_panel.cpp desktop/solar_transit_review.cpp)
 qt_add_executable(PlanetProcessing WIN32 desktop/main.cpp ${desktop_sources})
 set_target_properties(PlanetProcessing PROPERTIES AUTOMOC ON)
@@ -96,11 +102,19 @@ if(BUILD_TESTING)
   add_test(NAME observing_disk_calibration COMMAND observing_suite disk "$<TARGET_FILE:pp_image>")
   set_tests_properties(observing_calculations observing_transit_pipeline observing_disk_calibration
     PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;OMP_NUM_THREADS=3" TIMEOUT 90)
-  add_executable(desktop_interactions tests/desktop_interactions.cpp ${desktop_sources})
+  add_executable(desktop_interactions tests/desktop_interactions.cpp tests/appearance_checks.cpp tests/layout_checks.cpp tests/studio_checks.cpp ${desktop_sources})
   set_target_properties(desktop_interactions PROPERTIES AUTOMOC ON)
   target_include_directories(desktop_interactions PRIVATE desktop app)
   target_compile_definitions(desktop_interactions PRIVATE PP_VERSION_STRING="${PP_VERSION_STRING}" PP_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   target_link_libraries(desktop_interactions PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Test processing_records process_catalog observing_core stack_core solar_core)
+  foreach(mode layers layer-targets layer-presets solar-layer-sequence astro-masks image-tray tray-cache tray-scheduling compare-inspector effect-switches screen-review toolbar variants review-tools timeline lunar-mosaic solar-flat document-registry dock-layout mixed-desktop layout-roundtrip)
+    string(REPLACE "-" "_" test_name "${mode}")
+    add_test(NAME desktop_${test_name} COMMAND desktop_interactions --${mode})
+    set_tests_properties(desktop_${test_name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5" TIMEOUT 100)
+  endforeach()
+  add_test(NAME desktop_appearance COMMAND desktop_interactions --appearance)
+  add_test(NAME desktop_custom_icons COMMAND desktop_interactions --custom-icons)
+  set_tests_properties(desktop_appearance desktop_custom_icons PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5" TIMEOUT 90)
   add_test(NAME desktop_drag_light COMMAND desktop_interactions)
   add_test(NAME desktop_program_library COMMAND desktop_interactions --library)
   set_tests_properties(desktop_program_library PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)

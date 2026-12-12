@@ -1,19 +1,23 @@
 #include "process_job.h"
+#include "solar_layer_plan.h"
 #include "processing_queue.h"
 #include "result_cache.h"
 #include "channel_names.h"
 #include "core.h"
 #include "framewise_operations.h"
+#include "solar_time.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QFile>
 #include <QHash>
+#include <QLockFile>
 #include <QSaveFile>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -148,6 +152,7 @@ AnalysisCache& analysisCache(){static AnalysisCache cache;return cache;}
 
 QString parameterProblem(const Tool& tool,const QVariantMap& params){
     if(tool.id=="script-solar-timelapse"){
+        auto plan=SolarLayerPlan::compile(params.value("layer-recipe").toMap());if(!plan.problem.isEmpty())return plan.problem;
         const auto stages=workflowStages({&tool,params});
         if(stages.isEmpty())return "请启用至少一个含处理参数的太阳序列步骤";
         for(const auto& stage:stages){
@@ -155,9 +160,9 @@ QString parameterProblem(const Tool& tool,const QVariantMap& params){
             if(!problem.isEmpty())return problem;
         }
     }
-    if(tool.id=="solar-north"&&params.value("north-mode")=="gong"&&
-        !QDateTime::fromString(params.value("gong-utc").toString(),Qt::ISODate).isValid())
-        return "请填写有效的 GONG 拍摄 UTC";
+    const auto utc=solarManualOverride(params.value("gong-utc").toString());
+    if(tool.id=="solar-north"&&params.value("north-mode")=="gong"&&!utc.isEmpty()&&!solarManualTime(utc).isValid())
+        return "请重新选择拍摄 UTC，或使用参考帧文件名的时间";
     if(tool.id=="script-derotation"&&(params.value("green").toString().isEmpty()!=params.value("blue").toString().isEmpty()))
         return "可选 RGB 合成需要同时指定 G、B 通道主图";
     const bool local=tool.engine==Engine::Script&&params.value("selection")=="对齐点局部择优";
@@ -174,16 +179,84 @@ QString parameterProblem(const Tool& tool,const QVariantMap& params){
         return "请至少选择一个"+f.label;
     return {};
 }
+QString resolveSolarNorthTime(const Tool& tool,const QString& source,QVariantMap& params){
+    if(tool.id!="solar-north"||params.value("north-mode")!="gong")return {};
+    auto time=solarManualTime(params.value("gong-utc").toString());
+    if(!time.isValid()){
+        const auto problem=parameterProblem(tool,params);if(!problem.isEmpty())return problem;
+        time=solarReferenceTime(source,params.value("reference",1).toInt(),params.value("north-timezone")=="utc").utc;
+        if(!time.isValid())return "无法从参考帧文件名读取拍摄时间。请换一个参考帧，或手动选择拍摄 UTC。";
+    }
+    params["gong-utc"]=solarUtcString(time);
+    return {};
+}
+namespace {
+bool savesBesideSource(const Tool& tool){
+    return tool.id=="script-solar-timelapse"||tool.id=="animate"||tool.id=="solar-north"||
+        tool.id=="solar-screen"||tool.id=="solar-photometry";
+}
+QString sourceResultRoot(const QString& source){
+    const QFileInfo material(source);
+    return QDir(material.isDir()?material.absoluteFilePath():material.absolutePath()).filePath("PlanetProcessing");
+}
+QVariantMap frameRecipeStep(const ProcessStep& step){
+    if(step.tool->id=="layer-recipe"){
+        const auto manifest=QJsonDocument::fromJson(step.values.value("manifest").toString().toUtf8()).toVariant();
+        return {{"kind","layers"},{"name",step.tool->name},{"manifest",manifest}};
+    }
+    const auto args=argumentsFor(*step.tool,"input","output",step.values);
+    QVariantMap values;
+    for(qsizetype i=3;i+1<args.size();i+=2)values[args[i]]=args[i+1];
+    return {{"id",step.tool->command},{"name",step.tool->name},{"values",values}};
+}
+void streamSolarMovie(QVector<WorkflowStage>& stages){
+    if(stages.isEmpty())return;
+    const auto& encoder=stages.back().process;
+    const auto format=encoder.values.value("format").toString();
+    if(encoder.tool->id!="animate"||encoder.values.value("passthrough")!="启用"||(format!="mp4"&&format!="gif"))return;
+    auto first=stages.cbegin();
+    while(first!=stages.cend()&&(first->process.tool->id=="solar-screen"||first->process.tool->id=="solar-photometry"))++first;
+    if(first==stages.cend()-1)return;
+    QVariantList before,after;
+    QVariantMap north;
+    for(auto it=first;it!=stages.cend()-1;++it){
+        const auto& step=it->process;
+        if(step.tool->id=="solar-north")north=step.values;
+        else if(step.tool->engine==Engine::Image)(north.isEmpty()?before:after)<<frameRecipeStep(step);
+        else return;
+    }
+    static const Tool tool{"solar-stream-movie","逐帧处理并导出延时动画","时间序列","",Input::Sequence,Engine::Image,"solar-stream-movie",{}};
+    auto params=encoder.values;
+    params["movie-recipe"]=QVariantMap{{"before",before},{"after",after},{"north",north},{"format",format},
+        {"fps",params.value("fps")},{"width",params.value("width")}};
+    stages.resize(first-stages.cbegin());
+    stages.push_back({{&tool,params}});
+}
+}
+QString processingResultRoot(const Tool& tool,const QString& source,const QString& fallback){
+    return savesBesideSource(tool)?sourceResultRoot(source):fallback;
+}
 QString prepareJob(const Tool& tool,const QString& input,const QVariantMap& params,bool copy,
                    const QString& root,QString& job,QString& output){
     if(!accepts(tool,input))return tool.name+" 无法处理此类型的素材";
     const auto problem=parameterProblem(tool,params);if(!problem.isEmpty())return problem;
     for(const auto& field:tool.fields)if(field.sequenceFile&&isSequence(params.value(field.key).toString())&&!isSequence(input))
         return field.label+"是录像或序列，请使用同类主素材";
-    const auto name=QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+tool.id+"-"+QUuid::createUuid().toString(QUuid::Id128).left(8);
+    const auto id=tool.id=="solar-stream-movie"?QString("animate"):tool.id;
+    const auto name=QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+id+"-"+QUuid::createUuid().toString(QUuid::Id128).left(8);
     job=QDir(root).absoluteFilePath(name);
-    if(!QDir().mkpath(job))return "无法创建结果目录";
+    if(!QDir().mkpath(job))return "无法创建结果目录，请检查目录是否可写："+QDir::toNativeSeparators(root);
     output=outputPath(tool,job,input,params,copy);
+    if(tool.id=="layer-recipe"){
+        QSaveFile file(QDir(job).filePath("layer-recipe.json"));
+        auto bytes=params.value("manifest").toString().toUtf8();
+        if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())return "无法写入图层配方";
+    }
+    if(tool.id=="solar-stream-movie"){
+        const auto bytes=QJsonDocument(QJsonObject::fromVariantMap(params.value("movie-recipe").toMap())).toJson(QJsonDocument::Compact);
+        QSaveFile file(QDir(job).filePath("solar-movie.json"));
+        if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())return "无法写入太阳动画处理参数";
+    }
     if(tool.id=="solar-screen"){
         const auto selected=solarFrameExclusionRecord(params,input);
         if(!selected.isEmpty()){
@@ -221,8 +294,14 @@ QStringList productPaths(const Tool& tool,const QString& output,const QByteArray
         if(tool.id=="solar-preview-sample")return {dir.filePath("preview.smslist")};
         if(tool.id=="solar-screen")return {dir.filePath("screened.smslist")};
         if(tool.id=="solar-photometry"||tool.id=="solar-north")return {dir.filePath("sequence.smslist")};
-        if(tool.id=="animate"&&QFileInfo(dir.filePath("sequence.smslist")).isFile())return {dir.filePath("sequence.smslist")};
+        if(tool.id=="animate"){
+            const auto exported=data["output"].toString();
+            const QDir result(exported.isEmpty()?output:exported);
+            for(const auto* name:{"timelapse.mp4","animation.gif","sequence.smslist"})
+                if(QFileInfo(result.filePath(name)).isFile())return {result.filePath(name)};
+        }
     }
+    if(tool.id=="solar-stream-movie")return {data["file"].toString()};
     if(tool.id=="animate" || tool.id=="as3")return {};
     return {output};
 }
@@ -269,6 +348,15 @@ ContainerRun::ContainerRun(QWidget* parent):QObject(parent){
         }
         if(paths.isEmpty() && (!last || !QFileInfo::exists(output))){nextTarget("此步骤没有生成可传给下一步的素材");return;}
         for(const auto& path:paths)if(path.isEmpty()||!QFileInfo::exists(path)){nextTarget("找不到处理结果");return;}
+        if(solarCheckpoint&&!last){
+            const auto next=paths.value(0);
+            const auto stamp=solarSequenceStamp(next);
+            if(paths.size()!=1||stamp.isEmpty()||!solarCacheChild(solarCheckpoint->folder,next)){
+                nextTarget("无法验证已完成步骤的中间序列");return;
+            }
+            solarCheckpoint->completed.append(QJsonObject{{"input",QDir(solarCheckpoint->folder).relativeFilePath(next)},{"stamp",stamp}});
+            if(!solarCheckpoint->save()){nextTarget("无法保存续跑记录，请检查缓存目录的剩余空间和写入权限");return;}
+        }
         if(last)products.push_back({output,reply});
         else for(const auto& path:paths)pending.push_back({path,stepIndex+1,{},tool.id=="extract-channel"?path:channelSource});
         continueBranches();
@@ -282,16 +370,134 @@ void ContainerRun::readProgress(bool end){
 ContainerRun::~ContainerRun(){
     process.blockSignals(true);
     if(process.state()!=QProcess::NotRunning){process.kill();process.waitForFinished();}
+    closeSolarCheckpoint(false);
 }
-void ContainerRun::start(QVector<JobTarget> inputs,QVector<ProcessStep> recipe,bool makeCopy,const QString& root,int referenceSampleLimit){
+void ContainerRun::start(QVector<JobTarget> inputs,QVector<ProcessStep> recipe,bool makeCopy,const QString& root,int referenceSampleLimit,bool preview,
+                         std::optional<SolarCheckpoint> resume){
     if(busy()||inputs.isEmpty()||recipe.isEmpty())return;
-    targets=std::move(inputs);steps.clear();
-    for(const auto& item:recipe)steps.append(workflowStages(item));
-    if(steps.isEmpty()){finished(0,1,false);return;}
+    recipeStages.clear();
+    for(const auto& item:recipe)recipeStages.append(workflowStages(item));
+    if(recipeStages.isEmpty()){finished(0,1,false);return;}
+    targets=std::move(inputs);
     copy=makeCopy;directory=root;referenceSamples=referenceSampleLimit;
-    targetIndex=0;stepIndex=0;errors=0;cancelled=false;input=channelSource=targets.front().path;
+    solarResults=!preview&&std::any_of(recipe.cbegin(),recipe.cend(),[](const ProcessStep& step){return savesBesideSource(*step.tool);});
+    solarScript=!preview&&recipe.size()==1&&recipe.front().tool->id=="script-solar-timelapse";
+    solarParameters=solarScript?recipe.front().values:QVariantMap{};
+    cleanupNotice.clear();
+    solarCheckpoint=solarScript?std::move(resume):std::nullopt;
+    targetIndex=0;errors=0;cancelled=false;
     if(display)display->start();
+    startTarget();
+}
+QString prepareSolarStages(QVector<WorkflowStage>& steps,const QString& input,bool stream,bool seeded){
+    for(int stepIndex=0;stepIndex<steps.size();++stepIndex){
+        auto& step=steps[stepIndex].process;
+        if(step.tool->id!="solar-north")continue;
+        if(seeded)step.values["manifest-reference"]=true;
+        if(step.values.value("north-mode")!="gong")continue;
+        const auto problem=resolveSolarNorthTime(*step.tool,input,step.values);
+        if(!problem.isEmpty())return problem;
+    }
+    if(stream)streamSolarMovie(steps);
+    return {};
+}
+QJsonArray solarPlanSignature(const QVector<WorkflowStage>& steps){
+    QJsonArray plan;
+    for(const auto& stage:steps){
+        QJsonObject params=QJsonObject::fromVariantMap(stage.process.values);
+        QJsonObject entry{{"tool",stage.process.tool->id},{"parameters",params}};
+        QJsonObject dependencies;
+        std::function<void(QJsonValue)> visit=[&](const QJsonValue& value){
+            if(value.isArray()){for(auto item:value.toArray())visit(item);return;}
+            if(!value.isObject())return;
+            auto map=value.toObject();
+            for(auto it=map.begin();it!=map.end();++it){
+                if(it.key()=="manifest"&&it->isString()){
+                    visit(QJsonDocument::fromJson(it->toString().toUtf8()).object());
+                }else if((it.key()=="path"||it.key()=="imagePath")&&it->isString()){
+                    QFileInfo file(it->toString());
+                    dependencies.insert(file.absoluteFilePath(),QJsonArray{file.size(),file.lastModified().toMSecsSinceEpoch()});
+                }else visit(it.value());
+            }
+        };
+        visit(params);
+        if(!dependencies.isEmpty())entry.insert("dependencies",dependencies);
+        plan.append(entry);
+    }
+    return plan;
+}
+void ContainerRun::startTarget(){
+    if(cancelled){finish(true);return;}
+    input=channelSource=targets[targetIndex].path;steps=recipeStages;
+    auto issue=prepareSolarStages(steps,input,solarScript,solarCheckpoint&&!solarCheckpoint->seed.isEmpty());
+    if(!issue.isEmpty()){nextTarget(issue);return;}
+    stepIndex=0;
+    if(solarScript&&!steps.isEmpty()){
+        const auto problem=startSolarCheckpoint();
+        if(!problem.isEmpty()){nextTarget(problem);return;}
+    }
     nextStep();
+}
+QString ContainerRun::startSolarCheckpoint(){
+    const auto sourceStamp=solarSequenceStamp(input);
+    if(sourceStamp.isEmpty())return "无法确认原始序列，请检查素材或清单中的文件";
+    const auto plan=solarPlanSignature(steps);
+    if(!solarCheckpoint){
+        if(!QDir().mkpath(directory))return "无法创建太阳流程缓存目录，请检查结果目录是否可写";
+        QTemporaryDir temporary(QDir(directory).filePath("solar-work-XXXXXX"));
+        if(!temporary.isValid())return "无法创建太阳流程缓存目录："+temporary.errorString();
+        const QDir cache(temporary.path());
+        const QJsonObject record{{"tool","script-solar-timelapse"},{"input",input},{"output",cache.filePath("result")}};
+        QSaveFile file(cache.filePath("process.json"));
+        const auto bytes=QJsonDocument(record).toJson(QJsonDocument::Compact);
+        if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())return "无法记录太阳流程缓存";
+        auto lock=std::make_unique<QLockFile>(cache.filePath("resume.lock"));
+        lock->setStaleLockTime(0);
+        if(!lock->tryLock())return "无法锁定太阳流程缓存";
+        SolarCheckpoint state{temporary.path(),QFileInfo(input).canonicalFilePath(),sourceStamp,{}, {},solarParameters,copy,false,plan,{}};
+        if(!state.save())return "无法保存太阳流程续跑记录";
+        temporary.setAutoRemove(false);
+        solarCheckpoint=std::move(state);solarLock=std::move(lock);
+        return {};
+    }
+    auto& state=*solarCheckpoint;
+    if(!solarCacheChild(directory,state.folder)||state.source.compare(QFileInfo(input).canonicalFilePath(),Qt::CaseInsensitive)!=0)
+        return "缓存与当前素材不匹配";
+    auto lock=std::make_unique<QLockFile>(QDir(state.folder).filePath("resume.lock"));
+    lock->setStaleLockTime(0);
+    if(!lock->tryLock())return "这个断点正在使用，请等待原任务结束";
+    if(!state.sourceStamp.isEmpty()&&state.sourceStamp!=sourceStamp)return "原始素材已更改，无法使用上次的中间结果";
+
+    if(!state.seed.isEmpty()){
+        if(!solarCacheChild(directory,state.seed)||solarSequenceStamp(state.seed).isEmpty())return "上次的中间序列缺少文件，无法继续";
+        input=state.seed;
+    }
+    stepIndex=state.reusablePrefix(plan,input);
+    progress(stepIndex?QString("复用 %1 个完整阶段，从第 %2 步开始。动画将从首帧编码。").arg(stepIndex).arg(stepIndex+1):
+        state.seed.isEmpty()?"没有可复用的完整阶段，使用保存的参数重新运行":"从已验证的线性序列开始");
+    state.parameters=solarParameters;state.createCopy=copy;
+    while(state.completed.size()>stepIndex)state.completed.removeLast();
+    state.plan=plan;state.sourceStamp=sourceStamp;
+    if(!state.save())return "无法更新续跑记录";
+    solarLock=std::move(lock);
+    return {};
+}
+void ContainerRun::closeSolarCheckpoint(bool success){
+    if(solarCheckpoint&&solarLock){
+        const auto folder=solarCheckpoint->folder;
+        if(success){solarCheckpoint->finished=true;solarCheckpoint->save();}
+        else markDiscardedResult(folder);
+        solarLock.reset();
+        if(success&&solarCacheChild(directory,folder)){
+            bool linked=false;
+            QDirIterator children(folder,QDir::Dirs|QDir::NoDotAndDotDot|QDir::Hidden|QDir::System,QDirIterator::Subdirectories);
+            while(!linked&&children.hasNext()){children.next();linked=children.fileInfo().isJunction()||children.fileInfo().isSymLink();}
+            const bool keep=linked||(retainCache&&retainCache(folder));
+            if(keep||!QDir(folder).removeRecursively())
+                cleanupNotice=(keep?"已保护仍被引用或包含链接的中间结果。":"暂时无法清理，请稍后在结果缓存管理中重试。")+QDir::toNativeSeparators(folder);
+        }
+    }
+    solarCheckpoint.reset();
 }
 void ContainerRun::nextStep(const QVariantMap& forwarded){
     if(cancelled){finish(true);return;}
@@ -300,9 +506,13 @@ void ContainerRun::nextStep(const QVariantMap& forwarded){
     if(step.tool->command=="stack")step.values["channel-source"]=channelSource;
     progressStream.clear();
     if(display)display->nextStep(QString("%1/%2 · %3").arg(stepIndex+1).arg(steps.size()).arg(step.tool->name));
-    progress(QString("%1 / %2  ·  %3  ·  第 %4 / %5 步  %6").arg(targetIndex+1).arg(targets.size())
+    const auto reused=solarCheckpoint&&stepIndex==0&&!solarCheckpoint->seedLabel.isEmpty()?"已接续 "+solarCheckpoint->seedLabel+" · ":QString();
+    progress(reused+QString("%1 / %2  ·  %3  ·  第 %4 / %5 步  %6").arg(targetIndex+1).arg(targets.size())
         .arg(QFileInfo(input).fileName()).arg(stepIndex+1).arg(steps.size()).arg(step.tool->name));
-    const auto error=prepareJob(*step.tool,input,step.values,copy,directory,jobDirectory,output);
+    const auto& source=targets[targetIndex].path;
+    if(solarScript&&stepIndex+1==steps.size())step.values["original-material"]=source;
+    const auto root=solarResults&&stepIndex+1==steps.size()?sourceResultRoot(source):solarCheckpoint?solarCheckpoint->folder:directory;
+    const auto error=prepareJob(*step.tool,input,step.values,copy,root,jobDirectory,output);
     if(!error.isEmpty()){nextTarget(error);return;}
     analysisKey.clear();
     if(steps[stepIndex].forwardReport=="ranking"){
@@ -319,6 +529,13 @@ void ContainerRun::nextStep(const QVariantMap& forwarded){
     }
     process.setWorkingDirectory(jobDirectory);
     auto args=argumentsFor(*step.tool,input,output,step.values);
+    if(step.tool->id=="layer-recipe"){
+        int pos=args.indexOf("manifest",3);
+        if(pos>=3&&pos+1<args.size()){
+            args[pos]="manifest-file";args[pos+1]=QDir(jobDirectory).filePath("layer-recipe.json");
+        }
+    }
+    if(step.tool->id=="solar-stream-movie")args<<"recipe"<<QDir(jobDirectory).filePath("solar-movie.json");
     if(referenceSamples>=0&&stepIndex+1==steps.size()){
         args[0]="reference-preview";
         if(referenceSamples>0)args<<"--reference-samples"<<QString::number(referenceSamples);
@@ -336,6 +553,38 @@ void ContainerRun::continueBranches(){
         const auto branch=pending.takeFirst();input=branch.path;channelSource=branch.channelSource;
         stepIndex=branch.step;nextStep(branch.forwarded);return;
     }
+    if(solarCheckpoint&&products.size()==1){
+        const auto& job=products.front();
+        const auto path=productPaths(*steps.back().process.tool,job.output,job.reply).value(0);
+        if(!path.isEmpty()){
+            auto& checkpoint=*solarCheckpoint;
+            const QDir result=QFileInfo(path).absoluteDir();
+            QJsonObject record{{"format","PlanetProcessing solar result"},{"version",1},{"application",PP_VERSION_STRING},
+                {"source",result.relativeFilePath(checkpoint.source)},{"stamp",checkpoint.sourceStamp},
+                {"parameters",QJsonObject::fromVariantMap(checkpoint.parameters)},{"plan",checkpoint.plan}};
+            QJsonArray review;
+            for(int i=0;i<checkpoint.completed.size()&&i<steps.size();++i){
+                if(steps[i].process.tool->id!="solar-photometry")continue;
+                const auto source=QDir(checkpoint.folder).filePath(checkpoint.completed[i].toObject()["input"].toString());
+                QFile manifest(QFileInfo(source).dir().filePath("manifest.json"));
+                if(!manifest.open(QIODevice::ReadOnly))continue;
+                auto frames=QJsonDocument::fromJson(manifest.readAll()).object()["frames"].toArray();
+                for(int j=0;j<frames.size();++j){
+                    auto frame=frames[j].toObject();
+                    frame.remove("source");frame.remove("file");
+                    if(frame["flat_review"].toBool())review.append(frame.value("original").toInt(j+1));
+                    frames[j]=frame;
+                }
+                record["linear"]=frames;
+            }
+            record["review"]=review;
+            QSaveFile journal(result.filePath(QFileInfo(path).completeBaseName()+".solar.json"));
+            auto bytes=QJsonDocument(record).toJson(QJsonDocument::Compact);
+            if(!journal.open(QIODevice::WriteOnly)||journal.write(bytes)!=bytes.size()||!journal.commit())
+                cleanupNotice="成片已生成，但未能保存太阳流程记录。";
+            else if(!review.isEmpty())cleanupNotice=QString("局部平场有 %1 帧建议复核，详见成片旁的 .solar.json。").arg(review.size());
+        }
+    }
     // Publish together after every branch succeeds. In-place mode gives the
     // first result to the target document and exposes the others as copies.
     for(int i=0;i<products.size();++i)
@@ -345,17 +594,20 @@ void ContainerRun::continueBranches(){
 void ContainerRun::nextTarget(const QString& failure){
     pending.clear();products.clear();
     if(cancelled){finish(true);return;}
+    const auto cache=solarCheckpoint?solarCheckpoint->folder:QString();
+    closeSolarCheckpoint(failure.isEmpty());
     if(!failure.isEmpty()){
         if(display)display->failStep();
         ++errors;progress(QString("%1 · 第 %2 步 %3 失败：%4").arg(QFileInfo(targets[targetIndex].path).fileName())
-            .arg(stepIndex+1).arg(steps[stepIndex].process.tool->name,failure));
+            .arg(stepIndex+1).arg(steps[stepIndex].process.tool->name,failure)+(cache.isEmpty()?QString():"\n中间缓存已保留在 "+QDir::toNativeSeparators(cache)));
     }
     if(++targetIndex==targets.size()){finish(false);return;}
-    input=channelSource=targets[targetIndex].path;stepIndex=0;QTimer::singleShot(0,this,[this]{nextStep();});
+    QTimer::singleShot(0,this,[this]{startTarget();});
 }
 void ContainerRun::finish(bool stopped){
     if(display)display->finish(!stopped&&!errors,stopped);
-    pending.clear();products.clear();targets.clear();steps.clear();finished(targetIndex-errors,errors,stopped);
+    closeSolarCheckpoint(false);
+    pending.clear();products.clear();targets.clear();steps.clear();recipeStages.clear();finished(targetIndex-errors,errors,stopped);
 }
 void ContainerRun::cancel(){
     if(!busy())return;

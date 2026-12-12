@@ -11,7 +11,7 @@ struct DecodedVideo {
     double fps=0;
     ~DecodedVideo();
 };
-std::unique_ptr<DecodedVideo> decodeVideo(const fs::path&,std::atomic<bool>* cancel);
+std::unique_ptr<DecodedVideo> decodeVideo(const fs::path&,std::atomic<bool>* cancel,bool displayOnly=false);
 void openWithApplication(const fs::path& executable,const fs::path& image);
 uint32_t launchDeTeCt(const fs::path& executable,const fs::path& recording);
 }

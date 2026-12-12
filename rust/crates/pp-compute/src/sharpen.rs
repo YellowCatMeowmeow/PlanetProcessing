@@ -145,7 +145,17 @@ pub enum Filter<'a> {
     Wiener(Wiener),
     Unsharp(Unsharp),
     Spatial(SpatialFilter),
-    Protect { enhanced: &'a [f32], limb: Limb },
+    Blend {
+        enhanced: &'a [f32],
+        disk: Option<Limb>,
+        mode: u32,
+        opacity: f32,
+        invert: bool,
+    },
+    Protect {
+        enhanced: &'a [f32],
+        limb: Limb,
+    },
 }
 
 #[derive(Debug)]
@@ -244,6 +254,9 @@ impl Compute {
 pub(crate) fn auto_gpu(shape: Shape, filter: Filter<'_>) -> bool {
     let threshold = match filter {
         Filter::Wiener(_) => 3072 * 3072,
+        // Two uploads plus readback erase the gain of a single blend near 2K.
+        Filter::Blend { disk: None, .. } => return false,
+        Filter::Blend { .. } => 3072 * 3072,
         Filter::RichardsonLucy(p) if p.iterations >= 10 => 256 * 256,
         _ => 512 * 512,
     };
@@ -286,6 +299,12 @@ struct Tap {
 
 #[derive(Clone)]
 enum Kernel {
+    LayerBlend {
+        disk: Option<Limb>,
+        mode: u32,
+        opacity: f32,
+        invert: bool,
+    },
     Luminance,
     RestoreColor {
         rl: bool,
@@ -524,6 +543,34 @@ impl<'a> Program<'a> {
                 SECOND
             }
             Filter::Spatial(settings) => p.spatial(settings)?,
+            Filter::Blend {
+                enhanced,
+                disk,
+                mode,
+                opacity,
+                invert,
+            } => {
+                if enhanced.len() != shape.samples()
+                    || mode > 8
+                    || !(0.0..=1.0).contains(&opacity)
+                    || disk.is_some_and(|d| !d.valid())
+                {
+                    return Err(INVALID);
+                }
+                p.extra = Some(enhanced);
+                p.pixel(
+                    [ORIGINAL, LIGHT, ORIGINAL],
+                    RESULT,
+                    shape.channels,
+                    Kernel::LayerBlend {
+                        disk,
+                        mode,
+                        opacity,
+                        invert,
+                    },
+                );
+                RESULT
+            }
             Filter::Protect { enhanced, limb } => {
                 if !limb.valid() || enhanced.len() != shape.samples() {
                     return Err(INVALID);

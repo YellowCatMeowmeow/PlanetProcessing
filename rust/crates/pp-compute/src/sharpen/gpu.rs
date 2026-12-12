@@ -640,6 +640,26 @@ fn pixel_parameters(shape: Shape, pass: &Pass, sigma: f64, groups: u32) -> Vec<u
             p[9] = f(*gain);
             21
         }
+        Kernel::LayerBlend {
+            disk,
+            mode,
+            opacity,
+            invert,
+        } => {
+            p[5] = *mode;
+            p[6] = u32::from(*invert) + 2 * u32::from(disk.is_some());
+            p.push(opacity.to_bits());
+            if let Some(d) = disk {
+                let (sin, cos) = d.angle_rad.sin_cos();
+                for (slot, value) in p[8..16]
+                    .iter_mut()
+                    .zip([d.cx, d.cy, d.rx, d.ry, sin, cos, d.inset, d.feather])
+                {
+                    *slot = f(value);
+                }
+            }
+            22
+        }
         Kernel::Limb(disk) => {
             let (sin, cos) = disk.angle_rad.sin_cos();
             for (slot, value) in p[8..].iter_mut().zip([

@@ -1,4 +1,6 @@
 #include "preview_service.h"
+#include "solar_sequence_list.h"
+#include "layer_compose.h"
 #include "preview_pixels.h"
 #include "sequence.h"
 #include "image_statistics.h"
@@ -8,6 +10,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
+#include <QCache>
 #include <QJsonDocument>
 #include <QSet>
 #include <QStringList>
@@ -28,6 +31,13 @@ std::vector<PreviewStep> parsePreviewSteps(const QJsonArray& array) {
     steps.reserve(array.size());
     for(const auto& item:array){
         const auto object=item.toObject();
+        if(object["kind"]=="layers"){
+            const auto manifest=object["manifest"].toObject();
+            if(manifest.isEmpty())throw std::runtime_error("图层节点缺少清单");
+            steps.push_back({"layer-recipe",object["name"].toString("图层配方"),
+                {{"manifest",QString::fromUtf8(QJsonDocument(manifest).toJson(QJsonDocument::Compact))}}});
+            continue;
+        }
         const auto id=object["id"].toString(),name=object["name"].toString(id);
         if(id.isEmpty())throw std::runtime_error("A preview step must specify an id");
         const auto values=object["values"].toObject();
@@ -132,40 +142,36 @@ struct SourceReference {
     uint32_t frame;
     QByteArray key,recordingKey;
     std::shared_ptr<sms::SerReader> reader;
-    bool rawImageSequence=false;
+    qint64 frames=1;
+    bool demosaicImage=false;
 };
 
 struct SourceFrame {
     PreviewState state;
     qint64 frames=1;
-    int sourceChannels=0;
+    int sourceChannels=0,sourceBits=0;
     bool hasFrameUtc=false;
 };
 
-SourceFrame decode(SourceReference& source) {
+SourceFrame decode(const SourceReference& source) {
     SourceFrame result;
-    if(!source.reader&&!source.imagePath.isEmpty()){
-        result.state.image=sms::readImage(source.imagePath.toStdWString(),&result.state.observation);
+    if(!source.imagePath.isEmpty()){
+        const auto path=source.imagePath.toStdWString();
+        auto& image=result.state.image;
+        image=sms::readImage(path,&result.state.observation);
+        result.frames=source.frames;result.sourceChannels=image.c;
+        if(source.demosaicImage&&image.c==1&&sms::isFitsPath(path)){
+            const int color=sms::inspectFits(path).bayer;
+            if(sms::isMosaicColor(color))image=sms::demosaic(image,color);
+        }
     }else{
         auto& reader=*source.reader;
-        result.frames=reader.info.frames;
+        result.frames=reader.info.frames;result.sourceBits=reader.info.bits;
         result.sourceChannels=reader.info.channels();
         result.hasFrameUtc=reader.info.hasTimestamps;
-        if(!source.imagePath.isEmpty()){
-            auto& image=result.state.image;
-            if(source.rawImageSequence){
-                image=sms::readImage(source.imagePath.toStdWString(),&result.state.observation);
-                if(image.w!=reader.info.w||image.h!=reader.info.h||image.c!=reader.info.channels())
-                    throw std::runtime_error("序列中此帧的尺寸或通道数与首帧不一致");
-            }else{
-                image=reader.frame(source.frame);
-                result.state.observation=sms::readObservation(source.imagePath.toStdWString());
-            }
-        }else{
-            result.state.image=reader.frame(source.frame);
-            if(result.hasFrameUtc)
-                result.state.observation=sms::referenceObservation({},reader.timestamp(source.frame),"SER UTC");
-        }
+        result.state.image=reader.frame(source.frame);
+        if(result.hasFrameUtc)
+            result.state.observation=sms::referenceObservation({},reader.timestamp(source.frame),"SER UTC");
     }
     if(!result.sourceChannels)result.sourceChannels=result.state.image.c;
     checkPreviewCancellation();
@@ -219,7 +225,7 @@ QByteArray stepKey(const QByteArray& previous,const PreviewStep& step,const QStr
     if(previous.isEmpty())return {};
     // These steps can depend on files named inside reports, scripts or
     // recipes. Do not reuse their output (or any downstream snapshot).
-    if(step.id=="wj-macro"||step.id=="registax-original"||step.id.startsWith("drift-")||
+    if(step.id=="layer-recipe"||step.id=="wj-macro"||step.id=="registax-original"||step.id.startsWith("drift-")||
        step.id=="wj-measurement-time"||
        (step.id=="imppg-original"&&step.values.value("preset").endsWith(".lua",Qt::CaseInsensitive)))return {};
     static const QSet<QString> fileArguments{"preset","rwv","rsf","reference","red","green","blue","luma",
@@ -260,16 +266,20 @@ QJsonObject readout(const sms::Image& image,const QJsonObject& request) {
     const int right=int(std::min<qint64>(image.w-1,qint64(x)+radius));
     const int bottom=int(std::min<qint64>(image.h-1,qint64(y)+radius));
     const qint64 count=qint64(right-left+1)*(bottom-top+1);
-    std::array<double,3> sums{};
+    double sumSquares=0;std::array<double,3> sums{};
     for(int row=top;row<=bottom;++row){
         checkPreviewCancellation();
-        for(int col=left;col<=right;++col)
+        for(int col=left;col<=right;++col){
+            const double y=image.c==1?image.at(col,row):.2126*image.at(col,row,0)+.7152*image.at(col,row,1)+.0722*image.at(col,row,2);
+            sumSquares+=y*y;
             for(int channel=0;channel<image.c;++channel)sums[channel]+=image.at(col,row,channel);
+        }
     }
     const double r=sums[0]/count,g=image.c==1?r:sums[1]/count,b=image.c==1?r:sums[2]/count;
     const double l=image.c==1?r:.2126*r+.7152*g+.0722*b;
     const auto adu=[](double value){return int(std::lround(std::clamp(value,0.,1.)*65535));};
-    return {{"x",x},{"y",y},{"radius",radius},{"samples",count},{"channels",image.c},
+    const double variance=sumSquares/count-l*l;
+    return {{"snr",count>1&&variance>1e-16?QJsonValue(l/std::sqrt(variance)):QJsonValue()},{"x",x},{"y",y},{"radius",radius},{"samples",count},{"channels",image.c},
             {"region",coordinates({left,top,right-left+1,bottom-top+1})},
             {"linear",QJsonObject{{"r",r},{"g",g},{"b",b},{"l",l}}},
             {"adu16",QJsonObject{{"r",adu(r)},{"g",adu(g)},{"b",adu(b)},{"l",adu(l)}}}};
@@ -279,36 +289,49 @@ class PreviewSession {
     using State=std::shared_ptr<const PreviewState>;
     struct ReaderEntry {
         QByteArray key;
-        QString firstImage;
-        QJsonArray firstStamp;
         std::shared_ptr<sms::SerReader> reader;
+    };
+    struct ImageSequence {
+        QByteArray key;
+        std::vector<sms::fs::path> paths;
     };
     ImageCache<SourceFrame> sources{3,1024*mib};
     ImageCache<PreviewState> stages{12,512*mib};
+    // Display-only results, including the encoded bitmap. Keep small thumbnails
+    // usable when their much larger, linear source frames leave the float LRU.
+    QCache<QByteArray,QJsonObject> displays{32*mib};
     std::list<ReaderEntry> readers;
+    std::list<ImageSequence> imageSequences;
     PreviewStepRunner applyStep;
 
-    ReaderEntry readerFor(const SourceReference& source,bool imageSequence){
+    ReaderEntry readerFor(const SourceReference& source){
         const auto it=std::find_if(readers.begin(),readers.end(),[&](const auto& entry){return entry.key==source.recordingKey;});
         if(it!=readers.end()){
-            if(!imageSequence||it->firstStamp==fileStamp(it->firstImage)){
-                readers.splice(readers.begin(),readers,it);
-                return readers.front();
-            }
-            readers.erase(it);
+            readers.splice(readers.begin(),readers,it);
+            return readers.front();
         }
         auto reader=std::make_shared<sms::SerReader>(source.path.toStdWString(),previewCancelFlag,sms::SequenceMetadata::Preview);
-        const auto first=imageSequence?QString::fromStdWString(reader->imagePath(0).wstring()):QString();
-        ReaderEntry entry{source.recordingKey,first,first.isEmpty()?QJsonArray{}:fileStamp(first),std::move(reader)};
-        // Native readers keep Windows handles on the input. Retain only image indexes
-        // and readers for FFmpeg's private decoded files across requests.
-        if(!imageSequence&&entry.reader->info.format!="FFmpeg video")return entry;
+        ReaderEntry entry{source.recordingKey,std::move(reader)};
+        // Native readers keep Windows handles on the input. Cache only FFmpeg's private decoded files.
+        if(entry.reader->info.format!="FFmpeg video")return entry;
         if(readers.size()==2)readers.pop_back();
         readers.push_front(entry);
         return entry;
     }
+    const std::vector<sms::fs::path>& imagePaths(const QString& path,const QJsonArray& stamp,bool solarOrder){
+        const auto key=hash({},QJsonDocument(QJsonArray{stamp,solarOrder}).toJson(QJsonDocument::Compact));
+        const auto it=std::find_if(imageSequences.begin(),imageSequences.end(),[&](const auto& entry){return entry.key==key;});
+        if(it!=imageSequences.end())imageSequences.splice(imageSequences.begin(),imageSequences,it);
+        else{
+            auto paths=solarOrder?solar::sequenceImagePaths(path.toStdWString()):sms::imageSequencePaths(path.toStdWString());
+            if(imageSequences.size()==2)imageSequences.pop_back();
+            imageSequences.push_front({key,std::move(paths)});
+        }
+        return imageSequences.front().paths;
+    }
 
-    SourceReference sourceReference(const QJsonObject& request){
+    SourceReference sourceReference(QJsonObject request){
+        if(request.contains("manifest")&&!request.contains("path"))request["path"]=layerSource(request["manifest"].toObject());
         const auto path=pathField(request);
         const QFileInfo file(path);
         if(!file.exists())throw std::runtime_error("Cannot find preview source");
@@ -319,17 +342,17 @@ class PreviewSession {
         if(file.isFile()&&sms::isImagePath(path.toStdWString())){
             if(frame!=0)throw std::runtime_error("Still images only have frame 0");
             result.imagePath=path;
+        }else if(file.isDir()||file.suffix().compare("smslist",Qt::CaseInsensitive)==0){
+            const bool solarOrder=request["solar_sequence"].toBool();
+            const auto& paths=imagePaths(path,rootStamp,solarOrder&&file.isDir());
+            if(frame>=paths.size())throw std::runtime_error("帧号超出素材范围");
+            result.frames=qint64(paths.size());
+            result.imagePath=QString::fromStdWString(paths[frame].wstring());
+            result.demosaicImage=!solarOrder&&!request["raw_sequence"].toBool();
+            stamp.append(fileStamp(result.imagePath));
+            stamp.append(result.demosaicImage);
         }else{
             result.recordingKey=hash({},QJsonDocument(rootStamp).toJson(QJsonDocument::Compact));
-            if(file.isDir()||file.suffix().compare("smslist",Qt::CaseInsensitive)==0){
-                const auto entry=readerFor(result,true);
-                result.reader=entry.reader;
-                result.rawImageSequence=request["raw_sequence"].toBool()&&sms::isMosaicColor(result.reader->info.color);
-                result.imagePath=QString::fromStdWString(result.reader->imagePath(frame).wstring());
-                stamp.append(entry.firstStamp);
-                if(result.imagePath!=entry.firstImage)stamp.append(fileStamp(result.imagePath));
-                if(result.rawImageSequence)stamp.append(true);
-            }
         }
         result.key=hash({},QJsonDocument(stamp).toJson(QJsonDocument::Compact));
         return result;
@@ -339,7 +362,7 @@ class PreviewSession {
         auto value=sources.find(source.key);
         hit=bool(value);
         if(!value){
-            if(!source.reader&&!source.recordingKey.isEmpty())source.reader=readerFor(source,false).reader;
+            if(!source.recordingKey.isEmpty())source.reader=readerFor(source).reader;
             value=std::make_shared<SourceFrame>(decode(source));
             source.reader.reset();
             sources.insert(source.key,value,value->state.image);
@@ -377,6 +400,12 @@ class PreviewSession {
 public:
     explicit PreviewSession(PreviewStepRunner runner):applyStep(runner){}
 
+    LayerCache layerCache(QByteArray key){
+        LayerCache c;c.key=key;
+        c.get=[this](const QByteArray& key){return stages.find(key);};
+        c.put=[this](const QByteArray& key,State value){stages.insert(key,value,value->image);};
+        return c;
+    }
     QJsonObject inspect(const QJsonObject& request) {
         auto source=sourceReference(request);
         const auto kind=request["kind"].toString();
@@ -392,7 +421,24 @@ public:
         if(kind!="pixel")throw std::runtime_error("Inspect kind must be pixel or fits-header");
         bool hit=false;
         const auto input=load(source,hit);
-        auto result=readout(input->state.image,request);
+        QJsonObject result;
+        if(request.contains("manifest")&&request["scope"]!="base"){
+            auto m=request["manifest"].toObject();m.remove("checker");m.remove("maskView");
+            if(request["scope"]=="current"){
+                QJsonArray selected;
+                for(auto layer:m["layers"].toArray()){
+                    auto item=layer.toObject();item["visible"]=true;selected.append(item);
+                    if(item["id"]==request["layerId"]){
+                        if(item["kind"]=="pixel")selected=QJsonArray{item};
+                        break;
+                    }
+                }
+                if(selected.isEmpty()||selected.last().toObject()["id"]!=request["layerId"])throw std::runtime_error("无法找到所选图层");
+                m["layers"]=selected;
+            }
+            auto cache=layerCache(source.key);
+            result=readout(composeLayers(m,input->state,applyStep,cache,source.frame).image,request);
+        }else result=readout(input->state.image,request);
         result.insert("frame",qint64(source.frame));
         result.insert("source_cache_hit",hit);
         return result;
@@ -402,21 +448,61 @@ public:
         const auto stepArray=request["steps"];
         if(!stepArray.isUndefined()&&!stepArray.isArray())throw std::runtime_error("Steps must be an array");
         if(stepArray.toArray().size()>256)throw std::runtime_error("Preview supports up to 256 steps");
-        const auto steps=parsePreviewSteps(stepArray.toArray());
+        auto steps=parsePreviewSteps(stepArray.toArray());
         const bool regionRequested=request.contains("roi");
         const auto roi=regionRequested?readRegion(request["roi"]):sms::Rect{};
         const int padding=request.contains("padding")?
             int(integer(request["padding"],"padding",0,std::numeric_limits<int>::max())):64;
         const auto autoStf=request["stf_auto"];
         if(!autoStf.isUndefined()&&!autoStf.isBool())throw std::runtime_error("stf_auto must be a boolean");
+        const int maxSize=request.contains("max_size")?int(integer(request["max_size"],"max_size",1,INT_MAX)):0;
         const auto native=request["native"];
         if(!native.isUndefined()&&!native.isBool())throw std::runtime_error("Native must be a boolean");
+        const auto manual=autoStf.toBool()?PreviewStf{}:displayTransfer(request);
         auto source=sourceReference(request);
         bool hit=false;
+        const bool cacheDisplay=!request["statistics"].toBool()&&!request.contains("manifest")&&request["op"]=="preview";
+        const QJsonArray settings{native.toBool(),maxSize,autoStf.toBool(),manual.shadows,manual.midtones,manual.highlights,
+                                  regionRequested?coordinates(roi):QJsonArray{},padding};
+        auto displayKey=[&](const QByteArray& prefix){
+            return hash(prefix,QJsonDocument(settings).toJson(QJsonDocument::Compact));
+        };
+        QByteArray rendered;
+        if(cacheDisplay&&steps.empty()){
+            rendered=displayKey(source.key);
+            if(auto* cached=displays.object(rendered)){
+                auto result=*cached;
+                result["source_cache_hit"]=bool(sources.find(source.key));
+                result["display_cache_hit"]=true;
+                return result;
+            }
+        }
         const auto input=load(source,hit);
         State state(input,&input->state);
         const auto context=source.imagePath.isEmpty()?source.path:source.imagePath;
         QByteArray prefix=source.key;
+        for(auto& step:steps)if(step.id=="layer-recipe"){
+            step.values["layer-frame"]=QString::number(source.frame);
+            if(source.path.endsWith(".smslist",Qt::CaseInsensitive)){
+                const auto hints=pp::SolarSequenceHints::read(source.path.toStdWString());
+                if(hints.originals.size()==input->frames)
+                    step.values["original-frame"]=QString::number(hints.originals[source.frame]-1);
+            }
+            if(needsLayerGeometry(step.values.value("manifest"))){
+                auto guide=diskGuide(state->image,int(source.frame),int(input->frames),[&](int i){
+                    auto copy=request;copy["frame"]=i;auto ref=sourceReference(copy);bool cached=false;
+                    return load(ref,cached)->state.image;
+                });
+                step.values["layer-guide"]=QString::fromUtf8(QJsonDocument(guide).toJson(QJsonDocument::Compact));
+            }
+        }
+        auto layers=layerCache(prefix);
+        if(request.contains("manifest")||request["op"]=="compose_layers"){
+            const auto m=request["manifest"].toObject();
+            state=std::make_shared<PreviewState>(composeLayers(m,*state,applyStep,layers,source.frame));
+            prefix=layers.key;
+            if(m.contains("maskView")||m["checker"].toBool())prefix.clear();
+        }
         qsizetype reused=0,fullSteps=qsizetype(steps.size());
         if(regionRequested){
             while(fullSteps>0&&canCropBefore(steps[fullSteps-1],fullSteps==1?context:QString()))--fullSteps;
@@ -439,28 +525,49 @@ public:
             state=run(std::move(state),steps,fullSteps,qsizetype(steps.size()),context,prefix,reused);
         }
         checkPreviewCancellation();
+        // Only a fully cacheable chain has a stable prefix. Never reuse a
+        // display with implicit file dependencies or missing frame signatures.
+        if(cacheDisplay&&!steps.empty()&&!prefix.isEmpty()){
+            rendered=displayKey(prefix);
+            if(auto* cached=displays.object(rendered)){
+                auto result=*cached;
+                result["source_cache_hit"]=hit;result["reused_steps"]=reused;
+                result["display_cache_hit"]=true;
+                return result;
+            }
+        }
         sms::Image cropped;
         if(regionRequested){
             const sms::Rect local{roi.x-work.x,roi.y-work.y,roi.w,roi.h};
             if(!containsFullImage(local,state->image))cropped=sms::crop(state->image,local);
         }
         const auto& image=cropped.empty()?state->image:cropped;
-        const auto stf=autoStf.toBool()?automaticPreviewStf(image):displayTransfer(request);
-        const auto size=previewDimensions({image.w,image.h},native.toBool());
+        const auto stf=autoStf.toBool()?automaticPreviewStf(image):manual;
+        const auto size=previewDimensions({image.w,image.h},native.toBool(),maxSize);
         const auto bitmap=previewPixels(image,size,stf,previewCancelFlag);
         QByteArray bmp;
         QBuffer output(&bmp);
         if(!output.open(QIODevice::WriteOnly)||!bitmap.save(&output,"BMP"))throw std::runtime_error("Cannot encode preview");
         const auto& obs=state->observation;
         QJsonObject result{{"width",image.w},{"height",image.h},{"channels",image.c},{"frames",input->frames},
-            {"source_channels",input->sourceChannels},{"has_frame_utc",input->hasFrameUtc},
+            {"source_channels",input->sourceChannels},{"source_bits",input->sourceBits},{"has_frame_utc",input->hasFrameUtc},
             {"frame",qint64(source.frame)},{"preview_width",size.width()},{"preview_height",size.height()},
             {"full_width",fullSize.width()},{"full_height",fullSize.height()},
             {"source_cache_hit",hit},{"reused_steps",reused},{"format","bmp"},
             {"utc",QString::fromStdString(sms::utcString(obs.ticks))},{"time_basis",QString::fromStdString(obs.basis)},
             {"object",QString::fromStdString(obs.object)},{"image_base64",QString::fromLatin1(bmp.toBase64())}};
+        if(request.contains("manifest")){
+            result["quality"]="full";result["reused_layers"]=layers.reused;
+            result["composition_key"]=QString::fromLatin1(layers.key.toHex());result["geometry"]=layers.diagnostic;
+        }
         if(regionRequested)result["roi"]=coordinates(roi);
         putPreviewStf(result,stf);
+        result["display_cache_hit"]=false;
+        if(!rendered.isEmpty()&&bmp.size()<=4*mib){
+            checkPreviewCancellation();
+            // Account for base64 expansion and UTF-16 storage conservatively.
+            displays.insert(rendered,new QJsonObject(result),bmp.size()*3+2048);
+        }
         if(request["statistics"].toBool())
             result["statistics"]=imageStatistics(image,request.contains("stats_roi")?readRegion(request["stats_roi"]):sms::Rect{});
         return result;
@@ -586,7 +693,7 @@ public:
             try{
                 checkPreviewCancellation();
                 const auto op=request->object.value("op");
-                if(op=="preview")response=session.preview(request->object);
+                if(op=="preview"||op=="compose_layers")response=session.preview(request->object);
                 else if(op=="inspect")response=session.inspect(request->object);
                 else throw std::runtime_error("Unknown preview service operation");
                 response["ok"]=true;

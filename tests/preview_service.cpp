@@ -149,13 +149,100 @@ QJsonObject step(const QString& id,QJsonObject values={}) {
     return {{"id",id},{"values",values}};
 }
 
+void testLayers(const QString& exe,const QDir& dir){
+    using O=QJsonObject;using A=QJsonArray;
+    QString base=dir.filePath("base.fits"),top=dir.filePath("top.fits"),out=dir.filePath("composition.fits");
+    sms::Image b(6,4,1,.25f);b.at(0,0)=-.5f;sms::writeFits(base.toStdWString(),b,fixtureHeader());
+    sms::Image s(2,2,3,.75f);s.at(0,0,0)=0;sms::writeFits(top.toStdWString(),s);
+    O bg{{"id","bg"},{"kind","pixel"},{"imagePath",base}};
+    O pixel{{"id","p"},{"kind","pixel"},{"fit","native-center"},{"imagePath",top},{"opacity",.5}};
+    O manifest{{"version",1},{"layers",A{bg,pixel}}};
+    auto cli=[&](O data){
+        QFile::remove(out);auto file=dir.filePath("layers.json");write(file,QJsonDocument(data).toJson());
+        runCli(exe,{"compose-layers",file,out});return sms::readImage(out.toStdWString());
+    };
+    for(const auto binding:{"ordered","time"}){
+        O current{{"kind","pixel"},{"id","bg"},{"binding","current-frame"}};
+        O sync{{"id","overlay"},{"kind","pixel"},{"binding",binding},{"imagePath",base},{"fit","native-center"},
+            {"sync",A{O{{"imagePath",base},{"utc","2025-01-01T00:00:00Z"}},
+                      O{{"imagePath",top},{"utc","2026-11-30T23:40:50Z"}}}}};
+        auto path=dir.filePath("sync.json");
+        write(path,QJsonDocument(O{{"version",1},{"layers",A{current,sync}}}).toJson());
+        QFile::remove(out);
+        runCli(exe,{"layer-recipe",base,out,"manifest-file",path,"layer-frame",QString(binding)=="time"?"0":"1"});
+        auto resolved=sms::readImage(out.toStdWString());
+        near(resolved.at(3,1),.75,"companion selection did not resolve expected frame");
+    }
+    auto im=cli(manifest);
+    require(im.w==6&&im.h==4&&im.c==3,"canvas geometry");
+    near(im.at(0,0),-.5,"transparent margins");near(im.at(2,1),.125,"black is opaque");
+    near(im.at(3,1,1),.5,"pixel opacity");
+    for(bool stf:{false,true}){
+        manifest["stf_auto"]=stf;
+        const auto path=dir.filePath(stf?"enabled.tif":"disabled.tif");
+        const auto input=dir.filePath(stf?"enabled.json":"disabled.json");
+        write(input,QJsonDocument(manifest).toJson());runCli(exe,{"compose-layers",input,path});
+        auto quantized=sms::readImage(path.toStdWString());
+        require(quantized.w==im.w&&quantized.h==im.h&&quantized.c==im.c,"TIFF canvas geometry");
+        for(size_t i=0;i<im.p.size();++i)
+            require(std::abs(std::clamp(im.p[i],0.f,1.f)-quantized.p[i])<1.0/65535,"STF applied or TIFF precision lost");
+    }
+    Service service(exe);
+    O request{{"id","layers"},{"op","compose_layers"},{"manifest",manifest},{"stf_auto",true}};
+    auto r=service.call(request);require(!r["composition_key"].toString().isEmpty(),"missing layer signature");
+    require(service.call(request)["reused_layers"]==2,"layer cache reuse");
+    O inspect{{"id","probe"},{"op","inspect"},{"kind","pixel"},{"x",3},{"y",1},{"manifest",manifest}};
+    near(service.call(inspect)["linear"].toObject()["r"].toDouble(),.5,"inspect composite");
+    inspect["scope"]="base";near(service.call(inspect)["linear"].toObject()["l"].toDouble(),.25,"inspect base");
+    for(auto pair:QMap<QString,double>{{"normal",.75},{"screen",.8125},{"multiply",.1875},{"overlay",.375},{"softlight",.34375},
+        {"lighten",.75},{"darken",.25},{"add",1},{"difference",.5},{"luminosity",.75},{"color",.25}}.asKeyValueRange()){
+        pixel["blend"]=pair.first;manifest["layers"]=A{bg,pixel};inspect["manifest"]=manifest;inspect.remove("scope");
+        near(service.call(inspect)["linear"].toObject()["r"].toDouble(),(.25+pair.second)*.5,"blend mismatch");
+    }
+    O adjust{{"id","inv"},{"kind","adjustment"},{"step",step("menu-invert")},{"mask",O{{"kind","radial-ellipse"},{"center",A{3,1}},{"radii",A{1,1}}}}};
+    manifest["layers"]=A{bg,adjust};im=cli(manifest);
+    near(im.at(3,1),.75,"masked adjustment");near(im.at(0,0),-.5,"adjustment leaked");
+    manifest["layers"]=A{bg,adjust,adjust};request["manifest"]=manifest;service.send(request);
+    require(!service.receive()["ok"].toBool(),"duplicate ids accepted");
+    adjust["step"]=step("imppg-original");manifest["layers"]=A{bg,adjust};request["manifest"]=manifest;service.send(request);
+    require(!service.receive()["ok"].toBool(),"script accepted in adjustment");
+    service.finish();
+}
 void testService(const QString& exe,const QDir& directory) {
     const auto path=directory.filePath("月面样本.fits");
     const auto image=fixture();
     const auto header=fixtureHeader();
     sms::writeFits(path.toStdWString(),image,header);
     Service service(exe);
+    for(auto size:{QSize(320,180),QSize(180,320)}){
+        const auto sample=directory.filePath(size.width()==320?"landscape.tif":"portrait.fits");
+        sms::Image field(size.width(),size.height(),1,.4f);
+        if(size.width()==320)sms::writeTiff(sample.toStdWString(),field);else sms::writeFits(sample.toStdWString(),field);
+        QJsonObject small{{"id","tiny"},{"op","preview"},{"path",sample},{"max_size",160},{"stf_auto",true}};
+        auto reply=service.call(small);
+        require(raster(reply).size()==size/2&&reply["width"]==size.width(),"thumbnail scale or metadata");
+        small["id"]="second";
+        auto repeated=service.call(small);
+        require(repeated["display_cache_hit"].toBool()&&repeated["id"]=="second"&&raster(repeated)==raster(reply),"thumbnail not reused");
+        auto linear=small;linear["stf_auto"]=false;
+        require(!service.call(linear)["display_cache_hit"].toBool(),"display transfer reused wrong thumbnail");
+        auto roi=small;roi["roi"]=QJsonArray{3,1,40,55};
+        require(raster(service.call(roi)).size()==QSize(40,55),"display cache ignored ROI");
+        auto stats=small;stats["statistics"]=true;
+        require(service.call(stats)["statistics"].isObject(),"cached display dropped statistics");
+        small["native"]=true;require(raster(service.call(small)).size()==size,"native priority");
+        for(auto bad:QJsonArray{0,-1,2.5,"160"}){small["max_size"]=bad;service.send(small);require(!service.receive()["ok"].toBool(),"bad max_size");}
+    }
 
+    const auto edited=directory.filePath("edited.fits");
+    sms::writeFits(edited.toStdWString(),sms::Image(64,48,1,.2f));
+    QJsonObject display{{"id","edited"},{"op","preview"},{"path",edited},{"max_size",32}};
+    const auto old=raster(service.call(display));
+    require(service.call(display)["display_cache_hit"].toBool(),"display fixture did not cache");
+    require(QFile::remove(edited),"display cache kept an open source handle");
+    sms::writeFits(edited.toStdWString(),sms::Image(128,96,1,.8f));
+    auto fresh=service.call(display);
+    require(!fresh["display_cache_hit"].toBool()&&raster(fresh)!=old&&fresh["width"]==128,"stale display after file replacement");
     const QJsonObject pixel{{"id","pixel"},{"op","inspect"},{"kind","pixel"},{"path",path},{"x",0},{"y",0}};
     const auto single=service.call(pixel);
     const auto linear=single["linear"].toObject(),adu=single["adu16"].toObject();
@@ -260,9 +347,28 @@ void testService(const QString& exe,const QDir& directory) {
     const auto color=service.call(sharing);
     sharing["raw_sequence"]=true;
     const auto raw=service.call(sharing);
+    require(color["source_bits"].isDouble()&&raw["source_bits"].isDouble(),"Preview omitted source precision metadata");
     require(color["source_channels"]==1&&color["channels"]==3&&raw["source_channels"]==1&&raw["channels"]==1&&
         !raw["source_cache_hit"].toBool(),"Image document and demosaiced previews shared the wrong Bayer representation");
     require(service.call(sharing)["source_cache_hit"].toBool(),"Frame cache missed a repeated raw sequence preview");
+
+    const auto mixed=directory.filePath("mixed.smslist"),small=directory.filePath("small.fits");
+    auto mono=sms::Image(47,31,1,.37f);
+    sms::writeFits(small.toStdWString(),mono,header);
+    write(mixed,"missing-first.fits\nsmall.fits\nsecond.fits\n");
+    const QJsonObject mixedRequest{{"id","mixed-frame"},{"op","preview"},{"path",mixed},{"frame",1},
+        {"solar_sequence",true},{"native",true},{"steps",QJsonArray{step("convert")}}};
+    const auto adaptive=service.call(mixedRequest);
+    require(adaptive["frames"]==3&&adaptive["width"]==47&&adaptive["height"]==31&&
+        adaptive["source_channels"]==1&&raster(adaptive).pixelColor(0,0)==QColor(94,94,94),
+        "Mixed image sequence did not use the dimensions and pixels of the chosen frame");
+    const auto fallback=directory.filePath("mixed-cli.bmp");
+    const auto direct=runCli(exe,{"preview",mixed,fallback,"frame","1","effect","convert","solar-sequence","1","native","1"});
+    require(direct["frames"]==3&&raster(adaptive)==QImage(fallback),"CLI fallback did not match the adaptive preview");
+    auto rgb=mixedRequest;rgb["frame"]=2;rgb.remove("solar_sequence");
+    const auto rgbFrame=service.call(rgb);
+    require(rgbFrame["width"]==image.w&&rgbFrame["height"]==image.h&&rgbFrame["source_channels"]==3,
+        "Ordinary sequence preview did not adapt to an RGB frame after a monochrome one");
 
     const auto script=directory.filePath("cancel.lua");
     write(script,"print('running preview')\nwhile true do end\n");
@@ -285,6 +391,7 @@ int main(int argc,char** argv) {
         const QTemporaryDir directory;
         require(directory.isValid()&&app.arguments().size()==2,"Preview test requires worker binary and scratch space");
         testBoxFilter();
+        testLayers(app.arguments()[1],QDir(directory.path()));
         testService(app.arguments()[1],QDir(directory.path()));
         return 0;
     }catch(const std::exception& error){

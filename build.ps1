@@ -52,6 +52,11 @@ Copy-Item -LiteralPath "$QtRoot\plugins\platforms\qoffscreen.dll" -Destination "
 $imageFormats = Join-Path $dist 'imageformats'
 New-Item -ItemType Directory -Path $imageFormats -Force | Out-Null
 Copy-Item -LiteralPath "$QtRoot\plugins\imageformats\qgif.dll" -Destination $imageFormats -Force
+Copy-Item -LiteralPath "$QtRoot\plugins\imageformats\qjpeg.dll" -Destination $imageFormats -Force
+if ((Test-Path -LiteralPath "$QtRoot\plugins\imageformats\qsvg.dll") -and (Test-Path -LiteralPath "$QtRoot\bin\Qt6Svg.dll")) {
+    Copy-Item -LiteralPath "$QtRoot\plugins\imageformats\qsvg.dll" -Destination $imageFormats -Force
+    Copy-Item -LiteralPath "$QtRoot\bin\Qt6Svg.dll" -Destination $dist -Force
+}
 $redist = Join-Path $env:VCToolsRedistDir 'x64'
 Copy-Item -Path "$redist\Microsoft.VC143.CRT\*.dll","$redist\Microsoft.VC143.OpenMP\vcomp140.dll" -Destination $dist -Force
 Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY.md' -Destination $dist -Force

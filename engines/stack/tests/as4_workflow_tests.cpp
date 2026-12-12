@@ -208,6 +208,7 @@ int wmain(int argc,wchar_t** argv){
             "Field angle differs from the analytical equatorial transit case");
 
         Options settings=cfa;settings.percentages={25};settings.counts={2};settings.outputPrefix=L"叠加_";
+        settings.drizzleKernel=DrizzleKernel::AutoGaussian;settings.cfaRgbAlign=true;
         settings.excluded={1};settings.step=2;settings.referenceIndex=0;settings.tiffCompression=TiffCompression::Lzw;
         settings.manualAPMode=true;settings.manualAPs={{24,20,16}};settings.apMinCenterBrightness=.032f;
         settings.transparencyRecovery=true;settings.sigmaClip=2.5f;
@@ -218,7 +219,7 @@ int wmain(int argc,wchar_t** argv){
         auto as3=root/"session.as3";writeAs4Session(as3,bayer.info,settings,nullptr);
         auto read=readAs4Session(as3);fitSessionToSource(read,bayer.info);
         expect(read.sources.size()==1&&read.sources[0]==bayer.info.source,"Unicode AS4 session path was lost");
-        expect(read.options.rawCfaDrizzle&&read.options.roi.x==1&&read.options.roi.y==3&&
+        expect(read.options.rawCfaDrizzle&&read.options.cfaRgbAlign&&read.options.roi.x==1&&read.options.roi.y==3&&
             read.options.outputPrefix==settings.outputPrefix&&read.options.step==2&&read.options.excluded==settings.excluded&&
             read.options.counts==settings.counts&&read.options.percentages==settings.percentages&&
             read.options.manualAPs.size()==1&&read.options.apMinCenterBrightness==settings.apMinCenterBrightness&&

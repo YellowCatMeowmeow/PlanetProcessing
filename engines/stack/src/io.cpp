@@ -255,6 +255,15 @@ void writeStackReport(const fs::path& path,const StackResult& r){
         f<<",\"drizzle\":{\"method\":\"astrodrizzle-studio\",\"kernel\":\""<<(d->gaussian?"gaussian":"square")
          <<"\",\"parameter\":"<<d->parameter<<",\"raw_bayer\":"<<(r.drizzleBayer?"true":"false")
          <<",\"phase_weight_cv\":"<<d->weightCv<<",\"phase_min_relative_weight\":"<<d->minimumRelativeWeight<<"}";
+    if(const auto& alignment=r.cfaAlignment){
+        f<<",\"cfa_rgb_alignment\":{\"coordinates\":\"ROI-centered input pixels\"";
+        for(int ch:{0,2}){
+            const auto& a=(*alignment)[ch];
+            f<<",\""<<(ch==0?"R":"B")<<"\":{\"offset_x\":"<<a.shift.x<<",\"offset_y\":"<<a.shift.y
+             <<",\"scale_relative_to_green\":"<<a.scale<<"}";
+        }
+        f<<"}";
+    }
     f<<",\"tracking_cache_hits\":"<<r.trackingCacheHits<<",\"tracking_cache_misses\":"<<r.trackingCacheMisses<<",\"timing\":{\"read_seconds\":"<<r.readSeconds<<",\"local_match_seconds\":"<<r.matchSeconds<<",\"accumulation_seconds\":"<<r.accumulationSeconds<<",\"speckle_seconds\":"<<r.speckleSeconds<<",\"fourier_seconds\":"<<r.fourierSeconds<<"}}\n";
 }
 }

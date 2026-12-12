@@ -39,6 +39,7 @@ Options:
   --drizzle-kernel auto-gaussian|auto-square|gaussian|square --drizzle-sigma .45
   --drizzle-quality-weights --drizzle-flux-normalize
   --raw-cfa-drizzle          (integrate original Bayer photosites)
+  --cfa-rgb-align            (correct shift and scale during raw Bayer AstroDrizzle)
   --resample-2x             (2x cubic output grid)
   --supersample-cubic       (use interpolated enlarged-frame coadd instead of area Drizzle)
   --chroma-prefilter 0      (optional per-frame color smoothing, sigma 0..3 input pixels)
@@ -204,6 +205,7 @@ int wmain(int argc,wchar_t** argv){
             else if(key=="--supersample-cubic")o.cubicSupersampling=true;
             else if(key=="--resample-2x"){o.drizzle=2;o.cubicSupersampling=true;}
             else if(key=="--raw-cfa-drizzle")o.rawCfaDrizzle=true;
+            else if(key=="--cfa-rgb-align")o.cfaRgbAlign=true;
             else if(key=="--speckle-strength")o.speckleStrength=std::stof(value());else if(key=="--speckle-cutoff")o.speckleCutoff=std::stof(value());else if(key=="--speckle-gain")o.speckleMaxGain=std::stof(value());
             else if(key=="--fourier-power")o.fourierPower=std::stof(value());else if(key=="--fourier-strength")o.fourierStrength=std::stof(value());
             else if(key=="--derotate")o.autoRotation=true;else if(key=="--max-rotation")o.maxRotation=std::stof(value());else if(key=="--rotation-rate")o.rotationRate=std::stof(value());else if(key=="--fps")o.fps=std::stof(value());

@@ -59,6 +59,8 @@ void sharpen(Image&,const SharpenKernel&);
 // Inverse transform from the reference grid into the source channel.
 struct ChannelAlignment { Shift shift; float scale=1.f; };
 ChannelAlignment refineChannelAlignment(const Image& reference,const Image& moving,Shift initial,bool coupled=true);
+std::array<ChannelAlignment,3> estimateCfaAlignment(const Image& raw,int color,Rect roi,bool coupled,
+                                                     const std::atomic<bool>* cancel);
 Image warpChannel(const Image&,ChannelAlignment,Resampling);
 void alignRGB(Image&,Resampling=Resampling::Linear,bool coupled=true,bool correctScale=false,
               std::array<std::optional<ChannelAlignment>,2>* measured=nullptr);
@@ -162,7 +164,7 @@ struct Options {
     float apMinCenterBrightness=0;
     DrizzleKernel drizzleKernel=DrizzleKernel::Legacy;
     float drizzleSigma=.45f;
-    bool drizzleQualityWeights=false,drizzleFluxNormalize=false;
+    bool drizzleQualityWeights=false,drizzleFluxNormalize=false,cfaRgbAlign=false;
     float normalizeTo=0,sharpenAmount=0,speckleStrength=.45f,speckleCutoff=.7f,speckleMaxGain=2;
     float fourierPower=4,fourierStrength=.65f;
     float chromaPrefilter=0;
@@ -222,6 +224,7 @@ struct StackResult {
     float requestedPercent=0;
     std::optional<DrizzleProfile> drizzleProfile;
     bool drizzleBayer=false;
+    std::optional<std::array<ChannelAlignment,3>> cfaAlignment;
     int speckleFrames=0; uint64_t uncoveredPixels=0,uncoveredTotal=0;
     double readSeconds=0,matchSeconds=0,accumulationSeconds=0,speckleSeconds=0;
     std::string speckleStatus="not_requested";

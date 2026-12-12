@@ -233,6 +233,7 @@ As4Session readAs4Session(const fs::path& path){
         o.drizzleSigma=number("_sms_drizzle_sigma",o.drizzleSigma);
         o.drizzleQualityWeights=flag("_sms_drizzle_quality_weights");
         o.drizzleFluxNormalize=flag("_sms_drizzle_flux_normalize");
+        o.cfaRgbAlign=flag("_sms_cfa_rgb_align");
         o.normalizeTo=number("_sms_normalize_to",o.normalizeTo);
         o.sharpRawBlend=number("_sms_sharp_raw_blend",o.sharpRawBlend);
         o.step=whole("_sms_step",o.step);
@@ -434,6 +435,7 @@ void writeAs4Session(const fs::path& path,const SerInfo& info,const Options& o,c
         write("_sms_drizzle_sigma",o.drizzleSigma);
         write("_sms_drizzle_quality_weights",truth(o.drizzleQualityWeights));
         write("_sms_drizzle_flux_normalize",truth(o.drizzleFluxNormalize));
+        if(o.cfaRgbAlign)write("_sms_cfa_rgb_align","True");
     }
     write("_sms_normalize_to",o.normalizeTo);write("_sms_sharp_raw_blend",o.sharpRawBlend);
     write("_sms_step",o.step);write("_sms_max_frames",o.maxFrames);write("_sms_reference_index",o.referenceIndex);

@@ -59,6 +59,8 @@ const QVector<Tool>& catalog() {
         drizzleQuality.switchFlag=true;
         auto drizzleFlux=choice("drizzle-flux-normalize","逐帧亮度补偿",{"关闭","启用"});
         drizzleFlux.switchFlag=true;
+        auto cfaRgbAlignment=choice("cfa-rgb-align","叠加时校正 RGB 位移和倍率",{"关闭","启用"});
+        cfaRgbAlignment.switchFlag=true;
         const Field dark=file("dark","主暗场（可选）"), flat=file("flat","主平场（可选）"), mask=file("defect-map","坏点图（可选）");
         auto sequence=[&](QString id,QString name,QString group,QString mark,QString cmd,QVector<Field> fields){
             items.push_back({id,name,group,mark,Input::Sequence,Engine::Stack,cmd,fields});
@@ -150,7 +152,7 @@ const QVector<Tool>& catalog() {
         sequence("drizzle","Drizzle 叠加",stacking,"▧","stack",{target,percent,ap,scale,kernel,dropSize,drizzleSigma,
             drizzleQuality,drizzleFlux,first,last,stride,dark,flat,mask});
         sequence("cfa-drizzle","原始 Bayer Drizzle 叠加",stacking,"CFA","stack",{target,percent,ap,scale,kernel,dropSize,drizzleSigma,
-            drizzleQuality,drizzleFlux,first,last,stride,dark,flat,mask});
+            drizzleQuality,drizzleFlux,cfaRgbAlignment,first,last,stride,dark,flat,mask});
         sequence("sigma-stack","Sigma 异常值剔除叠加",stacking,"σ","stack",{target,percent,ap,n("sigma-clip","剔除阈值（σ，至少叠加 4 帧）",2.5,1.5,10,2),transparency,first,last,stride,dark,flat,mask});
         sequence("multi-stack","多比例择优叠加",stacking,"Σ%","stack",{target,n("percent","第一档（%）",10,.1,100,1),
             n("percent-2","第二档（%，0 跳过）",30,0,100,1),n("percent-3","第三档（%，0 跳过）",50,0,100,1),

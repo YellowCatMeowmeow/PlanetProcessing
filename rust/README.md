@@ -19,7 +19,9 @@ MSVC 调用方链接 `target/release/pp_ffi.lib`。可用 `cargo rustc --release
 
 设置 `PP_COMPUTE_BACKEND=auto|cpu|gpu` 可指定后端偏好。Rust 调用也可以传入 `ComputePolicy::Gpu(Some(index))`，索引对应适配器枚举。验证着色器输出量化前的浮点显示值，用于比较 CPU 和 GPU；实际使用的后端会随结果返回。
 
-自动模式下，Wiener 从 3072×3072 像素起优先使用 GPU，小波、USM 和空间滤波沿用 512×512 像素门槛。RL 在至少 10 次迭代时的门槛为 256×256 像素。去自转在多帧且画布达到 512×512 像素时优先使用 GPU。打开 `PP_COMPUTE_LOG=1` 可在 worker 的标准错误流查看实际后端或回退原因。
+在工作台选择「帮助 → 本机性能与自动加速」或运行 `pp_image.exe --calibrate-compute`。可加 `--force` 重新计时。内核测试在 512 和 2048 像素见方的单色合成图上运行小波、USM、Wiener、10 次 RL 和 4 帧去自转，取 3 次中位数。样本逐像素差值须低于 0.002。预计含启动开销的 GPU 时间低于 CPU 的 90% 时自动模式优先使用 GPU。未完成校准时使用内置策略。空间滤波保留单独的尺寸策略。
+
+性能记录保存在 `%LOCALAPPDATA%\PlanetProcessing\compute\performance.tsv`。设置 `PP_COMPUTE_CACHE` 可隔离测试目录。CPU、Rayon 线程数、显卡或驱动信息变化时重新校准。打开 `PP_COMPUTE_LOG=1` 可在 worker 的标准错误流查看实际后端或回退原因。太阳筛帧和配准的图像预读属于 C++ 路径，可设置 `PP_SOLAR_PREFETCH=0` 比较关闭预读时的耗时。
 
 流式去自转逐帧读入数据，在参考帧上合成，保留 FITS 时间与定标记录。GPU 按投影区保存分子和权重，其间只上传当前帧。参考帧裁剪边界的天空背景使用双精度定位。显卡执行出错，或投影落在单精度无法可靠判定的传感器裁剪边界时，会重新读取输入并按原顺序在 CPU 上累加。
 

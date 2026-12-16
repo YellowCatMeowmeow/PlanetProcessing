@@ -206,11 +206,21 @@ impl Compute {
         // A replay after device failure must still check cancellation. Repeated
         // progress values are harmless, while cancellation must reach every step.
         let mut notify = |done, total| progress.as_mut().is_none_or(|call| call(done, total));
+        let cold = self.sharpen_gpu.get().is_none();
         let wanted = match self.policy() {
             ComputePolicy::Cpu => None,
-            ComputePolicy::Auto if auto_gpu(shape, filter) => Some(None),
-            ComputePolicy::Auto => None,
             ComputePolicy::Gpu(index) => Some(index),
+            ComputePolicy::Auto => match crate::performance::sharpening(filter, shape, cold) {
+                Some(use_gpu) => use_gpu.then_some(None),
+                // A cold integrated device costs more to initialize than a single
+                // USM pass. A running sequence can reuse an engine opened by RL.
+                None if matches!(filter, Filter::Wavelet(_) | Filter::Wiener(_))
+                    || (matches!(filter, Filter::Unsharp(_)) && cold) =>
+                {
+                    self.policy().bandwidth_device(auto_gpu(shape, filter))
+                }
+                None => auto_gpu(shape, filter).then_some(None),
+            },
         };
         let fallback = if let Some(index) = wanted {
             let attempt = catch_unwind(AssertUnwindSafe(|| {

@@ -194,7 +194,11 @@ static void checkParameterControls(Workspace& host){
     forms<<findTool("disk-calibration");
     for(const auto* entry:forms){
         const auto& tool=*entry;
-        auto* window=host.openTool(tool);
+        // Exercise the underlying field defaults here. The new H-alpha startup
+        // preset and its reset/load behavior are checked separately.
+        QVariantMap baseline;
+        if(tool.id=="script-solar-timelapse")for(const auto& f:tool.fields)baseline.insert(f.key,f.initial);
+        auto* window=host.openTool(tool,baseline);
         require(window->findChild<QPushButton*>("previewButton"),"processing program has no preview");
         if(request(window)->tool.id!=tool.id){window->close();continue;}
         auto defaults=request(window)->values;
@@ -1859,6 +1863,199 @@ static void checkSolarAdaptivePreview(Workspace& host,const QDir& dir){
     movie->close();animator->close();
 }
 
+static void checkSolarGradient(Workspace& host,const QDir& dir,QString source,const QString& output){
+    host.show();
+    if(source.isEmpty()){
+        source=dir.filePath("ha4");
+        require(QDir().mkpath(source),"test directory");
+        for(int k=0;k<3;++k){
+            sms::Image im(156,152,1);
+            for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x)
+                im.at(x,y)=std::hypot(x-78,y-76)<60?.32f+.12f*x/im.w+.003f*((x+y+k)%2):0.f;
+            sms::writeFits(QDir(source).filePath(QString("sun-%1.fits").arg(k)).toStdWString(),im,sms::Observation{});
+        }
+    }
+    if(!output.isEmpty()){host.resultsDir=output;QDir().mkpath(output);}
+    const auto& tool=*findTool("script-solar-timelapse");
+    auto* window=host.openTool(tool,{},source);
+    auto* menu=window->findChild<QToolButton*>("solarWorkflowPresets")->menu();
+    auto* pages=window->findChild<QListWidget*>("solarWorkflowSteps");
+    auto* gradient=window->findChild<GradientMapControl*>();
+    auto* presets=gradient->findChild<QComboBox*>("gradientPresets");
+    const auto startup=request(window)->values;
+    require(presets->currentText()=="Hα 绛红橙金"&&startup["map-adapt"]=="1"&&startup["enable-colorize"]=="1"&&
+        startup["north-mode"]=="gong"&&startup["enable-geometry"]=="1"&&startup["export-fps"]==60&&
+        startup["export-format"]=="mp4,gif,png"&&startup["export-gif-mb"]==20&&startup["export-gif-width"]==640&&
+        startup["export-gif-auto-fps"]=="1","new H-alpha script lost its default preset");
+    require(menu->actions().first()->text().contains("绛红橙金"),"default H-alpha preset is not first");
+    auto* action=menu->actions().at(1);
+    action->trigger();
+    const auto initial=gradient->value();
+    require(presets->currentText()=="Hα 四点橙金"&&
+        QJsonDocument::fromJson(initial.toUtf8()).array().size()==4,"four-stop default");
+    const int xihe=presets->findText("Hα 羲和号风格");
+    require(xihe>0,"Xihe palette missing");
+    presets->activated(xihe);
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()==13,"Xihe stops changed");
+    const int old=presets->findText("Hα 橙红");
+    require(old>0,"original palette missing");
+    presets->activated(old);
+    const auto legacy=gradient->value();
+    require(action->text().contains("四点橙金"),"four-stop workflow missing");
+    action->trigger();
+    pages->setCurrentRow(1);
+    auto selectAlignment=[&](QString label,QString mode){
+        for(auto* radio:window->findChildren<QRadioButton*>())if(radio->text()==label){radio->click();break;}
+        require(request(window)->values["align-mode"]==mode,"alignment mode not applied");
+    };
+    auto* radius=window->findChild<QSlider*>("slider_jitter-radius");
+    require(radius,"missing neighbor smoothing radius");
+    selectAlignment("局部相位相关","texture");
+    until([&]{return !radius->isVisible();});
+    const auto localStages=solarAnimationStages({&tool,request(window)->values},true);
+    require(!localStages.empty()&&localStages.first().values["meridian-flip"]=="0","local alignment cannot infer a full-disk flip");
+    selectAlignment("整盘 + 邻帧互相关","hybrid");
+    until([&]{return radius->isVisible();});
+    const auto full=solarAnimationStages({&tool,request(window)->values},true);
+    require(!full.empty()&&full.front().tool->id=="solar-photometry"&&
+        full.front().values["mode"]=="hybrid"&&full.front().values["jitter-radius"].toInt()==10&&
+        full.front().values["meridian-flip"]=="1",
+        "adjacent correction parameters not forwarded");
+    if(!output.isEmpty())window->grab().save(QDir(output).filePath("alignment.png"));
+    if(!QCoreApplication::arguments().contains("hybrid")){
+        selectAlignment("整盘轮廓","disk");
+        until([&]{return !radius->isVisible();});
+    }
+    const auto params=request(window)->values;
+    const auto steps=solarPreviewStages({&tool,params});
+    require(steps.size()==4&&steps[0].tool->id=="stretch"&&steps[1].tool->id=="panel-notch"&&
+            steps[2].tool->id=="wavelet"&&steps[3].tool->id=="solar-colorize","solar workflow order");
+    const auto& wave=steps[2].values;
+    require(wave["hfSize"]==1.&&wave["lfSize"]==1.5&&wave["hfGain"]==400&&wave["lfGain"]==400,"double wavelet levels");
+    const auto& grid=steps[1].values;
+    require(grid["fx"]==.5&&grid["fy"]==.5&&QJsonDocument::fromJson(grid["notches"].toByteArray()).array().size()==2,"grid peaks");
+    require(presets->currentText()=="Hα 四点橙金"&&gradient->value()==initial&&gradient->value()!=legacy&&
+        gradient->value()==steps[3].values["gradient-stops"],"workflow palette");
+    pages->setCurrentRow(5);
+    auto* levels=window->findChild<QWidget*>("gradientLevels");
+    until([&]{return levels->isVisible()&&levels->property("histogramReady").toBool();},std::source_location::current(),30000);
+    auto* in=levels->findChild<QWidget*>("inputLevelsStrip");
+    auto* out=levels->findChild<QWidget*>("outputLevelsStrip");
+    QTest::mouseClick(in,Qt::LeftButton,{},QPoint(in->width()/10,in->height()-5));
+    QTest::mouseClick(out,Qt::LeftButton,{},QPoint(out->width()*4/5,out->height()-5));
+    levels->findChild<QDoubleSpinBox*>("value_map-gamma")->setValue(1.23);
+    const auto mapped=request(window)->values;
+    require(mapped["map-black"].toDouble()>0&&mapped["map-out-white"].toDouble()<255&&mapped["map-gamma"]==1.23,"levels handles did not reach drag payload");
+    auto* standalone=host.openTool(*findTool("solar-colorize"),mapped,{});
+    const auto restored=request(standalone)->values;
+    require(restored["map-gamma"]==1.23&&restored["gradient-stops"]==gradient->value()&&
+        restored["map-out-white"]==mapped["map-out-white"],"standalone levels restore");
+    standalone->close();
+    levels->findChild<QPushButton*>("resetLevels")->click();
+    require(request(window)->values["map-white"]==255&&request(window)->values["map-out-white"]==255&&
+        request(window)->values["map-black"]==0&&request(window)->values["map-gamma"]==1.,"levels reset");
+    auto* match=levels->findChild<QPushButton*>("matchSolarDisk");
+    require(match&&match->isEnabled(),"solar histogram cannot be used for levels");
+    match->click();
+    auto fitted=request(window)->values;
+    require(fitted["map-black"]==0&&fitted["map-white"]==255&&fitted["map-out-black"]==0&&
+            fitted["map-out-white"].toInt()>0&&fitted["map-gamma"].toDouble()>=1.,"disk match limits");
+    const bool adaptive=QCoreApplication::arguments().contains("--adaptive-color");
+    const bool repair=adaptive||QCoreApplication::arguments().contains("--repair");
+    if(output.isEmpty()||repair||QCoreApplication::arguments().contains("--selected")){
+        auto load=[&](const QString& label){
+            for(auto* a:menu->actions())if(a->text().endsWith(label)){a->trigger();return;}
+            require(false,"missing H-alpha hybrid preset");
+        };
+        pages->setCurrentRow(0);
+        auto* jump=window->findChild<QSlider*>("slider_screen-brightness-jump");
+        auto* mode=window->findChild<QButtonGroup*>("value_screen-mode");
+        auto* summary=window->findChild<QLabel*>("solarWorkflowSummary");
+        require(mode&&jump&&summary,"missing automatic brightness controls");
+        load("剔除亮度突变");
+        until([&]{return jump->isVisible()&&pages->item(0)->checkState()==Qt::Checked&&summary->text().contains("12%");});
+        const auto v=request(window)->values;
+        const auto strict=solarAnimationStages({&tool,v},true);
+        require(strict.size()==6&&strict[0].tool->id=="solar-screen"&&strict[0].values["threshold"]==60&&
+            strict[0].values["brightness-jump"]==12&&strict[0].values["require-disk"]=="1"&&
+            strict[1].values["mode"]=="hybrid"&&strict[1].values["jitter-radius"]==10&&strict[1].values["match"]==1.&&
+            strict[1].values["temporal-flat"].toDouble()==0&&v["map-gamma"]==1.29&&v["detail-steps"]==params["detail-steps"]&&
+            v["gradient-stops"]==initial&&v["export-format"]=="mp4"&&v["export-fps"]==15,"selected preset changed");
+        mode->button(1)->click();
+        until([&]{return !jump->isVisible();});
+        load("邻帧平场修复");
+        until([&]{return jump->isVisible()&&summary->text().contains("整盘修复");});
+        const auto recovery=solarAnimationStages({&tool,request(window)->values},true);
+        require(recovery.size()==6&&recovery[0].values["brightness-jump"]==0&&recovery[0].values["screen-mode"]=="auto"&&
+            recovery[1].values["flat-recover"]=="1"&&recovery[1].values["temporal-flat"]==1.&&
+            recovery[1].values["flat-radius"]==5&&recovery[1].values["flat-scale"]==.08,"repair preset dropped recovery settings");
+        if(output.isEmpty()||adaptive){
+            load("绛红橙金 · 日面自适应");
+            pages->setCurrentRow(5);
+            auto* capture=levels->findChild<QPushButton*>("captureDiskTones");
+            auto* follow=levels->findChild<QCheckBox*>("value_map-adapt");
+            require(follow&&capture,"missing disk color controls");
+            until([&]{return levels->isVisible()&&levels->property("histogramReady").toBool()&&
+                summary->text().contains("日面自适应");},std::source_location::current(),30000);
+            const auto calibrated=request(window)->values;
+            require(calibrated["export-format"]==startup["export-format"]&&calibrated["north-mode"]=="gong"&&
+                calibrated["map-reference"]==startup["map-reference"]&&calibrated["detail-steps"]==startup["detail-steps"],
+                "loading the H-alpha preset differs from a fresh script");
+            const auto color=solarPreviewStages({&tool,calibrated}).last();
+            require(follow->isChecked()&&!match->isVisible()&&presets->currentText()=="Hα 绛红橙金"&&
+                color.values["map-adapt"]=="1"&&color.values["map-gamma"]==1.29&&
+                color.values["map-reference"]==calibrated["map-reference"]&&
+                color.values["gradient-stops"]==gradient->value(),"lost adaptive palette or reference");
+            if(output.isEmpty()){
+                require(capture->isEnabled(),"test disk not detected");
+                follow->click();
+                require(match->isVisible(),"legacy exposure control missing");
+                capture->click();
+                const auto custom=request(window)->values;
+                require(custom["map-adapt"]=="1"&&custom["map-reference"]!=calibrated["map-reference"]&&
+                    custom["gradient-stops"]==calibrated["gradient-stops"],"capture changed palette or ignored current disk");
+                auto* restoredColor=host.openTool(*findTool("solar-colorize"),custom,{});
+                require(request(restoredColor)->values["map-reference"]==custom["map-reference"],"lost captured reference");
+                restoredColor->close();
+            }
+        }
+        if(output.isEmpty()){
+            action->trigger();
+            const auto oldValues=request(window)->values;
+            require(oldValues["screen-brightness-jump"]==0&&oldValues["flat-recover"]=="0"&&oldValues["enable-screen"]=="0"&&
+                oldValues["map-adapt"]=="0",
+                "new options leaked into old preset");
+            return;
+        }
+        pages->setCurrentRow(0);
+        if(!repair){
+            load("剔除亮度突变");
+            until([&]{return summary->text().contains("12%");});
+        }
+        window->grab().save(QDir(output).filePath("screen.png"));
+        pages->setCurrentRow(2);
+        window->grab().save(QDir(output).filePath("photometry.png"));
+        pages->setCurrentRow(5);
+    }else if(!QCoreApplication::arguments().contains("--match"))levels->findChild<QPushButton*>("resetLevels")->click();
+    std::cout<<"H-alpha mapped gamma="<<request(window)->values["map-gamma"].toDouble()
+             <<" output white="<<request(window)->values["map-out-white"].toInt()<<'\n';
+    window->grab().save(QDir(output).filePath("levels.png"));
+    pages->setCurrentRow(7);
+    window->grab().save(QDir(output).filePath("export.png"));
+    pages->setCurrentRow(4);
+    window->grab().save(QDir(output).filePath("detail.png"));
+    QFile file(QDir(output).filePath("ha4.json"));require(file.open(QIODevice::WriteOnly),"preset file");
+    file.write(gradient->value().toUtf8());file.close();
+    QFile parameters(QDir(output).filePath("solar-ha4.json"));
+    require(parameters.open(QIODevice::WriteOnly),"solar preset export");
+    parameters.write(QJsonDocument(QJsonObject{{"format","planetprocessing-parameters"},{"version",1},
+        {"tool",tool.id},{"values",QJsonObject::fromVariantMap(request(window)->values)}}).toJson());parameters.close();
+    if(QCoreApplication::arguments().contains("--preset-only"))return;
+    auto* run=window->findChild<QPushButton*>("run");
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),420000);
+}
+
 static void checkSolarScript(Workspace& host,const QDir& dir,const QString& realSource,const QString& results){
     host.show();
     if(!results.isEmpty())host.resultsDir=results;
@@ -2081,10 +2278,26 @@ static void checkSolarScript(Workspace& host,const QDir& dir,const QString& real
     std::cout<<"Solar workflow MP4: "<<movie.toStdString()<<'\n';
     checkManualSolarScreen(host,dir,source);
     if(!realSource.isEmpty())return;
-    window->findChild<QButtonGroup*>("value_export-format")->button(1)->click();
+    auto* formats=window->findChild<QWidget*>("value_export-format");
+    auto boxes=formats->findChildren<QCheckBox*>();
+    require(boxes.size()==4&&boxes[0]->isChecked()&&!boxes[1]->isChecked(),"legacy MP4 preset changed");
+    boxes[0]->click();boxes[1]->click();boxes[2]->click();boxes[3]->click();
+    window->findChild<QDoubleSpinBox*>("value_export-gif-width")->setValue(96);
+    window->findChild<QDoubleSpinBox*>("value_export-gif-mb")->setValue(.09);
+    require(request(window)->values["export-format"]=="gif,png,tiff","output selection was not preserved");
     run->click();
     until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),35000);
-    require(QFileInfo(checkMovie(".gif")).size()>0,"solar GIF is empty");
+    const QFileInfo gif(checkMovie(".gif"));
+    require(gif.size()>0&&gif.size()<=90000,"GIF size budget not met");
+    QFile settingsFile(gif.dir().filePath("gif-settings.json"));
+    require(settingsFile.open(QIODevice::ReadOnly),"GIF report missing");
+    const auto encoded=QJsonDocument::fromJson(settingsFile.readAll()).object();
+    require(encoded["width"].toInt()==96&&encoded["frames"]==encoded["input_frames"],"GIF width/frame lock lost");
+    for(const QString folder:{"PNG","TIFF"}){
+        const QDir images(gif.dir().filePath(folder));
+        require(images.exists("sequence.smslist")&&images.entryList({"frame_*"},QDir::Files).size()==encoded["input_frames"].toInt(),
+            "per-frame product count or sequence list incorrect");
+    }
     require(solarCaches().isEmpty(),"successful solar GIF export kept its intermediate files");
     const QDir blocked(dir.filePath("blocked-export"));
     require(QDir().mkpath(blocked.path()),"could not create blocked export fixture");
@@ -2154,6 +2367,8 @@ int main(int argc,char** argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     std::cout<<std::unitbuf;
     QApplication app(argc,argv);
+    if(app.arguments().contains("--timeline")||app.arguments().contains("--review-tools"))
+        QStandardPaths::setTestModeEnabled(true);
     app.setApplicationVersion(PP_VERSION_STRING);
     if(app.arguments().value(1).contains("layer")||app.arguments().value(1).contains("tray")||app.arguments().value(1).contains("layout")||app.arguments().value(1)=="--mixed-desktop"||app.arguments().contains("--appearance")||app.arguments().contains("--custom-icons"))app.setFont(displayFont(9));
     try{
@@ -2177,6 +2392,7 @@ int main(int argc,char** argv) {
         if(checkWorkbenchLayout(host,dir,app.arguments().value(1)))return 0;
         if(app.arguments().value(1)=="--appearance"){checkAppearance(host,dir);return 0;}
         if(app.arguments().value(1)=="--custom-icons"){checkCustomIcons(host,dir);return 0;}
+        if(app.arguments().value(1)=="--ha4"){checkSolarGradient(host,dir,app.arguments().value(2),app.arguments().value(3));return 0;}
         if(app.arguments().value(1)=="--solar-script"){checkSolarScript(host,dir,app.arguments().value(2),app.arguments().value(3));return 0;}
         if(app.arguments().value(1)=="--library"){checkReleaseHelp(host,dir);checkLibrary(host);checkWorkspaceComfort(dir);return 0;}
         if(app.arguments().value(1)=="--p1-ui"){

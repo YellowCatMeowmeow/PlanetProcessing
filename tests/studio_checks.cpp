@@ -15,6 +15,8 @@
 #include "image_view.h"
 #include "solar_script_panel.h"
 #include "solar_frame_list.h"
+#include "solar_scan.h"
+#include <QtConcurrentRun>
 #include "asset_input.h"
 #include <QtWidgets>
 #include <QTest>
@@ -27,8 +29,249 @@ void waitStudio(std::function<bool()> fn){
 void shot(QWidget& window,QString name){
     if(auto path=qEnvironmentVariable("PP_UI_ARTIFACTS");!path.isEmpty())window.grab().save(QDir(path).filePath(name+".png"));
 }
+QStringList exportReview(QDialog* review,const QString& csv){
+    QTimer::singleShot(40,review,[csv]{
+        if(auto* save=qobject_cast<QFileDialog*>(QApplication::activeModalWidget())){
+            save->selectFile(csv);QMetaObject::invokeMethod(save,"accept");
+        }
+    });
+    review->findChild<QPushButton*>("exportSolarReview")->click();
+    QFile exported(csv);verify(exported.open(QIODevice::ReadOnly),"review CSV not exported");
+    if(!qEnvironmentVariable("PP_UI_ARTIFACTS").isEmpty())
+        QFile::copy(csv,QDir(qEnvironmentVariable("PP_UI_ARTIFACTS")).filePath("review.csv"));
+    return QString::fromUtf8(exported.readAll()).split("\r\n",Qt::SkipEmptyParts);
+}
 }
 bool checkStudio(Workspace& host,const QDir& dir,QString mode){
+    if(mode=="--solar-raw-check"){
+        using namespace SolarScan;
+        QStandardPaths::setTestModeEnabled(true);
+        QCoreApplication::setApplicationName("PlanetProcessingRawScanTest");
+        const auto path=qEnvironmentVariable("PP_SOLAR_RAW");
+        verify(QFileInfo(path).isFile(),"select a SER file");
+        const auto sequence=solar::loadSequence(path.toStdWString(),false);
+        const int n=int(sequence.frames.size());
+        verify(sequence.recording&&n>=32,"expected solar SER");
+        for(int run=0;run<2;++run){
+            QElapsedTimer timer;timer.start();
+            auto future=QtConcurrent::run(inspectFrames,path,std::make_shared<std::atomic_int>(n/2),QString());
+            future.waitForFinished();
+            const auto scan=future.resultAt(future.resultCount()-1);
+            verify(scan.part==Scan::Complete&&scan.frames.size()==n&&scan.problem.isEmpty(),"SER scan failed");
+            verify(!run||scan.cached,"SER cache not reused");
+            int valid=0,timestamps=0,clouds=0;
+            for(int i=0;i<n;++i){
+                const auto& s=scan.frames[i];
+                verify(s.original==i+1&&!s.thumbnail.isNull()&&s.size.isValid(),"SER data out of order");
+                valid+=s.disk.valid;timestamps+=s.clock>0;clouds+=s.shadow.any();
+            }
+            verify(!sequence.recording->info.hasTimestamps||timestamps==n,"SER timestamps lost");
+            std::cout<<"SER count="<<n<<" size="<<scan.frames[0].size.width()<<"x"<<scan.frames[0].size.height()
+                     <<" ms="<<timer.elapsed()<<" cache="<<scan.cached<<" disks="<<valid<<" times="<<timestamps
+                     <<" flagged="<<clouds<<" pick="<<suggestedReference(scan,QBitArray(n),0,n-1,true)+1<<std::endl;
+        }
+        return true;
+    }
+    // Optional full-size real-data run. Work on a copy of an absolute-path
+    // manifest in a fresh artifact folder, never beside the camera files.
+    if(mode=="--solar-batch-check"){
+        const auto src=qEnvironmentVariable("PP_LONG_SOLAR_LIST");
+        const auto target=qEnvironmentVariable("PP_UI_ARTIFACTS");
+        verify(!src.isEmpty()&&!target.isEmpty()&&QFileInfo(src).suffix()=="smslist","missing batch list or test output");
+        QDir root(target);verify(root.exists()&&root.isEmpty(),"choose an empty artifact directory");
+        const auto path=root.filePath("input.smslist");
+        verify(QFile::copy(src,path),"copy input manifest");
+        const auto count=int(solar::sequenceImagePaths(path.toStdWString()).size());
+        auto op=qEnvironmentVariable("PP_SOLAR_TEST_DETAIL","rl");
+        auto* filter=findTool(op);
+        verify(filter&&(op=="wavelet-layers"||op=="rl"||op=="unsharp"||op=="wiener"),"invalid batch filter");
+        QVariantMap args;
+        if(op=="rl")args={{"psf",1.2},{"iterations",10},{"deringing","启用"},{"dark-mask","启用"}};
+        else if(op=="wavelet-layers")args={{"layer-1",50},{"layer-2",20},{"layer-3",10}};
+        else if(op=="wiener")args={{"strength",1.},{"psf",1.}};
+        else args={{"amount",.75}};
+        QVariantMap params{{"reference",qMax(1,qEnvironmentVariableIntValue("PP_SOLAR_TEST_REF"))},
+            {"enable-screen","1"},{"screen-mode","auto"},{"screen-threshold",60},{"screen-require-disk","1"},
+            {"enable-align","1"},{"align-mode","disk"},{"enable-photometry","1"},{"match",.85},
+            {"temporal-flat",.8},{"flat-radius",3},{"flat-scale",.16},{"flat-limit",1.35},
+            {"enable-detail","1"},{"detail-steps",storeSteps({{filter,args}})},
+            {"enable-curve","1"},{"enable-colorize","1"},{"enable-geometry","0"},
+            {"export-width",960},{"export-fps",15},{"enable-export","1"}};
+        host.resize(1460,940);host.show();
+        auto* panel=host.openTool(*findTool("script-solar-timelapse"),params,path);
+        auto* run=panel->findChild<QPushButton*>("run");
+        verify(run&&run->isEnabled(),"batch run unavailable");
+        if(qEnvironmentVariableIntValue("PP_SOLAR_PICK_CACHE")==1){
+            auto* choose=panel->findChild<QPushButton*>("chooseSolarCache");
+            choose->click();
+            auto* dialog=panel->findChild<QDialog*>("solarCacheChoice");
+            auto* test=dialog->findChild<QPushButton*>("probeSolarCache");
+            waitStudio([&]{return test->isEnabled();});
+            test->click();
+            waitStudio([&]{return dialog->property("tested").toBool();});
+            auto* table=dialog->findChild<QTableWidget*>("solarCacheTable");
+            const auto row=table->currentRow();
+            verify(row>=0&&table->item(row,4)->text()=="推荐","missing cache recommendation");
+            const auto dest=table->item(row,0)->data(Qt::UserRole).toString();
+            std::cout<<"Selected cache volume "<<QDir::toNativeSeparators(dest).left(2).toStdString()
+                     <<" write="<<table->item(row,2)->text().toStdString()<<" read="<<table->item(row,3)->text().toStdString()<<std::endl;
+            shot(*dialog,"cache-choice");
+            dialog->findChild<QPushButton*>("useSolarCache")->click();
+            verify(QDir(dest).exists()&&!dialog->isVisible(),"cache choice not applied");
+            QTest::qWait(50);
+            choose->click();
+            auto* reopened=panel->findChild<QDialog*>("solarCacheChoice");
+            verify(reopened->findChild<QTableWidget*>("solarCacheTable")->item(0,0)->data(Qt::UserRole)==dest,
+                   "selected cache folder not retained");
+            reopened->reject();
+        }
+        QElapsedTimer elapsed;elapsed.start();run->click();
+        int next=15;
+        while(!run->isEnabled()&&elapsed.elapsed()<3600000){
+            QTest::qWait(50);
+            if(elapsed.elapsed()/1000>=next){
+                std::cout<<"Processing "<<count<<" frames, elapsed "<<elapsed.elapsed()/1000<<" s"<<std::endl;
+                next+=30;
+            }
+        }
+        if(!panel->property("completed").toBool()){
+            shot(host,"failed");
+            for(auto* label:panel->findChildren<QLabel*>())if(label->isVisible())
+                std::cerr<<label->text().toUtf8().constData()<<std::endl;
+            throw std::runtime_error("full solar processing failed");
+        }
+        QDirIterator reports(root.path(),{"*.solar.json"},QDir::Files,QDirIterator::Subdirectories);
+        verify(reports.hasNext(),"missing solar result");
+        QFile file(reports.next());verify(file.open(QIODevice::ReadOnly),"open result");
+        const auto report=QJsonDocument::fromJson(file.readAll()).object();
+        const auto frames=report["linear"].toArray(),timings=report["timings"].toArray();
+        verify(!frames.isEmpty()&&frames.size()<=count&&timings.size()==3,"unexpected real-data pipeline");
+        verify(report["stamp"]==solarSequenceStamp(path),"source changed during batch");
+        std::cout<<"Input "<<count<<" exported "<<frames.size()<<" in "<<elapsed.elapsed()<<" ms"<<std::endl;
+        std::cout<<QJsonDocument(timings).toJson(QJsonDocument::Compact).constData()<<std::endl;
+        if(host.findChild<QAction*>("calibrateCompute")){
+            const auto stats=timings.last().toObject()["sharpening"].toArray();
+            verify(stats.size()==1,"missing accelerator counters");
+            const auto filterReport=stats.first().toObject();
+            verify(filterReport["operation"]==op&&filterReport["cpu_calls"].toInt()+filterReport["gpu_calls"].toInt()==frames.size(),
+                   "sharpening count differs from selected frame count");
+        }
+        return true;
+    }
+    if(mode=="--solar-scan"){
+        using namespace SolarScan;
+        const auto fine=meridianNote({{"meridian_rotated",true},{"meridian_extra_deg",-.84},
+                                     {"meridian_transition",true},{"meridian_pairs",25}});
+        verify(fine.contains("179.16°")&&fine.contains("25 对"),"fine meridian evidence missing");
+        verify(meridianNote({{"meridian_rotated",true}}).contains("180°"),"legacy meridian note changed");
+        verify(meridianNote({{"meridian_transition",true},{"meridian_pairs",0}}).contains("纹理不足"),
+               "missing fallback note for ambiguous roll");
+        QStandardPaths::setTestModeEnabled(true);
+        QCoreApplication::setApplicationName("PlanetProcessingScanTest");
+        const auto list=dir.filePath("scan.smslist");
+        QStringList paths;
+        for(int i=0;i<97;++i){
+            QImage disk(180,180,QImage::Format_Grayscale8);disk.fill(0);
+            for(int y=0;y<180;++y)for(int x=0;x<180;++x)
+                if(std::hypot(x-90,y-90)<77)disk.scanLine(y)[x]=i==10&&x>126?77:
+                    (i==61&&x>122&&y>56&&y<124)?104:155;
+            const auto path=dir.filePath(QString("disk-%1.png").arg(i));
+            verify(disk.save(path),"save test disk");paths.append(path);
+        }
+        auto write=[&](QStringList files){
+            QFile output(list);verify(output.open(QIODevice::WriteOnly|QIODevice::Truncate),"write scan list");
+            output.write((files.join('\n')+'\n').toUtf8());
+        };
+        const auto report=dir.filePath("scan.solar.json");
+        auto run=[&](bool cached,int n,bool withReport=false){
+            auto future=QtConcurrent::run(inspectFrames,list,std::make_shared<std::atomic_int>(61),
+                                          withReport?report:QString());
+            future.waitForFinished();
+            const auto result=future.resultAt(future.resultCount()-1);
+            verify(result.part==Scan::Complete&&result.frames.size()==n&&result.problem.isEmpty(),"scan incomplete");
+            verify(result.cached==cached,"wrong cache state");
+            if(!cached){
+                verify(future.resultAt(0).part==Scan::Index&&future.resultAt(0).frames[0].thumbnail.isNull(),"index delayed");
+                const auto first=future.resultAt(1);
+                verify(first.part==Scan::Batch,"no scan progress");
+                if(n>61)verify(first.offset<=61&&first.offset+first.frames.size()>61&&
+                    !first.frames[61-first.offset].thumbnail.isNull(),"priority frame not decoded first");
+            }
+            return result;
+        };
+        write(paths);
+        const auto fresh=run(false,97);
+        for(const auto& frame:fresh.frames)
+            verify(!frame.meridianTransition,"featureless disk or localized cloud caused a false flip");
+        QBitArray skip(97);
+        const auto pick=suggestedReference(fresh,skip,25,47,true);
+        verify(pick==36,"reference tie should prefer the middle");
+        skip.setBit(pick);
+        verify(suggestedReference(fresh,skip,25,47,true)!=pick,"excluded reference suggested");
+        verify(suggestedReference(fresh,skip,61,61,true)<0,"shadowed frame suggested");
+        skip.fill(true);
+        verify(suggestedReference(fresh,skip,0,96,true)<0,"suggestion outside enabled range");
+        verify(fresh.frames[61].disk.valid,"synthetic disk missing");
+        verify(!fresh.frames[10].reasons.isEmpty(),"strong shadow disrupting limb went unnoticed");
+        verify(fresh.frames[61].shadow.count()>=3&&!fresh.frames[60].shadow.any(),"wrong local cloud overlay");
+        const auto warm=run(true,97);
+        verify(warm.frames[61].shadow==fresh.frames[61].shadow,"cloud mismatch on memory reuse");
+        write(paths.mid(0,7));run(false,7);
+        write(paths);
+        QJsonObject record{{"original",62},{"flat_review",true},{"flat_peak",1.35},
+                           {"flat_issue","limit"},{"flat_applied",true},{"corrected",.57}};
+        QFile file(report);verify(file.open(QIODevice::WriteOnly),"create mock flat report");
+        file.write(QJsonDocument(QJsonObject{{"format","PlanetProcessing solar result"},
+            {"stamp",solarSequenceStamp(list)},{"linear",QJsonArray{record}}}).toJson());
+        file.close();
+        const auto disk=run(true,97,true);
+        verify(disk.frames[61].thumbnail==fresh.frames[61].thumbnail&&
+            disk.frames[61].shadow==fresh.frames[61].shadow,"wrong persistent scan data");
+        verify(disk.reportMatched&&flatReason(disk.measures.value(62)).contains("1.35"),"flat issue missing");
+        verify(run(true,97).measures.isEmpty(),"report leaked through cache");
+        QStringList meridian;
+        for(int i=0;i<6;++i){
+            QImage frame(180,180,QImage::Format_Grayscale8);frame.fill(0);
+            for(int y=0;y<180;++y)for(int x=0;x<180;++x){
+                if(std::hypot(x-90,y-90)>=77)continue;
+                const bool spot=std::hypot(x-55,y-72)<9||std::hypot(x-107,y-119)<6;
+                frame.scanLine(y)[x]=spot?90:155;
+            }
+            if(i>=3)frame=frame.transformed(QTransform().rotate(180));
+            const auto name=dir.filePath(QString("meridian-%1.png").arg(i));
+            verify(frame.save(name),"save meridian disk");meridian.append(name);
+        }
+        write(meridian);
+        const auto turns=run(false,6);
+        for(int j=0;j<6;++j)verify(turns.frames[j].meridianTransition==(j==3),"wrong meridian marker");
+        paths.swapItemsAt(61,55);write(paths);
+        const auto changed=run(false,97,true);
+        verify(!changed.reportMatched&&changed.measures.isEmpty()&&changed.frames[55].shadow.any()&&
+            !changed.frames[61].shadow.any(),"order change not recognized");
+        QImage replacement(120,140,QImage::Format_Grayscale8);replacement.fill(70);
+        verify(replacement.save(paths[55]),"replace test frame");
+        verify(run(false,97).frames[55].size==replacement.size(),"replaced frame returned stale");
+        return true;
+    }
+    if(mode=="--calibration"){
+        host.show();
+        auto* action=host.findChild<QAction*>("calibrateCompute");
+        verify(action,"missing calibration action");action->trigger();
+        auto* panel=host.findChild<QDialog*>("computeCalibration");
+        auto* button=host.findChild<QPushButton*>("rerunCalibration");
+        auto* table=host.findChild<QTableWidget*>("computeTimings");
+        verify(panel&&panel->isVisible()&&button&&table,"calibration panel missing");
+        QElapsedTimer timer;timer.start();
+        while(!button->isEnabled()&&timer.elapsed()<180000)QTest::qWait(20);
+        verify(button->isEnabled()&&table->rowCount()==10,"missing calibration results");
+        for(int i=0;i<table->rowCount();++i){
+            for(int j=0;j<table->columnCount();++j)
+                verify(table->item(i,j)&&!table->item(i,j)->text().isEmpty(),"empty timing cell");
+            std::cout<<table->item(i,0)->text().toUtf8().constData()<<" "<<table->item(i,1)->text().toUtf8().constData()
+                     <<" single="<<table->item(i,4)->text().toStdString()<<" warm="<<table->item(i,5)->text().toStdString()<<std::endl;
+        }
+        shot(*panel,"compute");panel->reject();return true;
+    }
     if(!QStringList{"--layers","--layer-targets","--astro-masks","--layer-presets","--solar-layer-sequence","--image-tray","--tray-cache","--tray-scheduling","--compare-inspector","--screen-review","--effect-switches","--toolbar","--variants","--review-tools","--timeline","--lunar-mosaic","--solar-flat"}.contains(mode))return false;
     host.resize(1460,940);host.show();QTest::qWait(15);
     QString a=dir.filePath("A.png"),b=dir.filePath("B.png"),file=dir.filePath("studio.ppworkspace"),error;
@@ -82,10 +325,47 @@ bool checkStudio(Workspace& host,const QDir& dir,QString mode){
         QFile journal(results.next());verify(journal.open(QIODevice::ReadOnly),"result");
         auto doc=QJsonDocument::fromJson(journal.readAll()).object();
         auto linear=doc["linear"].toArray();
+        auto measurements=doc["timings"].toArray();
+        verify(measurements.size()>=3&&measurements[0].toObject()["id"]=="solar-screen"&&
+               measurements[1].toObject()["id"]=="solar-photometry","solar phase timings missing");
+        for(auto phase:measurements)verify(phase.toObject()["elapsed_ms"].toInteger()>0,"bad measured duration");
         verify(linear.size()==count-int(!real.isEmpty()),"wrong linear count");
         verify(linear[2].toObject()["meter_samples"].toInt()>0&&linear[2].toObject()["flat_neighbors"].toInt()>=2,"missing signal estimate");
         verify(doc["parameters"].toObject()["reference"].toInt()==3,"preview changed reference");
         verify(linear[2].toObject()["corrected"].toDouble()>0,"missing brightness trace");
+        verify(linear[2].toObject().contains("flat_issue")&&linear[2].toObject().contains("flat_limited"),"missing flat diagnostics");
+        auto* lastReview=panel->findChild<QPushButton*>("reviewLastSolarResult");
+        verify(lastReview&&!lastReview->isHidden()&&QFileInfo(frames->property("solarReport").toString())==QFileInfo(journal.fileName()),"last export not attached to its input");
+        if(!entire&&qEnvironmentVariableIntValue("PP_CHECK_HA_SHADOW")==1){
+            lastReview->click();
+            auto* review=panel->findChild<QDialog*>("solarReview");
+            waitStudio([&]{return review&&review->property("ready").toBool();});
+            auto* filter=review->findChild<QComboBox*>("reviewFilter");
+            auto* rows=review->findChild<QTableWidget*>("reviewRows");
+            auto* overlay=review->findChild<QCheckBox*>("reviewShadowOverlay");
+            auto* picture=review->findChild<QLabel*>("reviewCurrent");
+            verify(rows&&overlay&&filter&&picture,"missing diagnostics");
+            verify(filter->currentIndex()==2&&!rows->isRowHidden(16),"did not focus last export diagnostics");
+            const auto lines=exportReview(review,dir.filePath("flat-review.csv"));
+            verify(lines.size()==count+1&&lines[17].section(',',14,14)=="1.35"&&
+                   lines[10].section(',',11,11).isEmpty(),"flat CSV mixed original and output indices");
+            filter->setCurrentIndex(1);
+            verify(!rows->isRowHidden(16),"known H-alpha cloud absent from review");
+            rows->setCurrentCell(16,1);QTest::qWait(900);
+            verify(picture->property("shadowCells").toInt()>=3,"shadow overlay missing");
+            std::cout<<"H-alpha #17 shadow cells="<<picture->property("shadowCells").toInt()
+                     <<" reason="<<rows->item(16,2)->text().toUtf8().constData()<<std::endl;
+            shot(*review,"ha-cloud-review");
+            overlay->click();verify(picture->property("shadowCells").toInt()==0,"overlay persisted");
+            filter->setCurrentIndex(2);
+            for(auto item:linear){
+                auto record=item.toObject();
+                const int row=record["original"].toInt()-1;
+                verify(row>=0&&rows->isRowHidden(row)!=record["flat_review"].toBool(),"flat flag mapped to wrong original");
+            }
+            review->reject();
+            verify(frames->selection()["excluded"]=="10","review changed manual selection");
+        }
         verify(QFileInfo(QFileInfo(journal.fileName()).dir().filePath(doc["source"].toString())).canonicalFilePath()==QFileInfo(source).canonicalFilePath(),"record source");
         QDirIterator cache(host.resultsDir,{"solar-work-*"},QDir::Dirs,QDirIterator::Subdirectories);
         verify(!cache.hasNext(),"completed flat cache not cleaned");
@@ -224,13 +504,25 @@ bool checkStudio(Workspace& host,const QDir& dir,QString mode){
         auto* panel=host.openTool(*findTool("script-solar-timelapse"),params,path);
         if(mode=="--timeline"){
             auto* frames=panel->findChild<SolarFrameList*>();
+            QElapsedTimer elapsed;elapsed.start();
             panel->findChild<QPushButton*>("openSolarTimeline")->click();
             auto* timeline=host.findChild<QWidget*>("solarTimeline");
             verify(timeline,"missing timeline");
             waitStudio([&]{return timeline->property("ready").toBool();});
+            std::cout<<"Timeline interactive in "<<elapsed.elapsed()<<" ms"<<std::endl;
             auto* cursor=timeline->findChild<QSpinBox*>("timelineFrame");
             auto* chart=timeline->findChild<QWidget*>("timelineTracks");
             verify(cursor->maximum()==total,"wrong time axis");
+            if(real&&qEnvironmentVariableIntValue("PP_WAIT_SCAN")==1){
+                auto* suggest=timeline->findChild<QPushButton*>("suggestSolarReference");
+                verify(suggest,"missing reference finder");
+                if(timeline->property("scanComplete").toBool()){
+                    suggest->click();
+                    auto text=timeline->findChild<QLabel*>("timelineStatus")->text();
+                    verify(text.contains("推荐原帧"),"real sequence should have a reference");
+                    std::cout<<"Suggested reference: "<<cursor->value()<<std::endl;
+                }
+            }
             cursor->setValue(bad-1);QTest::keyClick(chart,Qt::Key_I);
             QTest::keyClick(chart,Qt::Key_Right);QTest::keyClick(chart,Qt::Key_X);
             verify(frames->selection()["excluded"].toString()==QString::number(bad),"wrong original excluded");
@@ -244,6 +536,15 @@ bool checkStudio(Workspace& host,const QDir& dir,QString mode){
             if(real){
                 cursor->setValue(615);
                 verify(timeline->findChild<QLabel*>("timelineStatus")->text().contains("134 秒"),"missing gap");
+            }
+            if(!real||qEnvironmentVariableIntValue("PP_WAIT_SCAN")==1){
+                while(!timeline->property("scanComplete").toBool()&&elapsed.elapsed()<(real?180000:15000))QTest::qWait(20);
+                verify(timeline->property("scanComplete").toBool(),"timeline did not finish background scan");
+                verify(frames->selection()["excluded"]==QString::number(bad)&&
+                       frames->property("timelineState").toMap()["labels"]==state["labels"]&&
+                       cursor->value()==(real?615:bad+1),"background scan reset edits or selection");
+                std::cout<<"Timeline complete in "<<elapsed.elapsed()<<" ms, cache="<<timeline->property("scanCached").toBool()
+                         <<", readers="<<timeline->property("scanReaders").toInt()<<std::endl;
             }
             shot(host,"timeline");
             if(!real){
@@ -292,20 +593,51 @@ bool checkStudio(Workspace& host,const QDir& dir,QString mode){
         QElapsedTimer elapsed;elapsed.start();
         panel->findChild<QPushButton*>("reviewSolarFrames")->click();
         auto* review=panel->findChild<QDialog*>("solarReview");verify(review,"review not opened");
+        waitStudio([&]{return review->property("indexed").toBool()||review->property("ready").toBool();});
+        std::cout<<"Review list available in "<<elapsed.elapsed()<<" ms"<<std::endl;
         while(!review->property("ready").toBool()&&elapsed.elapsed()<(real?180000:10000))QTest::qWait(20);
         verify(review->property("ready").toBool(),"scan failed");
         auto* rows=review->findChild<QTableWidget*>("reviewRows");
         verify(rows->rowCount()==total&&!rows->isRowHidden(bad-1)&&rows->item(bad-1,1)->text().toInt()==bad,"anomaly not flagged");
-        std::cout<<"Scanned "<<total<<" frames in "<<elapsed.elapsed()<<" ms, flagged frame "<<bad<<std::endl;
+        auto* filter=review->findChild<QComboBox*>("reviewFilter");
+        verify(filter&&filter->count()==5&&filter->itemText(4).contains("翻中天"),"missing review categories");
+        filter->setCurrentIndex(2);
+        verify(rows->isRowHidden(bad-1)&&rows->currentRow()<0,"unrelated flat report leaked into review");
+        filter->setCurrentIndex(3);
+        verify(!rows->isRowHidden(0)&&rows->currentRow()>=0,"cannot browse all frames");
+        filter->setCurrentIndex(0);
+        std::cout<<"Scanned "<<total<<" frames in "<<elapsed.elapsed()<<" ms, flagged frame "<<bad
+                 <<", cache="<<review->property("scanCached").toBool()<<std::endl;
         rows->setCurrentCell(bad-1,1);QTest::qWait(real?1200:200);
         shot(*review,"review");
         rows->item(bad-1,0)->setCheckState(Qt::Unchecked);
         review->findChild<QAction*>("undoReview")->trigger();
         verify(rows->item(bad-1,0)->checkState()==Qt::Checked,"undo before applying");
         review->findChild<QAction*>("redoReview")->trigger();
+        const auto lines=exportReview(review,dir.filePath("solar-review.csv"));
+        verify(lines.size()==total+1&&lines[bad].startsWith(QString("%1,%1,0,").arg(bad))&&
+               lines[1].startsWith("1,1,1,"),"review filter or exclusion corrupted CSV");
+        if(real)verify(lines[615].section(',',5,5).toDouble()==134,"timeline gap missing in CSV");
         review->findChild<QPushButton*>("applyReview")->click();QTest::qWait(50);
         auto* screen=panel->findChild<SolarFrameList*>();
         verify(screen->selection()["excluded"]==QString::number(bad),"review did not update manual selection");
+        panel->findChild<QPushButton*>("chooseSolarCache")->click();
+        auto* locations=panel->findChild<QDialog*>("solarCacheChoice");
+        verify(locations,"cache chooser did not open");
+        auto* probe=locations->findChild<QPushButton*>("probeSolarCache");
+        auto* drives=locations->findChild<QTableWidget*>("solarCacheTable");
+        waitStudio([&]{return probe->isEnabled();});
+        verify(drives&&drives->rowCount()>=1&&drives->currentRow()==0,"cache candidates missing");
+        if(qEnvironmentVariableIntValue("PP_TEST_CACHE_SPEED")==1){
+            probe->click();
+            waitStudio([&]{return locations->property("tested").toBool();});
+            for(int i=0;i<drives->rowCount();++i)
+                std::cout<<drives->item(i,0)->text().left(14).toStdString()<<" write="<<drives->item(i,2)->text().toStdString()
+                         <<" read="<<drives->item(i,3)->text().toStdString()<<" "<<drives->item(i,4)->text().toStdString()<<std::endl;
+            verify(drives->item(drives->currentRow(),4)->text()=="推荐","no disk recommendation");
+            shot(*locations,"cache-choice");
+        }
+        locations->reject();
         panel->findChild<QPushButton*>("estimateExport")->click();
         auto* estimate=panel->findChild<QDialog*>("solarEstimate");verify(estimate,"estimate not opened");
         waitStudio([&]{return estimate->property("ready").toBool();});shot(*estimate,"estimate");

@@ -3,6 +3,7 @@
 
 pub mod derotate;
 mod gpu;
+pub mod performance;
 pub mod post;
 mod sampling;
 pub mod sharpen;
@@ -20,6 +21,36 @@ pub enum ComputePolicy {
 }
 
 impl ComputePolicy {
+    // Multi-scale and projection passes repeatedly stream full-sized buffers.
+    // On shared-memory adapters this competes with the CPU for bandwidth.
+    // Keep explicit device requests intact, including for parity tests.
+    fn bandwidth_device(self, large_enough: bool) -> Option<Option<usize>> {
+        self.choose_bandwidth_device(large_enough, || {
+            static DISCRETE: OnceLock<Option<usize>> = OnceLock::new();
+            *DISCRETE.get_or_init(|| {
+                std::panic::catch_unwind(|| {
+                    gpu::hardware_candidates(None)
+                        .into_iter()
+                        .find(|(_, a)| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu)
+                        .map(|(index, _)| index)
+                })
+                .unwrap_or(None)
+            })
+        })
+    }
+
+    fn choose_bandwidth_device(
+        self,
+        large_enough: bool,
+        discrete: impl FnOnce() -> Option<usize>,
+    ) -> Option<Option<usize>> {
+        match self {
+            Self::Gpu(index) => Some(index),
+            Self::Auto if large_enough => discrete().map(Some),
+            _ => None,
+        }
+    }
+
     pub fn from_env() -> Self {
         Self::parse(env::var("PP_COMPUTE_BACKEND").as_deref().unwrap_or(""))
     }
@@ -128,6 +159,23 @@ impl Compute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bandwidth_policy_respects_explicit_devices_and_skips_small_jobs() {
+        let auto = ComputePolicy::Auto;
+        assert_eq!(auto.choose_bandwidth_device(true, || None), None);
+        assert_eq!(
+            auto.choose_bandwidth_device(true, || Some(2)),
+            Some(Some(2))
+        );
+        assert_eq!(auto.choose_bandwidth_device(false, || panic!()), None);
+        assert_eq!(ComputePolicy::Cpu.bandwidth_device(true), None);
+        assert_eq!(ComputePolicy::Gpu(None).bandwidth_device(false), Some(None));
+        assert_eq!(
+            ComputePolicy::Gpu(Some(3)).bandwidth_device(true),
+            Some(Some(3))
+        );
+    }
 
     #[test]
     fn policy_and_cpu_fallback() {

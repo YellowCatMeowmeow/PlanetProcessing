@@ -105,15 +105,21 @@ sms::Image levels(sms::Image im,const Params& p){
     stretch.mode=PP_STRETCH_LEVELS;
     stretch.black=black;stretch.white=white;
     stretch.gamma=1/inverseGamma;stretch.channel=index;
-    return pp::rust::stretch(std::move(im),stretch);
+    im=pp::rust::stretch(std::move(im),stretch);
 #else
     const int step=index<0?1:im.c;
     for(size_t i=std::max(0,index);i<im.p.size();i+=step){
         const double v=std::clamp((im.p[i]-black)/(white-black),0.,1.);
         im.p[i]=float(inverseGamma==1?v:std::pow(v,inverseGamma));
     }
-    return im;
 #endif
+    const double low=number(p,"out-black",0,0,1),high=number(p,"out-white",1,0,1);
+    if(low!=0||high!=1){
+        const int stride=index<0?1:im.c;
+        for(size_t i=std::max(0,index);i<im.p.size();i+=stride)
+            im.p[i]=float(std::lerp(low,high,double(im.p[i])));
+    }
+    return im;
 }
 sms::Image canvas(const sms::Image& im,const Params& p){
     const auto margin=[&](const char* key){return int(number(p,key,0,0,2500));};
@@ -265,14 +271,28 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
     std::vector<float> gain;
     if(!spectrum){
         gain.resize(bins.size());
-        auto wrap=[](double x){return std::remainder(x,1.);};
+        // Squared wrapped distances are separable. Compute them once per
+        // row/column instead of four remainder calls per peak and pixel.
+        auto axis=[](int count,double frequency){
+            std::vector<std::array<double,2>> distances(count);
+            for(int i=0;i<count;++i){
+                const double a=std::remainder(double(i)/count-frequency,1.);
+                const double b=std::remainder(double(i)/count+frequency,1.);
+                distances[i]={a*a,b*b};
+            }
+            return distances;
+        };
+        struct Kernel {std::vector<std::array<double,2>> x,y;double scale,amount;};
+        std::vector<Kernel> kernels;
+        for(const auto& peak:peaks)
+            kernels.push_back({axis(w,peak.fx),axis(h,peak.fy),2*peak.sigma*peak.sigma,peak.amount});
         #pragma omp parallel for if(w*h>350000)
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){
-            const double u=double(x)/w,v=double(y)/h;
             double k=1;
-            for(auto peak:peaks){
-                auto dist=[&](double sign){const double dx=wrap(u-sign*peak.fx),dy=wrap(v-sign*peak.fy);return dx*dx+dy*dy;};
-                k*=1-peak.amount*std::exp(-std::min(dist(1),dist(-1))/(2*peak.sigma*peak.sigma));
+            for(const auto& kernel:kernels){
+                const auto& dx=kernel.x[x];const auto& dy=kernel.y[y];
+                const double d=std::min(dx[0]+dy[0],dx[1]+dy[1]);
+                if(d<40*kernel.scale)k*=1-kernel.amount*std::exp(-d/kernel.scale);
             }
             gain[size_t(y)*w+x]=float(k);
         }

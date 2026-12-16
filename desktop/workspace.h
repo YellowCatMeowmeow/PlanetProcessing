@@ -41,6 +41,7 @@ public:
     ~Workspace() override;
     void openLunarMosaic(QStringList paths);
     void openAsset(const QString& path,bool recordRecent=true,bool asCopy=false);
+    QMdiSubWindow* openAnimation(const QString& path);
     LayoutController* workbench() const{return panes;}
     QList<QMdiSubWindow*> workspaceWindows() const;
     QMdiSubWindow* openTool(const Tool&,const QVariantMap& preset={},const QString& target={},
@@ -129,7 +130,6 @@ private:
     void solarTransitReview(const QString&);
     void addResult(const Tool&,const QString& output,const QByteArray& data,
                    QMdiSubWindow* target,const QString& input,bool copy,bool openAnalysis=true);
-    QMdiSubWindow* openAnimation(const QString& path);
     void analysisPlot(const QString& path);
     void showStackResults(const QStringList& paths);
     void compareStackResults(const QString& left,const QString& right);

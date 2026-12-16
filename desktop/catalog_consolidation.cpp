@@ -78,7 +78,7 @@ void installConsolidatedTools(QVector<Tool>& tools){
     stretch.fields.prepend(choice("stretch-mode","拉伸方式",{"midtones","auto","levels","gamma","normalize"},
         {"手动中间调","自动百分位","分通道色阶","伽马与增益","范围归一化"}));
     stretch.fields<<fieldsFrom(tool(tools,"autostf"),{"blend","black-percent","white-percent"})
-        <<fieldsFrom(tool(tools,"panel-levels"),{"gamma","channel"})<<fieldsFrom(tool(tools,"menu-gamma"),{"gain","offset"})
+        <<fieldsFrom(tool(tools,"panel-levels"),{"gamma","channel","out-black","out-white"})<<fieldsFrom(tool(tools,"menu-gamma"),{"gain","offset"})
         <<fieldsFrom(tool(tools,"imppg-normal"),{"low","high"});
     tool(tools,"imppg-points").name="多点色调曲线";
     auto resize=fieldsFrom(tool(tools,"panel-dimensions"),{"width","height","aspect","kernel","sequence-output"});
@@ -123,7 +123,7 @@ bool variantFieldVisible(const QString& id,const QString& key,const QString& mod
         if(key=="black"||key=="white")return mode=="midtones"||mode=="levels";
         if(key=="mid")return mode=="midtones";
         if(key=="gamma")return mode=="gamma"||mode=="levels";
-        if(key=="channel")return mode=="levels";
+        if(key=="channel"||key=="out-black"||key=="out-white")return mode=="levels";
         if(key=="gain"||key=="offset")return mode=="gamma";
         if(key=="low"||key=="high")return mode=="normalize";
         if(QStringList{"blend","black-percent","white-percent"}.contains(key))return mode=="auto";

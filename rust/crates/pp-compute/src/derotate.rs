@@ -141,14 +141,20 @@ impl Compute {
         {
             return Err(Error::Input);
         }
-        let wanted = if cpu_only {
+        let wanted = if cpu_only || (self.policy() == ComputePolicy::Auto && frame_count < 2) {
             None
+        } else if self.policy() == ComputePolicy::Auto
+            && let Some(use_gpu) = crate::performance::choose(
+                "derotate",
+                s,
+                frame_count as f64 / 4.,
+                self.derotation_gpu.get().is_none(),
+            )
+        {
+            use_gpu.then_some(None)
         } else {
-            match self.policy() {
-                ComputePolicy::Gpu(index) => Some(index),
-                ComputePolicy::Auto if s.pixels() >= 512 * 512 && frame_count > 1 => Some(None),
-                _ => None,
-            }
+            self.policy()
+                .bandwidth_device(s.pixels() >= 512 * 512 && frame_count > 1)
         };
         if let Some(index) = wanted {
             let result = gpu_call(|| {

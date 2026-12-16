@@ -1,4 +1,6 @@
 #include "solar.hpp"
+#include "gif_writer.hpp"
+#include "registration.hpp"
 #include "temporal_flat.hpp"
 #include "core.h"
 #include "sequence.h"
@@ -7,17 +9,21 @@
 #include <windows.h>
 #include <shlwapi.h>
 #include <fstream>
+#include <future>
+#include <thread>
 #include <sstream>
 #include <iomanip>
 #include <regex>
 #include <numeric>
 
 namespace solar {
-static sms::Image stackImage(const Image& image){
-    sms::Image result;
-    result.w=image.w;result.h=image.h;result.c=image.color()?3:1;
-    result.p=image.color()?image.rgb:image.p;
-    return result;
+static void writeFrameFits(const fs::path& path,const Image& image,const sms::Observation& observation){
+    const bool rgb=image.color();
+    sms::writeFitsRows(path,image.w,image.h,rgb?3:1,observation,[&](int c,int y,float* line){
+        const size_t start=size_t(y)*image.w;
+        if(!rgb)std::copy_n(image.p.data()+start,image.w,line);
+        else for(int x=0;x<image.w;++x)line[x]=image.rgb[(start+x)*3+c];
+    });
 }
 Image readFrame(const Sequence& sequence,size_t index){
     const auto& frame=sequence.frames.at(index);
@@ -29,13 +35,60 @@ Image readFrame(const Sequence& sequence,size_t index){
     else image.p=std::move(decoded.p);
     return image;
 }
+
+namespace {
+bool keepFlatSamples(const Sequence& sequence,const Settings& settings){
+    if(sequence.recording||!settings.flat.strength||!settings.linear)return false;
+    MEMORYSTATUSEX state{};state.dwLength=sizeof(state);
+    if(!GlobalMemoryStatusEx(&state))return false;
+    const auto budget=std::min<uint64_t>(256ull*1024*1024,state.ullAvailPhys/12);
+    return state.ullAvailPhys>1024ull*1024*1024&&
+        sequence.frames.size()<=budget/(flatSampleSize*flatSampleSize*sizeof(float));
+}
+
+// Only one read can be in flight. The current frame is still measured in
+// input order, which matters for alignment, progress and per-frame failures.
+class NextImage {
+    const Sequence& source;
+    bool enabled=false;
+    size_t pending=0;
+    std::future<Image> task;
+public:
+    explicit NextImage(const Sequence& s):source(s){
+        if(s.recording||s.frames.size()<6||s.w<=0||s.h<=0||std::thread::hardware_concurrency()<3)return;
+        if(const auto option=_wgetenv(L"PP_SOLAR_PREFETCH");option&&wcscmp(option,L"0")==0)return;
+        MEMORYSTATUSEX state{};state.dwLength=sizeof(state);
+        // Leave room for the reference, processing buffers, and other apps.
+        const uint64_t estimate=uint64_t(s.w)*s.h*24;
+        enabled=estimate<=256ull*1024*1024&&GlobalMemoryStatusEx(&state)
+            &&state.ullAvailPhys>512ull*1024*1024+estimate*6;
+    }
+    Image get(size_t index){
+        if(task.valid()&&pending==index)return task.get();
+        return readFrame(source,index);
+    }
+    void prepare(size_t index){
+        if(!enabled||index>=source.frames.size()||task.valid())return;
+        try{
+            pending=index;
+            task=std::async(std::launch::async,[file=source.frames[index].path]{return readImage(file);});
+        }catch(const std::exception&){enabled=false;}
+    }
+};
+}
+
 static sms::Observation observation(const Sequence& sequence,size_t index){
     const auto& frame=sequence.frames[index];
     if(!sequence.recording)return sms::readObservation(frame.path);
     if(!sequence.recording->info.hasTimestamps)return {};
     return sms::referenceObservation({},sequence.recording->timestamp(frame.recordingIndex),"SER UTC");
 }
-static double quantile(std::vector<double> v,double p=.5){if(v.empty())return 0;std::sort(v.begin(),v.end());return v[size_t(std::clamp(p,0.,1.)*(v.size()-1))];}
+static double quantile(std::vector<double> v,double p=.5){
+    if(v.empty())return 0;
+    const auto rank=v.begin()+size_t(std::clamp(p,0.,1.)*(v.size()-1));
+    std::nth_element(v.begin(),rank,v.end());
+    return *rank;
+}
 std::vector<fs::path> sequenceImagePaths(const fs::path& folder){
     std::vector<fs::path> paths;
     if(fs::is_regular_file(folder)&&_wcsicmp(folder.extension().c_str(),L".smslist")==0){
@@ -88,11 +141,74 @@ Sequence loadSequence(const fs::path& folder,bool measureReference){
     }
     throw std::runtime_error("All images in the selected folder are unreadable");
 }
+DiskTiles diskTiles(const Image& image,Disk d){
+    DiskTiles result{};
+    if(!d.valid||d.r<24||image.empty())return result;
+    std::array<float,81> levels;
+    levels.fill(-1);
+    std::vector<double> pool;
+    for(int y=-4;y<=4;++y)for(int x=-4;x<=4;++x){
+        if(x*x+y*y>20)continue;
+        double sum=0;
+        int count=0;
+        for(int j=-3;j<=3;++j)for(int i=-3;i<=3;++i){
+            const int px=int(std::round(d.x+d.r*(.18*x+.022*i)));
+            const int py=int(std::round(d.y+d.r*(.18*y+.022*j)));
+            if(px<0||py<0||px>=image.w||py>=image.h)continue;
+            sum+=image.at(px,py);++count;
+        }
+        if(count<40)continue;
+        if(!std::isfinite(sum)||sum<0)continue;
+        levels[(y+4)*9+x+4]=float(sum/count);
+        pool.push_back(sum/count);
+    }
+    if(pool.size()<55)return result;
+    double median=quantile(pool);
+    if(!(median>1.e-5))return result;
+    for(size_t i=0;i<levels.size();++i)
+        if(levels[i]>=0)
+            result[i]=uint8_t(std::clamp(128*levels[i]/median+.5,1.,255.));
+    return result;
+}
+
+double localizedShadow(const DiskTiles& current,std::span<const DiskTiles* const> neighbors,ShadowCells* cells){
+    if(cells)cells->reset();
+    if(!current[40]||neighbors.size()<2)return 0;
+    // Compare the same parts of the disk. Suppress isolated sunspots and bright events
+    // by requiring a connected dark patch of at least three tiles.
+    std::array<double,81> dark{};
+    std::vector<double> baseline;
+    for(int i=0;i<81;++i){
+        if(!current[i])continue;
+        baseline.clear();
+        for(auto* adjacent:neighbors)if((*adjacent)[i])baseline.push_back((*adjacent)[i]);
+        if(baseline.size()>=2)dark[i]=1-current[i]/quantile(baseline);
+    }
+    double worst=0;
+    for(int i=0;i<81;++i){
+        if(dark[i]<=worst&&(!cells||dark[i]<shadowThreshold))continue;
+        double a=0,b=0;
+        for(int j:{i-9,i+9,i-1,i+1}){
+            if(j<0||j>=81||std::abs(j%9-i%9)>1)continue;
+            if(dark[j]>a){b=a;a=dark[j];}
+            else b=std::max(b,dark[j]);
+        }
+        worst=std::max(worst,std::min(dark[i],b));
+        if(cells&&dark[i]>=shadowThreshold&&b>=shadowThreshold){
+            cells->set(i);
+            for(int j:{i-9,i+9,i-1,i+1})
+                if(j>=0&&j<81&&std::abs(j%9-i%9)<=1&&dark[j]>=shadowThreshold)cells->set(j);
+        }
+    }
+    return worst;
+}
+
 Metrics measure(const Image& image,const fs::path& path){
     Metrics m;m.w=image.w;m.h=image.h;m.disk=detectDisk(image);Image work=thumbnail(image,640);double sx=double(image.w)/work.w,sy=double(image.h)/work.h;
     std::vector<double> values;std::vector<uint8_t> mask(work.p.size(),1);values.reserve(work.p.size());
     for(int y=0;y<work.h;++y)for(int x=0;x<work.w;++x){bool inside=!m.disk.valid||std::hypot(x*sx-m.disk.x,y*sy-m.disk.y)<m.disk.r*.82;mask[size_t(y)*work.w+x]=inside;if(inside)values.push_back(work.at(x,y));}
     if(values.empty()){m.reason="Empty measurement region";return m;}double p10=quantile(values,.10),p90=quantile(values,.90);m.brightness=quantile(values);m.contrast=(p90-p10)/std::max(1e-6,m.brightness);
+    m.tiles=diskTiles(image,m.disk);
     double sharp=0,count=0,clip=0,span=std::max(1e-5,p90-p10);std::vector<double> rows(work.h),cols(work.w),rn(work.h),cn(work.w);
     for(int y=1;y<work.h-1;++y)for(int x=1;x<work.w-1;++x){size_t i=size_t(y)*work.w+x;if(!mask[i])continue;double centre=work.p[i];double lap=(work.p[i-1]+work.p[i+1]+work.p[i-work.w]+work.p[i+work.w]-4*centre)/span;sharp+=lap*lap;++count;if(centre>=.9999)++clip;
         if(mask[i-work.w]){rows[y]+=std::abs(centre-work.p[i-work.w])/span;++rn[y];}if(mask[i-1]){cols[x]+=std::abs(centre-work.p[i-1])/span;++cn[x];}}
@@ -107,7 +223,8 @@ void scoreQuality(std::vector<Frame>& frames){
     std::vector<double> sharp,bright,contrast,width,height,seam,as;int disks=0,n=0;
     for(auto& f:frames)if(f.readable){const auto& m=f.metrics;sharp.push_back(m.sharpness);bright.push_back(m.brightness);contrast.push_back(m.contrast);width.push_back(m.w);height.push_back(m.h);seam.push_back(m.seam);if(m.asQuality>=0)as.push_back(m.asQuality);disks+=m.disk.valid;++n;}
     double sm=quantile(sharp),bm=quantile(bright),cm=quantile(contrast),wm=quantile(width),hm=quantile(height),em=quantile(seam),am=quantile(as);
-    for(auto& f:frames){auto& m=f.metrics;if(!f.readable){m.score=0;continue;}std::vector<std::string> reasons;
+    for(size_t index=0;index<frames.size();++index){
+        auto& f=frames[index];auto& m=f.metrics;if(!f.readable){m.score=0;continue;}std::vector<std::string> reasons;
         double a=std::clamp(85+35*std::log2(std::max(m.sharpness,1e-9)/std::max(sm,1e-9)),0.,100.);
         double b=std::clamp(100-65*std::abs(std::log2(std::max(m.brightness,1e-6)/std::max(bm,1e-6))),0.,100.);
         double c=std::clamp(90-45*std::abs(std::log2(std::max(m.contrast,1e-6)/std::max(cm,1e-6))),0.,100.);
@@ -119,11 +236,22 @@ void scoreQuality(std::vector<Frame>& frames){
         if(structure<20)m.score=std::min(m.score,30.);else if(structure<40)m.score=std::min(m.score,48.);else if(structure<55)m.score=std::min(m.score,58.);
         if(a<12)m.score=std::min(m.score,42.);else if(a<25)m.score=std::min(m.score,58.);
         if(a<45)reasons.push_back("blur");if(b<45)reasons.push_back("brightness");if(structure<55)reasons.push_back("canvas/seam");if(m.clipped>.01)reasons.push_back("clipped highlights");
+        if(m.disk.valid){
+            std::vector<const DiskTiles*> neighbors;
+            for(size_t j=index>5?index-5:0;j<std::min(frames.size(),index+6);++j)
+                if(j!=index&&frames[j].readable)neighbors.push_back(&frames[j].metrics.tiles);
+            const double shadow=localizedShadow(m.tiles,neighbors);
+            if(shadow>=shadowThreshold){
+                m.score=std::min(m.score,45.);
+                reasons.push_back("local shadow / possible cloud "+std::to_string(int(std::round(shadow*100)))+"%");
+            }
+        }
         m.reason.clear();for(auto& reason:reasons){if(!m.reason.empty())m.reason+="; ";m.reason+=reason;}
     }
 }
 uint64_t analysisSignature(const Sequence& s,const Settings& settings){
     uint64_t h=1469598103934665603ull;auto add=[&](uint64_t v){h^=v;h*=1099511628211ull;};add(s.reference);add(int(settings.mode));add(settings.jitterWindow);add(settings.brightnessWindow);
+    add(settings.meridianFlip);
     for(auto& f:s.frames){add(f.enabled);for(auto c:f.path.native())add(c);}return h;
 }
 static Image alignedThumb(const Image& image,int w,int h,const Transform& transform,int maximum=512){
@@ -131,37 +259,100 @@ static Image alignedThumb(const Image& image,int w,int h,const Transform& transf
     double scale=std::min(1.,double(maximum)/std::max(w,h));int tw=std::max(1,int(std::round(w*scale))),th=std::max(1,int(std::round(h*scale)));double tx=double(tw)/w,ty=double(th)/h;
     Transform t=transform;t.a*=tx/sourceX;t.b*=tx/sourceY;t.c*=ty/sourceX;t.d*=ty/sourceY;t.tx*=tx;t.ty*=ty;return warp(reduced,tw,th,t);
 }
-static Image detail(Image in,const Disk& disk,int fullWidth,int fullHeight){
-    Image low=blur(in,std::max(6.,std::min(in.w,in.h)*.04));for(size_t i=0;i<in.p.size();++i)in.p[i]/=std::max(.02f,low.p[i]);low=blur(in,3);
-    double sx=double(fullWidth)/in.w,sy=double(fullHeight)/in.h;
-    for(int y=0;y<in.h;++y)for(int x=0;x<in.w;++x){double feather=disk.valid?std::clamp((.82-std::hypot(x*sx-disk.x,y*sy-disk.y)/disk.r)/.08,0.,1.):1;in.at(x,y)=float((in.at(x,y)-low.at(x,y))*feather);}return in;
-}
 void analyze(Sequence& original,const Settings& settings,Progress progress,const std::atomic_bool* cancel){
     if(original.frames.empty()||original.reference>=original.frames.size())throw std::runtime_error("Invalid sequence/reference");
     Sequence s=original;Image reference=readFrame(s,s.reference);s.w=reference.w;s.h=reference.h;s.profile=profile(reference,settings.black,settings.white);
     if((settings.mode==AlignMode::Hybrid||settings.mode==AlignMode::Disk)&&!s.profile.disk.valid)throw std::runtime_error("No full solar disk detected. Select local texture alignment for closeups.");
-    double nan=std::numeric_limits<double>::quiet_NaN();std::vector<double> px(s.frames.size(),nan),py(px),rawGain(s.frames.size(),1);Image previous;double previousX=0,previousY=0;
+    std::vector<double> rawGain(s.frames.size(),1);
+    AdjacentDiskTracker tracker(s.profile.disk.r);
+    MeridianTracker meridian;
+    size_t previousDisk=s.frames.size();
+    double cumulativeRoll=0;
+    const bool detectFlip=settings.meridianFlip&&(settings.mode==AlignMode::Hybrid||settings.mode==AlignMode::Disk);
     if(progress)progress(0,s.frames.size(),L"分析配准与质量");
+    NextImage reader(s);
+    bool reuse=keepFlatSamples(s,settings);
     for(size_t i=0;i<s.frames.size();++i){checkCancel(cancel);auto& f=s.frames[i];try{
-        Image loaded;if(i!=s.reference)loaded=readFrame(s,i);const Image& source=i==s.reference?reference:loaded;
+        f.flatSample.reset();
+        f.halfTurn=f.meridianTransition=false;
+        f.sameScore=f.oppositeScore=0;
+        f.meridianStep=f.meridianExtra=0;f.meridianPairs=0;
+        Image loaded;if(i!=s.reference)loaded=reader.get(i);const Image& source=i==s.reference?reference:loaded;
+        if(i+1!=s.reference)reader.prepare(i+1);
         f.metrics=measure(source,f.path);f.readable=true;
+        if(reuse&&f.enabled&&!source.color()){
+            const auto ext=f.path.extension();
+            if(_wcsicmp(ext.c_str(),L".tif")==0||_wcsicmp(ext.c_str(),L".tiff")==0){
+                try{f.flatSample=sampleFlatSource(source);}
+                catch(const std::bad_alloc&){reuse=false;for(auto& frame:s.frames)frame.flatSample.reset();}
+            }
+        }
         Profile current=profile(source,.25,99.75,&f.metrics.disk);rawGain[i]=std::clamp(s.profile.mid/std::max(1e-8,current.mid),.35,2.85);
         if(settings.mode==AlignMode::None||settings.mode==AlignMode::Texture)f.transform=diskTransform(source,reference,{},{});else f.transform=diskTransform(source,reference,f.metrics.disk,s.profile.disk);
         f.confidence=settings.mode==AlignMode::None?1:(f.metrics.disk.valid?1:0);
-        if(settings.mode==AlignMode::Texture){auto work=alignedThumb(source,s.w,s.h,f.transform);auto shift=phaseShift(resize(reference,work.w,work.h),work);double sx=double(s.w)/work.w,sy=double(s.h)/work.h;
-            if(shift.confidence>.06&&std::hypot(shift.x*sx,shift.y*sy)<std::min(s.w,s.h)*.3){f.transform.tx-=shift.x*sx;f.transform.ty-=shift.y*sy;f.confidence=shift.confidence;}else f.confidence=0;
-        }else if(settings.mode==AlignMode::Hybrid&&f.enabled&&f.metrics.disk.valid&&std::abs(std::log(double(source.w)/s.w))<.08&&std::abs(std::log(double(source.h)/s.h))<.08){
-            auto work=detail(alignedThumb(source,s.w,s.h,f.transform),s.profile.disk,s.w,s.h);
-            if(previous.empty()){px[i]=previousX;py[i]=previousY;previous=std::move(work);}else{
-                auto shift=phaseShift(previous,work);double sx=double(s.w)/work.w,sy=double(s.h)/work.h;
-                if(shift.confidence>.15&&std::hypot(shift.x*sx,shift.y*sy)<12){previousX+=shift.x*sx;previousY+=shift.y*sy;px[i]=previousX;py[i]=previousY;previous=std::move(work);f.confidence=shift.confidence;}else f.confidence=0;
+        if(detectFlip&&(f.enabled||i==s.reference)){
+            auto match=meridian.observe(source,f.metrics.disk);
+            f.halfTurn=match.rotated;f.meridianTransition=match.transition;
+            f.sameScore=match.same;f.oppositeScore=match.opposite;
+            if(match.transition&&previousDisk<s.frames.size()){
+                // Read the last reliable frame only on a flip. A missing
+                // neighbour must not cause a good current frame to be dropped.
+                try{
+                    Image prior;
+                    if(previousDisk!=s.reference)prior=readFrame(s,previousDisk);
+                    const auto roll=meridianRoll(previousDisk==s.reference?reference:prior,
+                        s.frames[previousDisk].metrics.disk,source,f.metrics.disk);
+                    f.meridianStep=roll.degrees;f.meridianPairs=roll.pairs;
+                    cumulativeRoll+=roll.degrees;
+                }catch(const std::runtime_error&){/* retain nominal half-turn */}
             }
+            if(match.accepted)previousDisk=i;
+            f.meridianExtra=cumulativeRoll;
         }
+        if(settings.mode==AlignMode::Texture&&i!=s.reference){
+            Shift shift;
+            if(source.w==s.w&&source.h==s.h)shift=textureShift(reference,source);
+            else{
+                auto work=alignedThumb(source,s.w,s.h,f.transform);
+                shift=textureShift(resize(reference,work.w,work.h),work);
+                shift.x*=double(s.w)/work.w;shift.y*=double(s.h)/work.h;
+            }
+            f.transform.tx-=shift.x;f.transform.ty-=shift.y;f.confidence=shift.confidence;
+        }else if(settings.mode==AlignMode::Hybrid&&f.enabled){
+            tracker.observe(i,source,f.metrics.disk,f.meridianTransition);
+        }
+        if(i==s.reference)f.confidence=1;
     }catch(const std::exception& e){f.readable=false;f.enabled=false;f.metrics={};f.metrics.reason=e.what();f.confidence=0;}
         if(progress)progress(i+1,s.frames.size(),L"分析配准与质量");
     }
     checkCancel(cancel);
-    if(settings.mode==AlignMode::Hybrid){auto dx=jitterCorrections(px,s.reference,settings.jitterWindow),dy=jitterCorrections(py,s.reference,settings.jitterWindow);for(size_t i=0;i<s.frames.size();++i){s.frames[i].transform.tx+=dx[i];s.frames[i].transform.ty+=dy[i];}}
+    // Measure jitter in each segment's camera axes, never across the flip.
+    if(settings.mode==AlignMode::Hybrid){
+        const auto offsets=tracker.corrections(s.frames.size(),s.reference,settings.jitterWindow);
+        for(size_t i=0;i<s.frames.size();++i){
+            s.frames[i].transform.tx+=offsets[i].x;s.frames[i].transform.ty+=offsets[i].y;
+        }
+    }
+    if(detectFlip){
+        const bool reverseAxes=s.frames[s.reference].halfTurn;
+        const double referenceRoll=s.frames[s.reference].meridianExtra;
+        const auto center=s.profile.disk;
+        for(auto& f:s.frames){
+            if(!f.readable||!f.enabled)continue;
+            f.halfTurn^=reverseAxes;
+            f.meridianExtra-=referenceRoll;
+            if(!f.halfTurn&&f.meridianExtra==0)continue;
+            // Compose the rotation with disk registration before sampling
+            // either temporal-flat thumbnails or full-resolution pixels.
+            const auto rot=northTransform(center,-f.meridianExtra,false);
+            const double sign=f.halfTurn?-1.:1.;
+            const double c=sign*rot.a,sn=sign*rot.c;
+            const auto t=f.transform;
+            const double x=t.tx-center.x,y=t.ty-center.y;
+            f.transform={c*t.a-sn*t.c,c*t.b-sn*t.d,sn*t.a+c*t.c,sn*t.b+c*t.d,
+                         center.x+c*x-sn*y,center.y+sn*x+c*y};
+        }
+    }
     std::vector<size_t> enabled;std::vector<double> logGain;
     for(size_t i=0;i<s.frames.size();++i)if(s.frames[i].enabled&&s.frames[i].readable){enabled.push_back(i);logGain.push_back(std::log(rawGain[i]));}
     auto trend=smooth(logGain,settings.brightnessWindow);
@@ -180,10 +371,12 @@ static void settingsWrite(std::ostream& o,const Settings& s){
     o<<'\n';
     o<<"SOLAR 1 "<<s.stfEnabled<<' '<<s.stfExport<<' '<<s.stfShadows<<' '<<s.stfMidtones<<' '<<s.stfHighlights<<' '<<s.northCalibrated<<' '<<s.northUp<<' '<<s.solarMirror<<' '<<s.showAxis<<' '<<s.showGrid<<' '<<s.showGong<<' '<<s.northAngle<<' '<<s.gongOpacity<<' '<<s.captureUtcOffset<<' '<<std::quoted(s.observationUtc)<<' '<<std::quoted(s.gongUtc)<<' '<<std::quoted(s.gongId)<<' '<<std::quoted(s.gongPath)<<' '<<std::quoted(s.northReference)<<'\n';
     o<<"PLAYBACK 1 "<<s.fps<<'\n';
+    if(s.meridianFlip)o<<"MERIDIAN 1 "<<bool(s.flat.strength)<<'\n';
     auto& f=s.flat;
     if(f.strength){
-        o<<"FLAT 2 "<<f.strength<<' '<<f.radius<<' '<<f.scale<<' '<<f.limit<<' '<<f.anchor<<' '<<f.gap;
+        o<<"FLAT "<<(f.recoverDisk?3:2)<<' '<<f.strength<<' '<<f.radius<<' '<<f.scale<<' '<<f.limit<<' '<<f.anchor<<' '<<f.gap;
         for(auto r:{f.meter,f.protect})o<<' '<<r.x<<' '<<r.y<<' '<<r.w<<' '<<r.h;
+        if(f.recoverDisk)o<<' '<<f.recoverDisk;
         o<<'\n';
     }
 }
@@ -214,17 +407,24 @@ static void settingsRead(std::istream& in,Settings& s,int version){
     if(!s.observationUtc.empty()&&!parseUtc(s.observationUtc))throw std::runtime_error("Invalid observation UTC");
     if(!s.gongUtc.empty()&&!parseUtc(s.gongUtc))throw std::runtime_error("Invalid GONG UTC");
     if(version>=4){in>>marker>>schema>>s.fps;if(!in||marker!="PLAYBACK"||schema!=1||!std::isfinite(s.fps)||s.fps<.01||s.fps>1000)throw std::runtime_error("Invalid playback FPS");}
-    if(version>=5){
+    bool hasFlat=version==5;
+    if(version>=6){
+        in>>marker>>schema>>hasFlat;
+        if(!in||marker!="MERIDIAN"||schema!=1)throw std::runtime_error("Invalid meridian settings");
+        s.meridianFlip=true;
+    }
+    if(hasFlat){
         auto& f=s.flat;in>>marker>>schema>>f.strength>>f.radius>>f.scale>>f.limit>>f.anchor>>f.gap;
-        if(schema==2)for(auto* r:{&f.meter,&f.protect})in>>r->x>>r->y>>r->w>>r->h;
-        if(!in||marker!="FLAT"||(schema!=1&&schema!=2)||!f.valid())throw std::runtime_error("Invalid temporal flat");
+        if(schema>=2)for(auto* r:{&f.meter,&f.protect})in>>r->x>>r->y>>r->w>>r->h;
+        if(schema==3)in>>f.recoverDisk;
+        if(!in||marker!="FLAT"||schema<1||schema>3||!f.valid())throw std::runtime_error("Invalid temporal flat");
         s.linear=true;
     }
 }
 void saveProject(const fs::path& path,const Sequence& s,const Settings& settings){
     if(s.recording)throw std::runtime_error("Save a frame sequence before creating a solar project from SER");
     fs::path temp=path;temp+=L".tmp";std::ofstream out(temp,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("Cannot create project");
-    out<<"SOLARTIMELAB_NATIVE "<<(settings.flat.strength?5:4)<<"\n"<<std::setprecision(17)<<s.reference<<' '<<s.frames.size()<<'\n';settingsWrite(out,settings);
+    out<<"SOLARTIMELAB_NATIVE "<<(settings.meridianFlip?6:settings.flat.strength?5:4)<<"\n"<<std::setprecision(17)<<s.reference<<' '<<s.frames.size()<<'\n';settingsWrite(out,settings);
     for(const auto& f:s.frames){std::error_code ec;auto relative=fs::relative(f.path,path.parent_path(),ec);if(ec||relative.empty())relative=f.path;
         out<<std::quoted(utf8(relative.wstring()))<<' '<<fs::file_size(f.path)<<' '<<fs::last_write_time(f.path).time_since_epoch().count()<<' '<<f.enabled<<'\n';}
     if(settings.hasStackRecipe){auto& options=settings.stackOptions;out<<"STACK 1 "<<int(options.mode)<<' '<<int(options.alignment)<<' '<<options.normalizeBrightness<<' '<<options.percentile<<' '<<options.trimPercent<<' '<<options.sigma<<' '<<options.trailThreshold<<' '<<settings.stackIndices.size();for(size_t index:settings.stackIndices)out<<' '<<index;out<<'\n';}
@@ -233,7 +433,7 @@ void saveProject(const fs::path& path,const Sequence& s,const Settings& settings
 }
 void loadProject(const fs::path& path,Sequence& output,Settings& settings){
     std::ifstream in(path,std::ios::binary);std::string magic;int version;size_t reference,count;in>>magic>>version>>reference>>count;
-    if(!in||magic!="SOLARTIMELAB_NATIVE"||(version<1||version>5)||count==0||count>100000||reference>=count)throw std::runtime_error("Not a native .sunproj project (legacy .sltproj remains in the Python version)");
+    if(!in||magic!="SOLARTIMELAB_NATIVE"||(version<1||version>6)||count==0||count>100000||reference>=count)throw std::runtime_error("Not a native .sunproj project (legacy .sltproj remains in the Python version)");
     Settings loaded;settingsRead(in,loaded,version);Sequence s;s.reference=reference;
     for(size_t i=0;i<count;++i){std::string p;uintmax_t size;long long timestamp;bool enabled;in>>std::quoted(p)>>size>>timestamp>>enabled;if(!in)throw std::runtime_error("Truncated project");
         fs::path source=fs::path(wide(p));if(source.is_relative())source=path.parent_path()/source;source=fs::canonical(source);
@@ -280,7 +480,7 @@ fs::path writePreviewSequence(const Sequence& s,const fs::path& output,size_t re
         hints.originals.push_back(size_t(s.frames[i].recordingIndex)+1);
         if(s.recording){
             const auto name=fs::path(L"frame_"+std::to_wstring(i+1)+L".fits");
-            sms::writeFits(run/name,stackImage(readFrame(s,i)),observation(s,i));
+            writeFrameFits(run/name,readFrame(s,i),observation(s,i));
             paths.push_back(name);
         }else paths.push_back(fs::absolute(s.frames[i].path));
         if(progress)progress(paths.size(),count,L"准备动态预览帧");
@@ -289,18 +489,46 @@ fs::path writePreviewSequence(const Sequence& s,const fs::path& output,size_t re
     writeList(list,hints,paths);
     return list;
 }
-fs::path screenSequence(Sequence& s,const fs::path& output,double threshold,bool requireDisk,Progress progress,bool automatic){
+double brightnessJumpPercent(std::span<const double> levels,size_t index){
+    if(index>=levels.size()||!std::isfinite(levels[index])||levels[index]<0)return 0;
+    auto median=[](std::span<const double> side){
+        std::array<double,5> valid{};
+        size_t n=0;
+        for(double v:side)if(std::isfinite(v)&&v>=0)valid[n++]=v;
+        if(n<2)return 0.;
+        std::sort(valid.begin(),valid.begin()+n);
+        return (valid[(n-1)/2]+valid[n/2])*.5;
+    };
+    const double left=median(levels.first(index).last(std::min<size_t>(index,5)));
+    const double right=median(levels.subspan(index+1,std::min<size_t>(levels.size()-index-1,5)));
+    if(std::min(left,right)<=1.e-6)return 0;
+    // Use the closer of the two medians. Slow fades and persistent exposure steps
+    // lie between the medians and therefore never count as a transient.
+    const double baseline=std::clamp(levels[index],std::min(left,right),std::max(left,right));
+    return 100*(levels[index]-baseline)/baseline;
+}
+
+fs::path screenSequence(Sequence& s,const fs::path& output,double threshold,bool requireDisk,Progress progress,bool automatic,double brightnessJump){
     const auto run=flatDirectory(output);
     if(automatic){
+        NextImage reader(s);
         for(size_t index=0;index<s.frames.size();++index){
             auto& frame=s.frames[index];
-            try{frame.metrics=measure(readFrame(s,index),frame.path);frame.readable=true;}
+            try{
+                auto image=reader.get(index);reader.prepare(index+1);
+                frame.metrics=measure(image,frame.path);frame.readable=true;
+            }
             catch(const std::exception& error){frame.readable=false;frame.metrics.reason=error.what();}
             if(progress)progress(index+1,s.frames.size(),L"评估太阳序列质量");
         }
-        scoreQuality(s.frames);
     }
-    scoreQuality(s.frames);
+    if(automatic)scoreQuality(s.frames);
+    std::vector<double> levels;
+    if(automatic&&brightnessJump>0){
+        levels.reserve(s.frames.size());
+        for(const auto& f:s.frames)
+            levels.push_back(f.readable&&(!requireDisk||f.metrics.disk.valid)?f.metrics.brightness:-1.);
+    }
     std::vector<fs::path> kept;
     auto hints=pp::SolarSequenceHints::read(s.folder);
     hints.originals.clear();
@@ -308,13 +536,22 @@ fs::path screenSequence(Sequence& s,const fs::path& output,double threshold,bool
     for(size_t i=0;i<s.frames.size();++i){
         auto& f=s.frames[i];
         f.enabled=f.readable&&(!automatic||(f.metrics.score>=threshold&&(!requireDisk||f.metrics.disk.valid)));
+        if(f.enabled&&!levels.empty()){
+            const double jump=brightnessJumpPercent(levels,i);
+            if(std::abs(jump)+1.e-9>=brightnessJump){
+                f.enabled=false;
+                if(!f.metrics.reason.empty())f.metrics.reason+="; ";
+                f.metrics.reason+=jump<0?"brightness dip ":"brightness spike ";
+                f.metrics.reason+=std::to_string(int(std::round(std::abs(jump))))+"%";
+            }
+        }
         if(!f.enabled)continue;
         hints.originals.push_back(size_t(f.recordingIndex)+1);
         const auto distance=i>s.reference?i-s.reference:s.reference-i;
         if(distance<nearest){nearest=distance;hints.reference=kept.size();}
         if(s.recording){
             auto name=fs::path(L"frame_"+std::to_wstring(f.recordingIndex+1)+L".fits");
-            sms::writeFits(run/name,stackImage(readFrame(s,i)),observation(s,i));
+            writeFrameFits(run/name,readFrame(s,i),observation(s,i));
             kept.push_back(std::move(name));
         }else kept.push_back(fs::absolute(f.path));
         if(progress)progress(i+1,s.frames.size(),L"写入筛帧清单");
@@ -362,6 +599,8 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
 fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::path& output,ExportFormat format,int maximumWidth,double fps,Progress progress,const std::atomic_bool* cancel,
                         const ExportEffects& effects){
     bool tiff16=format==ExportFormat::Tiff16,fits=format==ExportFormat::Fits,video=format==ExportFormat::Mp4||format==ExportFormat::Gif;
+    const auto& outputs=effects.outputs;
+    const bool gif=format==ExportFormat::Gif||outputs.gif;
     if(!std::isfinite(fps)||fps<.01||fps>1000)throw std::runtime_error("帧率须为 0.01–1000 之间的数值，可输入小数");
     if(format==ExportFormat::Gif&&fps>100)throw std::runtime_error("GIF 时间单位为 0.01 秒，帧率请设为 100 FPS 或以下；更高帧率请选择 MP4");
     if(s.frames.empty())throw std::runtime_error("No sequence loaded");if(!settings.passthrough&&(!s.analyzed||s.signature!=analysisSignature(s,settings)))throw std::runtime_error("Alignment or frame selection changed. Analyze the sequence before exporting.");
@@ -397,24 +636,34 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
     if(auto ref=std::find(enabled.begin(),enabled.end(),s.reference);ref!=enabled.end())hints.reference=size_t(ref-enabled.begin());
     std::vector<fs::path> products;
     std::ofstream manifest(run/L"manifest.json",std::ios::binary);if(!manifest)throw std::runtime_error("Cannot create export manifest");manifest<<std::setprecision(10)<<"{\n  \"application\": \"SolarTimeLab Native 1.4\",\n  \"complete\": false,\n  \"format\": \""<<formatName<<"\",\n  \"fps\": "<<fps<<",\n  \"reference\": "<<jsonString(utf8(s.frames[s.reference].path.wstring()))<<",\n  \"settings_native\": ";std::ostringstream config;settingsWrite(config,settings);manifest<<jsonString(config.str())<<",\n  \"frames\": [\n";
-    std::unique_ptr<VideoWriter> writer;fs::path movie=run/(format==ExportFormat::Gif?L"animation.gif":L"timelapse.mp4");fs::path temporaryMovie=run/(format==ExportFormat::Gif?L"animation.partial.gif":L"timelapse.partial.mp4");
+    std::unique_ptr<VideoWriter> writer;fs::path movie=run/L"timelapse.mp4",temporaryMovie=run/L"timelapse.partial.mp4";
+    std::unique_ptr<GifWriter> animation;
+    std::vector<fs::path> pngs,tiffs;
+    if(outputs.png)fs::create_directory(run/L"PNG");
+    if(outputs.tiff)fs::create_directory(run/L"TIFF");
+    if(gif)animation=std::make_unique<GifWriter>(run,outputs,maximumWidth,fps,cancel);
+    pp::SolarSequenceHints originals;
+    originals.reference=hints.reference;
+    if(outputs.png||outputs.tiff)for(auto i:enabled)originals.originals.push_back(size_t(s.frames[i].recordingIndex)+1);
     TemporalFlat temporal(s,settings,enabled);
+    NextImage nextMovieFrame(s);
     int videoWidth=0,videoHeight=0;
     size_t completed=0;std::string failure;
     try{for(size_t index:enabled){checkCancel(cancel);auto& f=s.frames[index];Image loaded;
         const bool useReference=!settings.passthrough&&index==s.reference;
         if(!useReference){
-            loaded=readFrame(s,index);
+            loaded=nextMovieFrame.get(index);
+            if(video&&settings.passthrough&&completed+1<enabled.size())nextMovieFrame.prepare(enabled[completed+1]);
             if(effects.beforeGeometry)loaded=effects.beforeGeometry(std::move(loaded),index);
             if(settings.passthrough&&effects.afterGeometry)loaded=effects.afterGeometry(std::move(loaded),index);
         }
         const Image& source=useReference?reference:loaded;
         Image linear;
         FlatResult flat;
-        double corrected=0;
+        double corrected=0,appliedGain=1;
         if(settings.linear){
             flat=temporal.estimate(completed);
-            linear=processLinear(source,reference,p,settings,f.transform,f.gain,&flat.gain);
+            linear=processLinear(source,reference,p,settings,f.transform,f.gain,&flat.gain,&appliedGain);
             if(settings.flat.strength){
                 std::vector<double> pool;
                 int stride=std::max(1,std::max(linear.w,linear.h)/192);
@@ -430,9 +679,24 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
             if(effects.afterGeometry)linear=effects.afterGeometry(std::move(linear),index);
         }
         RGB rgb;
-        if(!fits&&!(settings.linear&&tiff16&&!linear.color()&&!maximumWidth))
+        if(settings.passthrough&&video&&!effects.outputGradient.empty())
+            rgb=applyGradientCodes(source,effects.outputGradient);
+        else if(!fits&&!(settings.linear&&tiff16&&!linear.color()&&!maximumWidth&&!outputs.png))
             rgb=settings.linear?pixelCodes(linear):process(source,reference,p,settings,f.transform,f.gain);
+        // Fan out before movie resizing. All products share the same sharpening,
+        // reference, registration and north correction, including the selected reference frame.
+        auto writeExtra=[&](bool tif,std::vector<fs::path>& files){
+            wchar_t file[64];swprintf_s(file,L"frame_%06zu.%s",completed+1,tif?L"tif":L"png");
+            const fs::path final=run/(tif?L"TIFF":L"PNG")/file;
+            auto tmp=final;tmp+=L".partial";
+            writeRGB(tmp,rgb,tif);
+            checkCancel(cancel);fs::rename(tmp,final);files.emplace_back(file);
+        };
+        if(outputs.png)writeExtra(false,pngs);
+        if(outputs.tiff)writeExtra(true,tiffs);
+        if(animation)animation->write(rgb);
         double scale=maximumWidth>0&&rgb.w>maximumWidth?double(maximumWidth)/rgb.w:1.;
+        if(format==ExportFormat::Gif)scale=1.;
         if(writer)scale=std::min({scale,double(videoWidth)/rgb.w,double(videoHeight)/rgb.h});
         if(scale<1){int nw=std::max(1,int(std::round(rgb.w*scale))),nh=std::max(1,int(std::round(rgb.h*scale)));RGB reduced{nw,nh,std::vector<uint16_t>(size_t(nw)*nh*3)};
             // Box-free bilinear RGB downsampling; depth is preserved.
@@ -441,7 +705,8 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
             rgb=std::move(reduced);
         }
         wchar_t name[64];swprintf_s(name,L"frame_%06zu.%s",completed+1,fits?L"fits":tiff16?L"tif":L"png");fs::path target=run/name,temp=target;temp+=L".partial";
-        if(video){
+        if(format==ExportFormat::Gif)wcscpy_s(name,L"animation.gif");
+        else if(video){
             if(!writer){
                 videoWidth=rgb.w;videoHeight=rgb.h;
                 writer=std::make_unique<VideoWriter>(temporaryMovie,videoWidth,videoHeight,fps,format==ExportFormat::Gif,cancel);
@@ -460,7 +725,7 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
                 const auto& payload=settings.linear?linear:source;
                 const auto reduced=maximumWidth>0&&payload.w>maximumWidth?
                     resize(payload,maximumWidth,std::max(1,int(std::round(double(payload.h)*maximumWidth/payload.w)))):Image{};
-                sms::writeFits(temp,stackImage(reduced.empty()?payload:reduced),observation(s,index));
+                writeFrameFits(temp,reduced.empty()?payload:reduced,observation(s,index));
             }
             else if(rgb.p.empty())writeGray16(temp,linear);
             else writeRGB(temp,rgb,tiff16);
@@ -468,10 +733,27 @@ fs::path exportSequence(const Sequence& s,const Settings& settings,const fs::pat
             products.push_back(target.filename());
         }
         if(completed)manifest<<",\n";manifest<<"    {\"file\": "<<jsonString(utf8(name))<<", \"source\": "<<jsonString(utf8(f.path.wstring()))<<", \"source_bytes\": "<<fs::file_size(f.path)<<", \"source_mtime\": "<<fs::last_write_time(f.path).time_since_epoch().count()<<", \"gain\": "<<f.gain<<", \"original\": "<<f.recordingIndex+1<<", \"brightness\": "<<f.metrics.brightness;
-        if(settings.flat.strength)manifest<<", \"corrected\": "<<corrected<<", \"applied_gain\": "<<(1-settings.match+std::clamp(f.gain,.35,2.85)*settings.match)<<", \"flat_neighbors\": "<<flat.neighbors<<", \"meter_samples\": "<<flat.meterSamples<<", \"flat_coverage\": "<<flat.coverage<<", \"flat_rms\": "<<flat.rms<<", \"flat_peak\": "<<flat.peak<<", \"flat_review\": "<<(flat.review?"true":"false");
+        if(settings.flat.strength)manifest<<", \"corrected\": "<<corrected
+            <<", \"applied_gain\": "<<appliedGain
+            <<", \"flat_neighbors\": "<<flat.neighbors<<", \"meter_samples\": "<<flat.meterSamples
+            <<", \"flat_coverage\": "<<flat.coverage<<", \"flat_rms\": "<<flat.rms<<", \"flat_peak\": "<<flat.peak
+            <<", \"flat_limited\": "<<flat.limited<<", \"flat_issue\": \""<<flat.issue<<"\""
+            <<", \"flat_applied\": "<<(flat.gain.empty()?"false":"true")<<", \"flat_review\": "<<(flat.review?"true":"false");
+        if(settings.meridianFlip){
+            manifest<<", \"meridian_rotated\": "<<(f.halfTurn?"true":"false")
+                    <<", \"meridian_transition\": "<<(f.meridianTransition?"true":"false")
+                    <<", \"meridian_step_deg\": "<<f.meridianStep<<", \"meridian_extra_deg\": "<<f.meridianExtra
+                    <<", \"meridian_pairs\": "<<f.meridianPairs
+                    <<", \"meridian_same\": "<<f.sameScore<<", \"meridian_opposite\": "<<f.oppositeScore;
+        }
         manifest<<", \"score\": "<<f.metrics.score<<", \"confidence\": "<<f.confidence<<", \"transform\": ["<<f.transform.a<<','<<f.transform.b<<','<<f.transform.tx<<','<<f.transform.c<<','<<f.transform.d<<','<<f.transform.ty<<"]}";
         ++completed;if(progress)progress(completed,enabled.size(),L"处理与导出帧");
-    }if(writer){if(progress)progress(0,0,L"完成动画编码");writer->finish();checkCancel(cancel);fs::rename(temporaryMovie,movie);}}catch(const std::exception& e){failure=e.what();}
+    }
+    if(outputs.png)writeList(run/L"PNG"/L"sequence.smslist",originals,pngs);
+    if(outputs.tiff)writeList(run/L"TIFF"/L"sequence.smslist",originals,tiffs);
+    if(writer){if(progress)progress(0,0,L"完成动画编码");writer->finish();checkCancel(cancel);fs::rename(temporaryMovie,movie);}
+    if(animation)animation->finish(progress);
+    }catch(const std::exception& e){failure=e.what();}
     writer.reset();
     manifest<<"\n  ],\n  \"written_frames\": "<<completed<<",\n  \"status\": "<<jsonString(failure.empty()?"complete":failure)<<"\n}\n";manifest.close();
     if(!manifest)throw std::runtime_error("Export manifest write failed");

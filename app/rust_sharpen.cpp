@@ -3,10 +3,17 @@
 #include "preview_service.h"
 #include "work_progress.h"
 #include "pp_ffi.h"
+#include <QElapsedTimer>
+#include <QJsonObject>
+#include <QMap>
 
 #include <iostream>
 
 namespace {
+struct KernelTiming { int cpu=0,gpu=0; qint64 nanos=0; };
+thread_local bool collectTimings=false;
+thread_local QMap<QString,KernelTiming> kernelTimings;
+
 PpLimb rustLimb(const LimbProtection& p){
     return {p.cx,p.cy,p.rx,p.ry,p.angle,p.inset,p.feather};
 }
@@ -66,8 +73,26 @@ bool usesRustSharpening(const QString& op){
         ||op=="wiener"||op=="unsharp"||op=="imppg-fixed-usm"||op=="imppg-usm";
 }
 
+void beginSharpenTimings(){
+    kernelTimings.clear();
+    collectTimings=true;
+}
+
+QJsonArray takeSharpenTimings(){
+    collectTimings=false;
+    QJsonArray results;
+    for(auto it=kernelTimings.cbegin();it!=kernelTimings.cend();++it){
+        results.append(QJsonObject{{"operation",it.key()},{"cpu_calls",it->cpu},{"gpu_calls",it->gpu},
+                                   {"elapsed_ms",it->nanos/1.e6}});
+    }
+    kernelTimings.clear();
+    return results;
+}
+
 sms::Image rustSharpen(sms::Image image,const QString& op,const Params& p,const sms::Observation& observation){
     checkPreviewCancellation();
+    QElapsedTimer clock;
+    if(collectTimings)clock.start();
     PpImageBuffers pixels{image.p.data(),image.p.data(),image.p.size(),
         uint32_t(image.w),uint32_t(image.h),uint32_t(image.c)};
     PpSharpenOptions options{};
@@ -132,6 +157,11 @@ sms::Image rustSharpen(sms::Image image,const QString& op,const Params& p,const 
     }
     if(result==PP_CANCELLED)throw std::runtime_error("Preview cancelled");
     if(result!=PP_OK)throw std::runtime_error(("Rust 锐化失败："+op+" ("+QString::number(result)+")").toStdString());
+    if(collectTimings){
+        auto& timing=kernelTimings[op];
+        timing.nanos+=clock.nsecsElapsed();
+        if(actual.backend==PP_COMPUTE_GPU)++timing.gpu;else ++timing.cpu;
+    }
     checkPreviewCancellation();
     if(qEnvironmentVariable("PP_COMPUTE_LOG")=="1"){
         std::clog<<"pp_image "<<op.toStdString()<<" backend=";

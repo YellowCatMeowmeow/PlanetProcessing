@@ -1,133 +1,90 @@
 #include "solar_review.h"
 #include "solar_frame_selection.h"
-#include "solar_sequence_list.h"
-#include "solar.hpp"
-#include "core.h"
 #include "preview_client.h"
 #include <QtWidgets>
 #include <QtConcurrentRun>
 #include <cmath>
 
 #include "solar_scan.h"
-#include "observation.h"
-namespace SolarScan {
-void inspectFrames(QPromise<Scan>& progress,QString path){
-    Scan result;
-    try{
-        auto sequence=solar::loadSequence(path.toStdWString(),false);
-        const int count=int(sequence.frames.size());
-        progress.setProgressRange(0,count);
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        const int side=qBound(1,int(std::sqrt(double(48*1024*1024)/qMax(1,count))),176);
-        auto& frames=result.frames;frames.reserve(count);
-        for(int i=0;i<count;++i){
-            if(progress.isCanceled())return;
-            const auto& item=sequence.frames[i];
-            const QFileInfo file(QString::fromStdWString(item.path.wstring()));
-            hash.addData(file.canonicalFilePath().toUtf8()+'\0'+QByteArray::number(file.size())+'/'+QByteArray::number(file.lastModified().toMSecsSinceEpoch())+'/'+QByteArray::number(qulonglong(item.recordingIndex))+'\n');
-            Sample s;s.original=int(item.recordingIndex)+1;
-            try{
-                try{
-                    if(sequence.recording){
-                        if(sequence.recording->info.hasTimestamps){
-                            s.clock=sequence.recording->timestamp(item.recordingIndex)/10000;s.timeSource="SER UTC";
-                        }
-                    }else{
-                        s.clock=sms::readObservation(item.path).ticks/10000;
-                        if(s.clock)s.timeSource="头部 UTC";
-                        else if(auto t=solar::captureTime(item.path,0)){
-                            s.clock=sms::parseUtc(*t)/10000;s.timeSource="文件名";
-                        }
-                    }
-                }catch(const std::exception&){}
-                sms::RasterSize full;constexpr sms::RasterSize limit{192,192};
-                sms::Image raw;
-                if(auto& reader=sequence.recording){
-                    full={reader->info.w,reader->info.h};auto size=full.fit(limit);
-                    raw=reader->sampledFrame(item.recordingIndex,size.w,size.h);
-                }else raw=sms::readImageSampled(item.path,nullptr,limit,full);
-                if(raw.empty())throw std::runtime_error("empty");
-                s.size={full.w,full.h};
-                auto gray=sms::gray(std::move(raw));solar::Image thumb;
-                thumb.w=gray.w;thumb.h=gray.h;thumb.p=std::move(gray.p);
-                s.disk=solar::detectDisk(thumb);
-                QImage image(thumb.w,thumb.h,QImage::Format_Grayscale8);
-                for(int y=0;y<thumb.h;++y){
-                    auto* line=image.scanLine(y);
-                    for(int x=0;x<thumb.w;++x)line[x]=uchar(255*std::clamp(thumb.at(x,y),0.f,1.f));
-                }
-                s.thumbnail=image.scaled(side,side,Qt::KeepAspectRatio,Qt::SmoothTransformation);
-                if(s.disk.valid){
-                    s.disk.x*=double(full.w)/thumb.w;s.disk.y*=double(full.h)/thumb.h;
-                    s.disk.r*=double(full.w)/thumb.w;
-                }
-                for(int y=1;y<thumb.h;++y)for(int x=1;x<thumb.w;++x){
-                    const auto p=thumb.at(x,y);
-                    s.brightness+=std::max(0.f,p);
-                    s.sharpness+=std::abs(p-thumb.at(x-1,y))+std::abs(p-thumb.at(x,y-1));
-                }
-                s.sharpness/=std::max(1e-8,s.brightness);
-                s.brightness/=std::max(1,(thumb.w-1)*(thumb.h-1));
-            }catch(const std::exception&){s.reasons<<"无法解码，检查源文件";}
-            frames.append(s);progress.setProgressValue(i+1);
-        }
-        result.stamp=hash.result().toHex();
-        QList<double> dt;
-        for(int i=1;i<count;++i)if(frames[i-1].clock&&frames[i].clock>frames[i-1].clock)
-            dt<<(frames[i].clock-frames[i-1].clock)/1000.;
-        std::sort(dt.begin(),dt.end());
-        for(int i=0;i<count;++i){
-            if(i&&frames[i].clock&&frames[i-1].clock&&!dt.isEmpty()){
-                double gap=(frames[i].clock-frames[i-1].clock)/1000.;
-                if(gap>1.5*dt[dt.size()/2]||gap<0)frames[i].gap=gap;
-            }
-            Sample& s=frames[i];if(!s.size.isValid())continue;
-            QList<double> levels,sharp,x,y,r,w,h;
-            for(int j=qMax(0,i-4);j<=qMin(count-1,i+4);++j){
-                if(j==i||!frames[j].size.isValid())continue;
-                const Sample& n=frames[j];levels<<n.brightness;sharp<<n.sharpness;w<<n.size.width();h<<n.size.height();
-                if(n.disk.valid){x<<n.disk.x-n.size.width()*.5;y<<n.disk.y-n.size.height()*.5;r<<n.disk.r;}
-            }
-            if(levels.isEmpty())continue;
-            auto mid=[](QList<double>& values){
-                std::sort(values.begin(),values.end());auto n=values.size();return .5*(values[(n-1)/2]+values[n/2]);
-            };
-            const double base=mid(levels);
-            if(base>1e-6&&std::abs(s.brightness/base-1)>.2)
-                s.reasons<<QString("亮度变化 %1%").arg(qRound((s.brightness/base-1)*100));
-            if(s.sharpness<mid(sharp)*.62)s.reasons<<"细节明显减弱";
-            if(std::abs(s.size.width()/mid(w)-1)>.08||std::abs(s.size.height()/mid(h)-1)>.08)
-                s.reasons<<"画幅变化";
-            if(r.size()>=2&&r.size()*2>=levels.size()){
-                if(!s.disk.valid)s.reasons<<"盘缘不完整或疑似重影";
-                else{
-                    double radius=mid(r);
-                    if(std::hypot(s.disk.x-s.size.width()*.5-mid(x),s.disk.y-s.size.height()*.5-mid(y))>.08*radius)
-                        s.reasons<<"盘心偏移";
-                    if(std::abs(s.disk.r/radius-1)>.08)s.reasons<<"半径跳变";
-                }
-            }
-        }
-    }catch(const std::exception&){result.problem="无法读取序列。请确认文件存在，并检查图像或录像是否可打开。";}
-    progress.addResult(std::move(result));
-}
-
-}
 namespace {
 using namespace SolarScan;
+class ReviewPicture final : public QLabel {
+    QImage original,image;
+    double gain=1;
+    QList<QRectF> overlay;
+    void paintEvent(QPaintEvent* event)override{
+        QLabel::paintEvent(event);
+        if(image.isNull())return;
+        QRect view(QPoint(),image.size().scaled(size(),Qt::KeepAspectRatio));
+        view.moveCenter(rect().center());
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawImage(view,image);
+        painter.setPen(QPen(QColor("#ffb33d"),1.5));
+        painter.setBrush(QColor(255,160,40,30));
+        for(const auto& r:overlay)
+            painter.drawRect(QRectF(view.x()+view.width()*r.x(),view.y()+view.height()*r.y(),
+                                    view.width()*r.width(),view.height()*r.height()));
+    }
+public:
+    void display(const QImage& next,const QString& fallback={}){
+        original=next;
+        setText(next.isNull()?fallback:QString());
+        setGain(gain);
+    }
+    void setGain(double k){
+        gain=k;
+        image=original;
+        if(!original.isNull()&&gain>1){
+            image=original.convertToFormat(QImage::Format_RGB32);
+            std::array<int,256> lut;
+            for(int i=0;i<256;++i)lut[i]=qMin(255,qRound(i*gain));
+            for(int y=0;y<image.height();++y){
+                auto* line=reinterpret_cast<QRgb*>(image.scanLine(y));
+                for(int x=0;x<image.width();++x){
+                    const auto p=line[x];line[x]=qRgb(lut[qRed(p)],lut[qGreen(p)],lut[qBlue(p)]);
+                }
+            }
+        }
+        update();
+    }
+    void mark(const Sample* s){
+        overlay.clear();
+        if(s&&s->disk.valid&&s->size.isValid()){
+            const auto& d=s->disk;
+            for(int i=0;i<81;++i)if(s->shadow.test(i)){
+                const auto side=.18*d.r;
+                overlay.append({(d.x+side*(i%9-4.5))/s->size.width(),
+                                (d.y+side*(i/9-4.5))/s->size.height(),
+                                side/s->size.width(),side/s->size.height()});
+            }
+        }
+        setProperty("shadowCells",overlay.size());
+        update();
+    }
+};
+
 class Review final : public QDialog {
     QString source;
     QVariantMap params;
     ReviewApply apply;
     QList<Sample> samples;
     QTableWidget* table=new QTableWidget;
-    QCheckBox* flagged=new QCheckBox("只看异常帧");
+    enum Filter { Suspects,Shadows,Flats,All,Meridian };
+    QComboBox* flagged=new QComboBox;
+    QCheckBox* highlight=new QCheckBox("标出疑似云影");
+    QCheckBox* brighten=new QCheckBox("联动增亮");
+    QMap<int,QString> flatNotes;
+    QMap<int,QJsonObject> linear;
     QLabel* status=new QLabel;
-    QPushButton *commit,*key,*report;
-    QList<QLabel*> pictures;
+    QPushButton *commit,*key,*report,*exportTable;
+    QList<ReviewPicture*> pictures;
+    QTimer refresh;
     PreviewClient client;
     QStringList ids;
     QFutureWatcher<Scan> scan;
+    Priority focus=std::make_shared<std::atomic_int>(0);
+    bool complete=false;
     QMap<int,QVariantMap> keys;
     QUndoStack history;
     struct Edit final : QUndoCommand {
@@ -138,65 +95,215 @@ class Review final : public QDialog {
         Edit(Review& r,int i,Qt::CheckState v):review(r),row(i),value(v){}
         void change(Qt::CheckState next){
             {QSignalBlocker block(review.table);review.table->item(row,0)->setCheckState(next);}
-            if(review.table->isRowHidden(row))review.flagged->setChecked(false);
+            if(review.table->isRowHidden(row))review.flagged->setCurrentIndex(All);
             review.table->setCurrentCell(row,1);
         }
         void redo()override{if(!initial)change(value);initial=false;}
         void undo()override{change(value==Qt::Checked?Qt::Unchecked:Qt::Checked);}
     };
+    void markShadow(){
+        const int row=table->currentRow();
+        auto* sample=row>=0&&row<samples.size()&&!table->isRowHidden(row)?&samples[row]:nullptr;
+        pictures[1]->mark(highlight->isChecked()?sample:nullptr);
+    }
+    void adjustDisplay(){
+        // The same linear display gain preserves relative brightness between
+        // the three frames. Base it on small grayscale images, not the order
+        // in which the asynchronous full previews happen to arrive.
+        const int row=table->currentRow();
+        double gain=1;
+        if(brighten->isChecked()&&row>=0){
+            std::array<int,256> counts{};int n=0;
+            for(int i=qMax(0,row-1);i<=qMin(int(samples.size())-1,row+1);++i){
+                const auto& im=samples[i].thumbnail;
+                for(int y=0;y<im.height();++y){
+                    const uchar* line=im.constScanLine(y);
+                    for(int x=0;x<im.width();++x)++counts[line[x]];
+                    n+=im.width();
+                }
+            }
+            int peak=255,skip=n/500;
+            while(peak>0&&(skip-=counts[peak])>=0)--peak;
+            if(peak>0)gain=qBound(1.,222./peak,5.);
+        }
+        brighten->setToolTip(QString("三幅图统一显示倍率 ×%1，仅影响本窗口，原片和输出保持不变。").arg(gain,0,'f',2));
+        for(auto* picture:pictures)picture->setGain(gain);
+    }
     void showNeighbors(){
+        refresh.stop();
         for(auto id:ids)client.cancel(id);ids.clear();
         int row=table->currentRow();
+        if(row>=0&&table->isRowHidden(row))row=-1;
+        if(row>=0)focus->store(row);
         for(int k=0;k<3;++k){
-            auto* label=pictures[k];int i=row+k-1;label->clear();
-            if(row<0||i<0||i>=samples.size()){label->setText("—");continue;}
-            label->setText("载入中…");
+            int i=row+k-1;
+            if(row<0||i<0||i>=samples.size())pictures[k]->display({},"—");
+            else pictures[k]->display(samples[i].thumbnail,"载入中…");
+        }
+        markShadow();adjustDisplay();
+        if(row>=0)refresh.start();
+        key->setEnabled(complete&&row>=0&&!params.value("layer-recipe").toMap().isEmpty());
+    }
+    void loadDetails(){
+        int row=table->currentRow();
+        if(row<0||table->isRowHidden(row))return;
+        for(int k=0;k<3;++k){
+            int i=row+k-1;
+            if(i<0||i>=samples.size())continue;
             ids<<client.send({{"op","preview"},{"path",source},{"frame",i},{"solar_sequence",true},{"max_size",360}},
-                [label](QJsonObject data){
+                [this,k,i](QJsonObject data){
                     auto image=PreviewClient::decodeImage(data);
-                    if(image.isNull())label->setText("此帧无法显示");
-                    else label->setPixmap(QPixmap::fromImage(image.scaled(label->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation)));
+                    pictures[k]->display(image.isNull()?samples[i].thumbnail:image,"此帧无法显示");
                 });
         }
-        key->setEnabled(row>=0&&!params.value("layer-recipe").toMap().isEmpty());
+    }
+    bool matches(const Sample& s)const{
+        switch(flagged->currentIndex()){
+        case Shadows:return s.shadow.any();
+        case Flats:return flatNotes.contains(s.original);
+        case Meridian:return s.meridianTransition;
+        case All:return true;
+        default:return !s.reasons.isEmpty()||flatNotes.contains(s.original)||s.meridianTransition;
+        }
+    }
+    QString description(int i)const{
+        const auto& s=samples[i];
+        auto reasons=s.reasons;
+        if(flatNotes.contains(s.original))reasons.prepend(flatNotes.value(s.original));
+        if(s.meridianTransition){
+            auto label=linear.value(s.original)["meridian_transition"].toBool()?QString("翻中天分界"):QString("疑似翻中天");
+            if(s.clock)label+=" · "+s.timeSource+" "+QTime::fromMSecsSinceStartOfDay(int(s.clock%86400000)).toString("HH:mm:ss");
+            reasons.prepend(label);
+        }
+        const auto turn=meridianNote(linear.value(s.original));
+        if(!turn.isEmpty())reasons.append(turn);
+        if(keys.contains(i))reasons.append("✓ 手动盘面");
+        return reasons.join(" · ");
     }
     void filter(){
-        int first=-1,n=0;
+        int first=-1,n=0,clouds=0,flats=0,turns=0;
         for(int i=0;i<samples.size();++i){
-            bool suspect=!samples[i].reasons.isEmpty();n+=suspect;
-            table->setRowHidden(i,flagged->isChecked()&&!suspect);
+            const auto& s=samples[i];clouds+=s.shadow.any();flats+=flatNotes.contains(s.original);
+            n+=!s.reasons.isEmpty()||flatNotes.contains(s.original)||s.meridianTransition;
+            turns+=s.meridianTransition;
+            table->setRowHidden(i,!matches(s));
             if(first<0&&!table->isRowHidden(i))first=i;
         }
-        status->setText(QString("已扫描 %1 帧，建议复核 %2 帧。勾选表示保留，系统不会自行剔除。").arg(samples.size()).arg(n));
-        table->setCurrentCell(first,1);
-        if(first<0)showNeighbors();
+        if(complete){
+            flagged->setItemText(Suspects,QString("全部异常 (%1)").arg(n));
+            flagged->setItemText(Shadows,QString("疑似云影 (%1)").arg(clouds));
+            flagged->setItemText(Flats,QString("平场待复核 (%1)").arg(flats));
+            flagged->setItemText(All,QString("全部帧 (%1)").arg(samples.size()));
+            flagged->setItemText(Meridian,QString("翻中天 (%1)").arg(turns));
+        }
+        status->setText(complete?QString("已扫描 %1 帧，建议复核 %2 帧。勾选表示手动保留，启用自动筛帧后还会按筛选条件判断。").arg(samples.size()).arg(n)
+                                :QString("正在后台扫描，可先浏览和勾选。疑似异常会随邻帧加载更新。"));
+        const int row=table->currentRow();
+        if(row<0||table->isRowHidden(row))table->setCurrentCell(first,1);
+        if(first<0){
+            showNeighbors();
+            if(complete)status->setText("当前分类没有匹配帧，可切换到「全部帧」查看原片。");
+        }else{markShadow();adjustDisplay();}
     }
     void populate(Scan result){
         if(!result.problem.isEmpty()){status->setText(result.problem);return;}
-        samples=std::move(result.frames);
+        complete=result.part==Scan::Complete;
+        if(complete&&!params.value("solar-report").toString().isEmpty()&&!result.reportMatched)
+            setWindowTitle("异常帧复核 · 成片记录无法读取或原片已变化，仅显示本次原片检查");
+        if(!samples.isEmpty()){
+            int first=-1;
+            QSignalBlocker block(table);
+            for(int i=0;i<result.frames.size();++i){
+                const int row=result.offset+i;
+                auto& s=samples[row];s=result.frames[i];
+                const auto reason=description(row);
+                table->item(row,2)->setText(reason);table->item(row,2)->setToolTip(reason);
+                table->item(row,3)->setText(s.size.isValid()?QString("%1 × %2").arg(s.size.width()).arg(s.size.height()):"—");
+                if(!complete){
+                    bool visible=matches(s);table->setRowHidden(row,!visible);
+                    if(first<0&&visible)first=row;
+                }
+            }
+            block.unblock();
+            if(!complete){
+                int row=table->currentRow();
+                if(row<0){if(first>=0)table->setCurrentCell(first,1);}
+                else if(table->isRowHidden(row))filter();
+                else if(row>=result.offset-1&&row<=result.offset+result.frames.size()){markShadow();adjustDisplay();}
+                return;
+            }
+            finish();return;
+        }
+        if(result.part==Scan::Batch)return;
+        linear=std::move(result.measures);
+        for(auto it=linear.cbegin();it!=linear.cend();++it)
+            if(it.value()["flat_review"].toBool())flatNotes.insert(it.key(),flatReason(it.value()));
         auto saved=params.value("screen-selection").toMap();
-        QBitArray drop(samples.size());
+        QBitArray drop(result.frames.size());
         if(!saved.isEmpty()&&QFileInfo(saved["source"].toString())==QFileInfo(source)){
             try{
-                if(saved["count"].toInt()!=samples.size())throw std::runtime_error("count");
-                for(auto [a,b]:pp::parseSolarFrameRanges(saved["excluded"].toString().toStdString(),samples.size()))
+                if(saved["count"].toInt()!=drop.size())throw std::runtime_error("count");
+                for(auto [a,b]:pp::parseSolarFrameRanges(saved["excluded"].toString().toStdString(),drop.size()))
                     drop.fill(true,a,b);
             }catch(...){status->setText("筛帧清单与素材不符，请先核对原序列。");return;}
         }
+        samples=std::move(result.frames);
         table->setRowCount(samples.size());
         for(int i=0;i<samples.size();++i){
             const auto& s=samples[i];
             auto* box=new QTableWidgetItem;box->setCheckState(drop.testBit(i)?Qt::Unchecked:Qt::Checked);
             table->setItem(i,0,box);
             table->setItem(i,1,new QTableWidgetItem(QString::number(s.original)));
-            table->setItem(i,2,new QTableWidgetItem(s.reasons.join(" · ")));
-            table->setItem(i,3,new QTableWidgetItem(QString("%1 × %2").arg(s.size.width()).arg(s.size.height())));
+            auto* reason=new QTableWidgetItem(description(i));reason->setToolTip(reason->text());table->setItem(i,2,reason);
+            table->setItem(i,3,new QTableWidgetItem(s.size.isValid()?QString("%1 × %2").arg(s.size.width()).arg(s.size.height()):"—"));
         }
         connect(table,&QTableWidget::itemChanged,this,[this](QTableWidgetItem* item){
             if(item->column()==0)history.push(new Edit(*this,item->row(),item->checkState()));
         });
-        commit->setEnabled(true);report->setEnabled(true);flagged->setEnabled(true);filter();
+        flagged->setEnabled(true);
+        if(params.value("prefer-flat-review").toBool()&&!flatNotes.isEmpty()){
+            QSignalBlocker hold(flagged);
+            flagged->setCurrentIndex(Flats);
+        }
+        if(complete)finish();
+        else{filter();setProperty("indexed",true);}
+    }
+    void finish(){
+        commit->setEnabled(true);report->setEnabled(true);exportTable->setEnabled(true);filter();
+        key->setEnabled(table->currentRow()>=0&&!params.value("layer-recipe").toMap().isEmpty());
         setProperty("ready",true);
+    }
+    void saveTable(){
+        if(!complete)return;
+        auto path=QFileDialog::getSaveFileName(this,"导出所有原帧的复核记录","太阳复核.csv","CSV 表格 (*.csv)");
+        if(path.isEmpty())return;
+        QSaveFile file(path);
+        if(!file.open(QIODevice::WriteOnly)){
+            status->setText("无法写入复核表，请检查目标文件夹或文件是否被占用。");return;
+        }
+        QTextStream out(&file);out.setEncoding(QStringConverter::Utf8);out.setGenerateByteOrderMark(true);
+        out<<"清单序号,原帧号,手选保留,拍摄时刻,时间来源,与前帧间隔(秒),宽,高,缩略图平均亮度,相对细节,疑似云影格数,"
+             "上次测光,校正后亮度,实际增益,平场峰值,平场有效覆盖率,平场邻帧数,平场限幅格数,复核原因\r\n";
+        for(int i=0;i<samples.size();++i){
+            const auto& s=samples[i];
+            out<<i+1<<','<<s.original<<','<<(table->item(i,0)->checkState()==Qt::Checked?1:0)<<',';
+            if(s.clock)out<<QTime::fromMSecsSinceStartOfDay(int(s.clock%86400000)).toString("HH:mm:ss.zzz");
+            out<<','<<s.timeSource<<',';
+            if(i>0&&s.clock&&samples[i-1].clock)out<<(s.clock-samples[i-1].clock)/1000.;
+            out<<',';
+            if(s.size.isValid())out<<s.size.width()<<','<<s.size.height()<<','<<s.brightness<<','<<s.sharpness;
+            else out<<",,,";
+            out<<','<<int(s.shadow.count());
+            const auto m=linear.value(s.original);
+            for(const auto* field:{"brightness","corrected","applied_gain","flat_peak","flat_coverage","flat_neighbors","flat_limited"}){
+                out<<',';
+                if(m[field].isDouble())out<<m[field].toDouble();
+            }
+            out<<",\""<<description(i).replace("\"","\"\"")<<"\"\r\n";
+        }
+        out.flush();
+        if(out.status()!=QTextStream::Ok||!file.commit()){status->setText("复核记录导出失败，请检查磁盘空间。");return;}
+        status->setText(QString("已导出全部 %1 帧复核记录，手选状态仍需点击「应用复核结果」写回。").arg(samples.size()));
     }
     void readReport(){
         auto path=QFileDialog::getOpenFileName(this,"打开同一素材导出的盘面估算记录",{},"盘面记录 (estimated-disks.json)");
@@ -211,7 +318,7 @@ class Review final : public QDialog {
             int n=mapping.value(v.toObject()["original_frame"].toInt(),-1);if(n<0)continue;
             auto& s=samples[n];QString text="导出时使用邻帧估算";
             if(!s.reasons.contains(text))s.reasons<<text;
-            table->item(n,2)->setText(s.reasons.join(" · "));++found;
+            table->item(n,2)->setText(description(n));++found;
         }
         filter();if(!found)status->setText("没有匹配的原帧号。旧记录只有输出序号时，请使用本次自动扫描结果。");
     }
@@ -233,7 +340,7 @@ class Review final : public QDialog {
         connect(ok,&QPushButton::clicked,&dlg,&QDialog::accept);
         if(dlg.exec()){
             keys[i]={{"frame",s.original-1},{"x",x->value()},{"y",y->value()},{"r",r->value()}};
-            table->item(i,2)->setText(s.reasons.join(" · ")+"  ✓ 手动盘面");
+            table->item(i,2)->setText(description(i));
         }
     }
     void save(){
@@ -269,7 +376,13 @@ public:
         setWindowTitle("太阳序列 · 异常帧复核");setObjectName("solarReview");resize(980,690);
         auto* box=new QVBoxLayout(this);
         auto* tools=new QHBoxLayout;box->addLayout(tools);
-        flagged->setChecked(true);flagged->setEnabled(false);tools->addWidget(flagged);
+        flagged->setObjectName("reviewFilter");flagged->setMinimumContentsLength(13);
+        flagged->addItems({"全部异常","疑似云影","平场待复核","全部帧","翻中天"});
+        flagged->setEnabled(false);tools->addWidget(flagged);
+        highlight->setObjectName("reviewShadowOverlay");highlight->setChecked(true);
+        highlight->setToolTip("橙色方格表示相对邻帧明显变暗的采样区，仅用于复核，原片和输出不变。");
+        tools->addWidget(highlight);
+        brighten->setObjectName("reviewBrighten");brighten->setChecked(true);tools->addWidget(brighten);
         report=new QPushButton("载入盘面估算记录…");report->setEnabled(false);tools->addWidget(report);
         key=new QPushButton("设盘面关键帧…");key->setEnabled(false);key->setToolTip("需要先载入包含盘面蒙版的图层配方");tools->addWidget(key);
         auto* clear=new QPushButton("撤销本次关键帧");tools->addWidget(clear);tools->addStretch();
@@ -280,12 +393,13 @@ public:
             auto* button=new QToolButton;button->setDefaultAction(action);tools->addWidget(button);addAction(action);
             action->setObjectName(redo?"redoReview":"undoReview");
         }
-        auto* progress=new QProgressBar;box->addWidget(progress);
+        auto* progress=scanProgress(scan,this);box->addWidget(progress);
         auto* photos=new QHBoxLayout;box->addLayout(photos,2);
         for(auto label:{"上一帧","当前帧","下一帧"}){
             auto* col=new QVBoxLayout;photos->addLayout(col,1);
             auto* title=new QLabel(label);title->setAlignment(Qt::AlignCenter);col->addWidget(title);
-            auto* p=new QLabel("—");p->setMinimumSize(100,100);p->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
+            auto* p=new ReviewPicture;p->setText("—");p->setMinimumSize(100,100);p->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
+            if(pictures.size()==1)p->setObjectName("reviewCurrent");
             p->setAlignment(Qt::AlignCenter);p->setStyleSheet("background:#11151a;color:#eff3fa;");
             pictures<<p;col->addWidget(p,1);
         }
@@ -297,6 +411,10 @@ public:
         status->setText("扫描盘面、亮度及清晰度…  可以随时取消，原清单不变。");box->addWidget(status);
         auto* buttons=new QDialogButtonBox(QDialogButtonBox::Cancel);
         buttons->button(QDialogButtonBox::Cancel)->setText("取消");box->addWidget(buttons);
+        exportTable=buttons->addButton("导出复核表…",QDialogButtonBox::ActionRole);
+        exportTable->setObjectName("exportSolarReview");exportTable->setEnabled(false);
+        exportTable->setToolTip("按原始顺序将全部帧的手选状态、亮度、细节和复核提示导出为 CSV。当前分类不会限制导出的行。");
+        connect(exportTable,&QPushButton::clicked,this,[this]{saveTable();});
         for(bool keep:{false,true}){
             auto* b=buttons->addButton(keep?"保留并前进":"排除并前进",QDialogButtonBox::ActionRole);
             connect(b,&QPushButton::clicked,this,[this,keep]{
@@ -310,16 +428,25 @@ public:
         connect(commit,&QPushButton::clicked,this,[this]{save();});
         connect(buttons,&QDialogButtonBox::rejected,this,&QDialog::reject);
         connect(key,&QPushButton::clicked,this,[this]{setKey();});
-        connect(clear,&QPushButton::clicked,this,[this]{keys.clear();for(int i=0;i<samples.size();++i)table->item(i,2)->setText(samples[i].reasons.join(" · "));});
+        connect(clear,&QPushButton::clicked,this,[this]{keys.clear();for(int i=0;i<samples.size();++i)table->item(i,2)->setText(description(i));});
         connect(report,&QPushButton::clicked,this,[this]{readReport();});
-        connect(flagged,&QCheckBox::toggled,this,[this]{filter();});
+        refresh.setSingleShot(true);refresh.setInterval(90);
+        connect(&refresh,&QTimer::timeout,this,[this]{loadDetails();});
+        connect(highlight,&QCheckBox::toggled,this,[this]{markShadow();});
+        connect(brighten,&QCheckBox::toggled,this,[this]{adjustDisplay();});
+        connect(flagged,&QComboBox::currentIndexChanged,this,[this]{filter();});
         connect(table,&QTableWidget::currentCellChanged,this,[this]{showNeighbors();});
-        connect(&scan,&QFutureWatcher<Scan>::progressRangeChanged,progress,&QProgressBar::setRange);
-        connect(&scan,&QFutureWatcher<Scan>::progressValueChanged,progress,&QProgressBar::setValue);
-        connect(&scan,&QFutureWatcher<Scan>::finished,this,[this,progress]{
-            progress->hide();if(!scan.isCanceled())populate(scan.result());
+        connect(&scan,&QFutureWatcher<Scan>::resultReadyAt,this,[this,progress](int index){
+            if(scan.isCanceled())return;
+            auto update=scan.resultAt(index);
+            if(update.part==Scan::Complete){
+                progress->hide();
+                setProperty("scanCached",update.cached);
+            }
+            populate(std::move(update));
         });
-        scan.setFuture(QtConcurrent::run(inspectFrames,source));
+        focus->store(params.value("reference",1).toInt()-1);
+        scan.setFuture(QtConcurrent::run(inspectFrames,source,focus,params.value("solar-report").toString()));
     }
     ~Review()override{scan.cancel();for(auto id:ids)client.cancel(id);}
 };

@@ -10,6 +10,7 @@ namespace {
 using namespace SolarScan;
 class Timeline final : public QWidget {
     QFutureWatcher<Scan> scan;
+    Priority focus=std::make_shared<std::atomic_int>(0);
     QPointer<SolarFrameList> list;
     QString source;
     std::function<QVariantMap()> values;
@@ -39,9 +40,13 @@ class Timeline final : public QWidget {
     void showRow(int i){
         if(!ready())return;
         row=qBound(0,i,int(data.frames.size()-1));
+        focus->store(row);
         if(isVisible()&&!playback.isActive())list->followTimeline(row);
         QSignalBlocker block(cursor);cursor->setValue(row+1);
         note->setText(notes[row]);
+        updateStatus();chart->update();persist();
+    }
+    void updateStatus(){
         const auto& s=data.frames[row];
         int kept=excluded.size()-excluded.count(true),out=row+1;
         for(int j=0;j<=row;++j)out-=excluded[j]?1:0;
@@ -50,10 +55,13 @@ class Timeline final : public QWidget {
             QString("保留 %1 · %2 秒").arg(kept).arg(kept/qMax(.01,p.value("export-fps",15).toDouble()),0,'f',2),
             QString("参考 %1").arg(p["reference"].toInt()),QString("区间 %1–%2").arg(first+1).arg(last+1)};
         if(s.clock)info<<s.timeSource+" "+QTime::fromMSecsSinceStartOfDay(int(s.clock%86400000)).toString("HH:mm:ss");
+        if(s.meridianTransition)info.prepend(measures.value(s.original)["meridian_transition"].toBool()?"上次成片 · 翻中天分界":"疑似翻中天");
+        const auto turn=meridianNote(measures.value(s.original));
+        if(!turn.isEmpty())info<<turn;
         if(measures.contains(s.original)){
             auto m=measures[s.original];
-            info<<QString("整帧 ×%1 · 局部上限 ×%2").arg(m["applied_gain"].toDouble(),0,'f',3).arg(m["flat_peak"].toDouble(1),0,'f',3);
-            if(m["flat_review"].toBool())info<<"平场待复核";
+            info<<QString("整帧 ×%1 · 局部峰值 ×%2").arg(m["applied_gain"].toDouble(),0,'f',3).arg(m["flat_peak"].toDouble(1),0,'f',3);
+            if(m["flat_review"].toBool())info.prepend(flatReason(m));
         }
         if(s.gap)info<<QString("距上一帧 %1 秒").arg(s.gap);
         if(!trace.isEmpty())info<<(trace[row].x()<0?"活动区未跟踪":QString("活动区 %1%, %2%").arg(trace[row].x()*100,0,'f',1).arg(trace[row].y()*100,0,'f',1));
@@ -61,7 +69,6 @@ class Timeline final : public QWidget {
         info<<s.reasons;
         if(p["enable-screen"]=="1"&&p["screen-mode"]!="manual")info<<"自动筛选前";
         status->setText(info.join("   ·   "));status->setToolTip(status->text());
-        chart->update();persist();
     }
     void sync(){
         if(!ready())return;
@@ -88,8 +95,21 @@ class Timeline final : public QWidget {
         int n=int(excluded.size());
         for(int j=1;j<=n;++j){
             int i=(row+j*direction+n)%n;
-            if(dropped?excluded[i]:marks[i]||data.frames[i].gap||!data.frames[i].reasons.isEmpty()||measures.value(data.frames[i].original)["flat_review"].toBool()){showRow(i);return;}
+            if(dropped?excluded[i]:marks[i]||data.frames[i].gap||data.frames[i].meridianTransition||!data.frames[i].reasons.isEmpty()||measures.value(data.frames[i].original)["flat_review"].toBool()){showRow(i);return;}
         }
+    }
+    void findReference(){
+        if(data.part!=Scan::Complete){status->setText("原片扫描完成后即可推荐参考帧。");return;}
+        const auto p=values();
+        const bool disk=p["enable-align"]=="1"&&(p["align-mode"]=="disk"||p["align-mode"]=="hybrid");
+        const int pick=suggestedReference(data,excluded,first,last,disk);
+        if(pick<0){
+            status->setText("当前区间内没有合适的候选帧，请扩大区间或手动选择。");return;
+        }
+        playback.stop();play->setText("原片循环");
+        showRow(pick);
+        status->setText(QString("推荐原帧 %1 · 参考帧保持不变，按 R 可采用此帧。").arg(data.frames[pick].original));
+        status->setToolTip(status->text());
     }
     void runRange(){
         if(!ready()||!preview)return;
@@ -141,7 +161,13 @@ class Timeline final : public QWidget {
         for(int j=-1;j<=1;++j){
             int i=row+j;if(i<0||i>=f.size())continue;
             QRect rect((j+1)*side+2,(h-side)/2+2,side-4,side-4);
-            auto thumb=f[i].thumbnail.scaled(rect.size(),Qt::KeepAspectRatio,Qt::SmoothTransformation);
+            const auto& image=f[i].thumbnail;
+            if(image.isNull()){
+                p.setPen(QColor("#a8bdcf"));
+                p.drawText(rect,Qt::AlignCenter,QString::number(f[i].original)+"\n"+(f[i].reasons.isEmpty()?"载入中":"无法解码"));
+                continue;
+            }
+            auto thumb=image.scaled(rect.size(),Qt::KeepAspectRatio,Qt::SmoothTransformation);
             auto origin=rect.center()-thumb.rect().center();
             p.drawImage(origin,thumb);
             if(!trace.empty()&&trace[i].x()>=0){
@@ -170,13 +196,18 @@ class Timeline final : public QWidget {
                 light<<QPointF(xx,4+h*.21*(1-m["brightness"].toDouble()/peak));
                 corrected<<QPointF(xx,4+h*.21*(1-m["corrected"].toDouble()/peak));
                 center<<QPointF(xx,h*(.47-.20*qMin(1.,m["flat_rms"].toDouble()*10)));
-            }else if(measures.isEmpty())light<<QPointF(xx,4+h*.21*(1-f[i].brightness/peak));
+            }else if(measures.isEmpty()&&!f[i].thumbnail.isNull())light<<QPointF(xx,4+h*.21*(1-f[i].brightness/peak));
+            if(f[i].thumbnail.isNull()&&data.part==Scan::Index){
+                p.setPen(QPen(QColor("#f7c552"),1.5));p.drawPolyline(light);light.clear();
+                p.setPen(QPen(QColor("#91affc"),1.5));p.drawPolyline(center);center.clear();
+            }
             if(measures.isEmpty()&&f[i].disk.valid){
                 double offset=std::hypot(f[i].disk.x-f[i].size.width()*.5,f[i].disk.y-f[i].size.height()*.5);
                 center<<QPointF(xx,h*(.47-.20*qMin(1.,offset/qMax(1.,f[i].disk.r)*4)));
             }
             if(marks[i]||!f[i].reasons.isEmpty()||f[i].gap||m["flat_review"].toBool())
                 p.fillRect(xx-1,h*5/8-5,3,10,marks[i]?QColor("#fff37c"):QColor("#f19c63"));
+            if(f[i].meridianTransition)p.fillRect(xx-2,h*5/8-8,5,16,QColor("#c579ff"));
             p.fillRect(xx-1,h*7/8-4,i+1<f.size()?qMax(2,x(i+1)-xx):3,8,excluded[i]?QColor("#ff7274"):QColor("#44ae9d"));
         }
         p.setPen(QPen(QColor("#f7c552"),1.5));p.drawPolyline(light);
@@ -246,6 +277,9 @@ public:
         auto key=[this](int k){return [this,k]{QKeyEvent e(QEvent::KeyPress,k,Qt::NoModifier);eventFilter(chart,&e);};};
         button("‹ 标记",[this]{seek(-1);});button("标记 ›",[this]{seek(1);});
         button("排除 X",key(Qt::Key_X));button("保留 P",key(Qt::Key_P));button("参考 R",key(Qt::Key_R));
+        auto* recommend=button("找参考帧",[this]{findReference();});
+        recommend->setObjectName("suggestSolarReference");
+        recommend->setToolTip("在入点至出点之间跳过手动排除和待复核帧，从亮度稳定、细节较清晰的原片中优先推荐靠近中间的帧。按 R 采用。");
         button("标星 M",key(Qt::Key_M));button("入 I",key(Qt::Key_I));button("出 O",key(Qt::Key_O));
         play=button("原片循环",[this]{
             if(playback.isActive()){playback.stop();play->setText("原片循环");return;}
@@ -263,6 +297,9 @@ public:
         if(preview){
             button("平场选区",[this]{
                 auto p=values();const int ref=qBound(0,p["reference"].toInt()-1,int(data.frames.size())-1);
+                if(data.frames[ref].thumbnail.isNull()){
+                    focus->store(ref);status->setText(data.part==Scan::Complete?"参考帧不可读，请更换参考帧。":"正在优先读取参考帧，稍后再试。");return;
+                }
                 auto selected=solarRegions(this,data.frames[ref],p);
                 if(selected.isEmpty()||!ready())return;
                 if(p["temporal-flat"].toDouble()<=0)selected["temporal-flat"]=.8;
@@ -270,6 +307,7 @@ public:
                 status->setText("已更新第 2 步的平场区域。框选了活动区后可点击「跟踪」检查漂移。");
             });
             button("跟踪",[this]{
+                if(data.part!=Scan::Complete){status->setText("待原片缩略图全部载入后即可跟踪。");return;}
                 const auto p=values();int ref=qBound(0,p["reference"].toInt()-1,int(data.frames.size()-1));
                 if(p["flat-protect"].toString().isEmpty()){status->setText("请先在「平场选区」框出橙色活动区。");return;}
                 auto* worker=new QFutureWatcher<QList<QPointF>>(this);
@@ -291,6 +329,7 @@ public:
         chart->setObjectName("timelineTracks");chart->setToolTip("拖动定位 · 滚轮逐帧 · 空格循环 · [ ] 跳到已排除帧 · Ctrl+Z / Y 撤销与重做筛选");
         layout->addWidget(chart,1);
         auto* footer=new QHBoxLayout;layout->addLayout(footer);
+        auto* progress=scanProgress(scan,this);progress->setMaximumWidth(285);footer->addWidget(progress);
         status->setObjectName("timelineStatus");status->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
         footer->addWidget(status,1);note->setMaximumWidth(160);note->setPlaceholderText("标记备注");footer->addWidget(note);
         connect(note,&QLineEdit::textEdited,this,[this](QString text){if(ready()){notes[row]=text;marks.setBit(row,true);persist();chart->update();}});
@@ -301,27 +340,30 @@ public:
             if(ready()&&isVisible()&&i!=row&&!playback.isActive())showRow(i);
         });
         connect(list,&QObject::destroyed,this,[this]{playback.stop();scan.cancel();status->setText("来源已关闭，请从脚本重新打开时间轴。");setEnabled(false);});
-        connect(&scan,&QFutureWatcher<Scan>::progressValueChanged,this,[this](int i){status->setText(QString("分析原片 %1 / %2").arg(i).arg(scan.progressMaximum()));});
-        connect(&scan,&QFutureWatcher<Scan>::finished,this,[this]{
+        connect(&scan,&QFutureWatcher<Scan>::resultReadyAt,this,[this,progress](int index){
             if(scan.isCanceled()||!list)return;
-            data=scan.result();if(data.frames.isEmpty()){status->setText(data.problem);return;}
+            auto update=scan.resultAt(index);
+            if(update.part==Scan::Batch){
+                for(int j=0;j<update.frames.size();++j)data.frames[update.offset+j]=update.frames[j];
+                if(ready()&&row>=update.offset&&row<update.offset+update.frames.size())updateStatus();
+                chart->update();return;
+            }
+            if(update.part==Scan::Complete){
+                progress->hide();
+                setProperty("scanComplete",true);setProperty("scanCached",update.cached);
+                setProperty("scanReaders",update.cached?0:update.readers);
+            }
+            if(update.frames.isEmpty()){status->setText(update.problem);return;}
+            const bool initializing=data.frames.isEmpty();
+            data=std::move(update);
+            if(!initializing){if(ready())updateStatus();chart->update();return;}
             last=int(data.frames.size())-1;
             marks.resize(last+1);notes.resize(last+1);
             auto saved=list->property("timelineState").toMap();
             cursor->blockSignals(true);cursor->setRange(1,last+1);cursor->blockSignals(false);
             row=qBound(0,values()["reference"].toInt()-1,last);
-            auto report=list->property("solarReport").toString();
-            if(!report.isEmpty()){
-                QFile file(report);
-                if(file.open(QIODevice::ReadOnly)){
-                    auto doc=QJsonDocument::fromJson(file.readAll()).object();
-                    for(auto item:doc["linear"].toArray()){
-                        auto m=item.toObject();
-                        if(m.contains("corrected"))measures.insert(m["original"].toInt(),m);
-                    }
-                    if(!measures.isEmpty())chart->setToolTip("上次成片的测光记录 · 黄为原片，绿为校正后亮度，蓝为局部对数补偿均方根。修改参数不会更改此记录。");
-                }
-            }
+            measures=data.measures;
+            if(!measures.isEmpty())chart->setToolTip("上次成片的测光记录 · 黄为原片，绿为校正后亮度，蓝为局部对数补偿均方根。修改参数不会更改此记录。");
             bool stale=saved["source"]==source&&saved["stamp"]!=data.stamp;
             if(saved["stamp"]==data.stamp&&saved["version"]==1){
                 first=qBound(0,saved["in"].toInt(),last);last=qBound(first,saved["out"].toInt(),last);
@@ -337,7 +379,8 @@ public:
             sync();axisChanged();chart->setFocus();setProperty("ready",true);
             if(stale)status->setText("素材顺序或内容已变化，请重新确认手选帧和区间。");
         });
-        scan.setFuture(QtConcurrent::run(inspectFrames,source));
+        focus->store(values()["reference"].toInt()-1);
+        scan.setFuture(QtConcurrent::run(inspectFrames,source,focus,list->property("solarReport").toString()));
     }
     ~Timeline()override{scan.cancel();}
 };

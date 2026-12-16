@@ -40,6 +40,12 @@ typedef struct {
 /* Returned version string is read-only and valid for the program lifetime. */
 const char *pp_ffi_version(void);
 uint32_t pp_compute_policy_from_env(void);
+uint32_t pp_compute_profile_current(void);
+PpStatus pp_compute_launch_probe(uint32_t kind);
+/* Order matches launch probe kinds 1..5: USM, wavelet, Wiener, RL, derotation. */
+typedef struct { double ms[5]; } PpLaunchTimes;
+PpStatus pp_calibrate_compute(uint32_t force, PpLaunchTimes launch);
+void pp_set_sequence_length(size_t count);
 size_t pp_gpu_adapter_count(void);
 PpStatus pp_gpu_adapter_info(size_t index, PpGpuAdapter *output);
 

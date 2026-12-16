@@ -99,6 +99,36 @@ pub extern "C" fn pp_ffi_version() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pp_compute_profile_current() -> u32 {
+    u32::from(catch_unwind(pp_compute::performance::is_current).unwrap_or(false))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pp_compute_launch_probe(kind: u32) -> Status {
+    guard(|| pp_compute::performance::launch_probe(kind).then_some(()).ok_or(Status::GpuError))
+}
+
+#[repr(C)]
+pub struct PpLaunchTimes {
+    pub ms: [f64; 5],
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pp_calibrate_compute(force: u32, launch: PpLaunchTimes) -> Status {
+    guard(|| {
+        if launch.ms.iter().any(|v| !v.is_finite() || *v < 0.) {
+            return Err(Status::InvalidArgument);
+        }
+        pp_compute::performance::calibrate(force != 0, launch.ms).map_err(|_| Status::Io)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pp_set_sequence_length(count: usize) {
+    pp_compute::performance::set_frames(count);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pp_compute_policy_from_env() -> u32 {
     match ComputePolicy::from_env() {
         ComputePolicy::Auto => 0,

@@ -40,6 +40,15 @@ bool validSolarDetailRecipe(const QVariant& recipe){
 }
 
 QVariantMap solarScriptParameters(QVariantMap p){
+    // Old step presets may be applied over a fully populated H-alpha panel.
+    // Their GIF width followed the export width and there was no file budget.
+    if(p.contains("export-format")&&!p.contains("export-gif-width")){
+        p["export-gif-width"]=0;
+        if(!p.contains("export-gif-mb"))p["export-gif-mb"]=0.;
+        if(!p.contains("export-gif-fps"))p["export-gif-fps"]=0.;
+        if(!p.contains("export-gif-auto-fps"))p["export-gif-auto-fps"]="0";
+    }
+    if(p.contains("gradient-stops")&&!p.contains("map-adapt"))p["map-adapt"]="0";
     if(p.contains("detail-steps"))return p;
     if(!p.contains("enable-sharpen")&&!p.contains("sharpen-method")&&!p.contains("rl-iterations"))return p;
     const auto method=p.value("sharpen-method","rl").toString();
@@ -91,12 +100,14 @@ QVector<WorkflowStage> solarStages(const ProcessStep& step,bool preview=false){
     if(!preview&&(align||photo)){
         const auto mode=align?p["align-mode"].toString():QString("none");
         append("solar-photometry",{{"mode",mode},{"reference",reference},{"manifest-reference",screen},
+            {"meridian-flip",(mode=="disk"||mode=="hybrid")&&has("meridian-flip")?"1":"0"},
+            {"jitter-radius",p.value("jitter-radius",10)},
             {"match",photo?p["match"]:QVariant(0)},{"cloud",photo&&mode!="texture"?p["cloud"]:QVariant(0)},
             {"cloud-scale",p["cloud-scale"]},{"linear","1"},{"solar-format","fits"}});
         if(photo&&p["temporal-flat"].toDouble()>0){
             auto& params=stages.back().process.values;
             params["cloud"]=0;
-            for(const auto* key:{"temporal-flat","flat-radius","flat-scale","flat-limit","flat-anchor","flat-gap","flat-meter","flat-protect"})
+            for(const auto* key:{"temporal-flat","flat-recover","flat-radius","flat-scale","flat-limit","flat-anchor","flat-gap","flat-meter","flat-protect"})
                 params[key]=p[key];
         }
     }
@@ -109,7 +120,7 @@ QVector<WorkflowStage> solarStages(const ProcessStep& step,bool preview=false){
     };
     if(has("enable-curve")&&!usePlan(3)){
         if(p["curve-mode"]=="levels")append("stretch",{{"stretch-mode","levels"},{"black",p["black"]},
-            {"white",p["white"]},{"gamma",p["gamma"]}});
+            {"white",p["white"]},{"gamma",p["gamma"]},{"out-black",p["out-black"]},{"out-white",p["out-white"]}});
         else append("imppg-points",p);
     }
     if(has("enable-detail")&&!usePlan(4)&&validSolarDetailRecipe(p["detail-steps"])){
@@ -129,6 +140,8 @@ QVector<WorkflowStage> solarStages(const ProcessStep& step,bool preview=false){
             {"width",p["resize-width"]},{"height",p["resize-height"]},{"kernel",p["resize-kernel"]},{"aspect","指定宽高"}});
     }
     if(!preview&&has("enable-export"))append("animate",{{"format",p["export-format"]},{"fps",p["export-fps"]},
+        {"gif-width",p["export-gif-width"]},{"gif-mb",p["export-gif-mb"]},{"gif-fps",p["export-gif-fps"]},
+        {"gif-auto-fps",p["export-gif-auto-fps"]},
         {"width",p["export-width"]},{"mode","none"},{"match",0},{"passthrough",has("export-passthrough")?"启用":"关闭"}});
     return stages;
 }
@@ -221,6 +234,7 @@ QVector<ProcessStep> solarAnimationStages(ProcessStep step,bool full){
 
 QVariantMap solarScreenParameters(const QVariantMap& values){
     return {{"threshold",values.value("screen-threshold",60)},{"reference",values.value("reference",1)},
+        {"brightness-jump",values.value("screen-brightness-jump",0)},
         {"require-disk",enabled(values.value("screen-require-disk"))?"1":"0"},{"screen-mode",values.value("screen-mode","auto")},
         {"screen-selection",values.value("screen-selection",QVariantMap{})}};
 }

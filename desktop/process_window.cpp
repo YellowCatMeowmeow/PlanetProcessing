@@ -29,6 +29,8 @@
 #include "quality_review.h"
 #include "quality_ranking.h"
 #include "parameter_control.h"
+#include "levels_editor.h"
+#include "preview_client.h"
 #include "core.h"
 #include "observation.h"
 #include <QtWidgets>
@@ -299,6 +301,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     auto* chooseRow=new QWidget;auto* choose=new QHBoxLayout(chooseRow);choose->setContentsMargins(0,0,0,0);
     form->addRow("",chooseRow);
     QVariantMap seededPreset=solarPanel?solarScriptParameters(preset):preset;
+    if(solarPanel&&preset.isEmpty())seededPreset=solarPanel->haDefaults;
     if(tool.id=="disk-calibration"){
         if(!seededPreset.contains("longitude")&&settings.contains("observing/longitude"))seededPreset["longitude"]=settings.value("observing/longitude");
         if(!seededPreset.contains("latitude-site")&&settings.contains("observing/latitude"))seededPreset["latitude-site"]=settings.value("observing/latitude");
@@ -359,7 +362,9 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
                 if(auto* s=control->findChild<QSlider*>("slider_"+f.key))s->hide();
                 if(auto* b=control->findChild<QDoubleSpinBox*>("value_"+f.key)){b->setMinimumWidth(62);b->setButtonSymbols(QAbstractSpinBox::NoButtons);}
                 kernelMatrix->addWidget(control,f.key[1].digitValue(),f.key[2].digitValue());
-            }else if(solarPanel&&f.key=="curve-points")section->addRow(control);
+            }else if((solarPanel||tool.id=="solar-colorize")&&f.key.startsWith("map-")){
+                // LevelsEditor owns the level controls and the disk color reference.
+            }else if((solarPanel&&f.key=="curve-points")||f.key=="gradient-stops")section->addRow(control);
             else section->addRow(f.label,control);
             fieldControls.insert(f.key,control);
             getters<<[control]{return control->value();};
@@ -399,6 +404,15 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     if(auto* format=fieldControls.value("sequence-output")){
         auto updateFormat=[=](const QString& path){setFieldVisible("sequence-output",isSequence(path.trimmed()));};
         updateFormat(input->path());connect(input,&AssetInput::pathChanged,pane,updateFormat);
+    }
+    if(tool.id=="limb-stabilize"||tool.id=="solar-photometry"){
+        auto* mode=fieldControls.value(tool.id=="limb-stabilize"?"align-mode":"mode");
+        auto refreshRadius=[=]{
+            setFieldVisible("jitter-radius",mode->value()=="hybrid");
+            if(tool.id=="solar-photometry")setFieldVisible("meridian-flip",mode->value()=="disk"||mode->value()=="hybrid");
+        };
+        connect(mode,&ParameterControl::valueChanged,pane,refreshRadius);
+        refreshRadius();
     }
     if(auto* mode=fieldControls.value("geometry-mode")){
         auto* view=fieldControls.value("view");
@@ -440,6 +454,51 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         updateKernel();
     }
     auto values=[&tool,getters]{QVariantMap data;for(int i=0;i<getters.size();++i)data[tool.fields[i].key]=getters[i]();return data;};
+    if(solarPanel||tool.id=="solar-colorize"||tool.id=="stretch"){
+        auto* statistics=new PreviewClient(pane);
+        auto addLevels=[&,this](bool mapping){
+            auto* graph=new LevelsEditor(fieldControls,mapping,statistics,pane);
+            const QString position=mapping?"gradient-stops":"black";
+            auto* layout=fieldForms[position];
+            int row=-1;QFormLayout::ItemRole role;
+            layout->getWidgetPosition(fieldControls[position],&row,&role);
+            layout->insertRow(row+(mapping?1:0),graph);
+            graph->source=[=,this,&tool]{
+                auto path=input->path();
+                const auto p=values();
+                const int frame=solarPanel?p["reference"].toInt()-1:frameForPreview(path);
+                QString channel=tool.id=="stretch"?p["channel"].toString():QString();
+                if(!QStringList{"R","G","B"}.contains(channel))channel="L";
+                QJsonObject q{{"path",path},{"frame",qMax(0,frame)},{"histChannel",channel},
+                              {"solar_sequence",solarPanel!=nullptr},{"raw_sequence",solarPanel!=nullptr}};
+                if(solarPanel&&mapping){
+                    // Match the representative preview immediately before the gradient,
+                    // even when the user is setting levels before enabling colorization.
+                    auto params=p;params["enable-colorize"]="0";params["enable-geometry"]="0";
+                    QJsonArray steps;
+                    for(const auto& step:solarPreviewStages({&tool,params}))
+                        steps.append(QJsonObject{{"id",step.tool->command},{"values",QJsonObject::fromVariantMap(step.values)}});
+                    q["steps"]=steps;
+                }
+                return q;
+            };
+            if(!mapping){
+                auto* mode=fieldControls.value(solarPanel?"curve-mode":"stretch-mode");
+                auto update=[=]{layout->setRowVisible(graph,mode->value()=="levels");};
+                connect(mode,&ParameterControl::valueChanged,graph,update);update();
+            }
+            connect(input,&AssetInput::pathChanged,graph,&LevelsEditor::refresh);
+            if(!solarPanel)connect(this,&Workspace::documentPixelsChanged,graph,&LevelsEditor::refresh);
+            if(solarPanel&&mapping)connect(solarPanel,&SolarScriptPanel::detailsChanged,graph,&LevelsEditor::refresh);
+            for(auto it=fieldControls.cbegin();it!=fieldControls.cend();++it){
+                const auto& key=it.key();
+                if(key=="channel"||key=="reference"||(solarPanel&&mapping&&solarScriptPage(key)==3))
+                    connect(it.value(),&ParameterControl::valueChanged,graph,&LevelsEditor::refresh);
+            }
+        };
+        if(fieldControls.contains("map-black"))addLevels(true);
+        if(fieldControls.contains("out-black"))addLevels(false);
+    }
     if(auto* variant=fieldControls.value(variantControl(tool.id))){
         auto update=[id=tool.id,variant,fieldRows,fieldForms]{
             const auto mode=variant->value().toString();
@@ -483,8 +542,11 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         auto updateCurve=[=]{curve->setCurveSmooth(smooth->value()=="1");};
         connect(smooth,&ParameterControl::valueChanged,pane,updateCurve);updateCurve();
     }
+    auto* lastSolarReview=solarPanel&&screenFrames?new QPushButton("复核上次成片…",pane):nullptr;
     if(screenFrames){
         auto* mode=fieldControls.value("screen-mode");
+        const auto jumpKey=solarPanel?"screen-brightness-jump":"brightness-jump";
+        fieldControls.value(jumpKey)->setToolTip("前后各取最多 5 帧。亮度同时低于或高于两侧中位数达到阈值时剔除。每侧至少需 2 帧。设为 0 可保留突变帧交给平场修复。");
         auto* review=new QPushButton("异常帧复核…");
         review->setObjectName("reviewSolarFrames");
         auto* openTimeline=new QPushButton("打开时间轴");openTimeline->setObjectName("openSolarTimeline");
@@ -501,15 +563,21 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
             openSolarTimeline(findChild<QWidget*>("solarTimelineHost"),screenFrames,input->path(),values,setParameters,render);
             activatePane("timeline-dock");
         });
+        screenFrames->setProperty("timelineSource",input->path());
         connect(input,&AssetInput::pathChanged,screenFrames,[=]{
-            if(screenFrames->property("timelineSource").isValid()&&screenFrames->property("timelineSource")!=input->path())
+            if(screenFrames->property("timelineSource")!=input->path()){
                 screenFrames->setProperty("solarReport",{});
+                if(lastSolarReview)lastSolarReview->hide();
+            }
             screenFrames->setProperty("timelineSource",input->path());
         });
-        connect(review,&QPushButton::clicked,pane,[=]{
+        const auto reviewCurrent=[=](bool preferFlat){
             const auto path=input->path();
             if(path.isEmpty()){QMessageBox::information(pane,"异常帧复核","请先选择太阳序列。");return;}
-            openSolarReview(pane,path,values(),[=](const QBitArray& drop,const QVariantMap& recipe){
+            auto reviewParams=values();
+            reviewParams["solar-report"]=screenFrames->property("solarReport");
+            reviewParams["prefer-flat-review"]=preferFlat;
+            openSolarReview(pane,path,reviewParams,[=](const QBitArray& drop,const QVariantMap& recipe){
                 if(input->path()!=path)return;
                 QVariantMap changes;
                 if(drop.count(true)||!screenFrames->selection().isEmpty()){
@@ -519,7 +587,13 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
                 if(!recipe.isEmpty())changes["layer-recipe"]=recipe;
                 setParameters(changes);screenFrames->applyReview(drop);
             });
-        });
+        };
+        connect(review,&QPushButton::clicked,pane,[=]{reviewCurrent(false);});
+        if(lastSolarReview){
+            lastSolarReview->setObjectName("reviewLastSolarResult");
+            lastSolarReview->setToolTip("对照原片查看本次导出的平场限幅和跳过记录。仅在应用复核结果后修改手选清单。");
+            connect(lastSolarReview,&QPushButton::clicked,pane,[=]{reviewCurrent(true);});
+        }
         connect(screenFrames,&SolarFrameList::referenceRequested,pane,[setParameters](int frame){
             setParameters({{"reference",frame}});
         });
@@ -531,6 +605,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
             fieldForms.value("screen-selection")->setRowVisible(screenFrames,manual);
             screenFrames->setManual(manual);
             setFieldVisible(solarPanel?"screen-threshold":"threshold",choice!="manual");
+            setFieldVisible(jumpKey,choice!="manual");
             setFieldVisible(solarPanel?"screen-require-disk":"require-disk",choice!="manual");
         };
         connect(mode,&ParameterControl::valueChanged,pane,refreshScreen);refreshScreen();
@@ -642,13 +717,15 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
             const auto p=values();
             solarPanel->synchronize(tool,p);
             const bool texture=p["enable-align"]=="1"&&p["align-mode"]=="texture";
+            setFieldVisible("jitter-radius",p["enable-align"]=="1"&&p["align-mode"]=="hybrid");
+            setFieldVisible("meridian-flip",p["enable-align"]=="1"&&(p["align-mode"]=="disk"||p["align-mode"]=="hybrid"));
             const bool flat=p["temporal-flat"].toDouble()>0;
             fieldControls.value("cloud")->setEnabled(!texture&&!flat);
             fieldControls.value("cloud-scale")->setEnabled(!texture&&!flat);
             setFieldVisible("cloud-scale",!flat&&solarPanel->advancedCloud->isChecked());
-            for(const auto* key:{"flat-radius","flat-scale","flat-limit","flat-anchor","flat-gap","flat-meter","flat-protect"})setFieldVisible(key,flat);
+            for(const auto* key:{"flat-recover","flat-radius","flat-scale","flat-limit","flat-anchor","flat-gap","flat-meter","flat-protect"})setFieldVisible(key,flat);
             for(const auto* key:{"curve-points","smooth"})setFieldVisible(key,p["curve-mode"]=="points");
-            for(const auto* key:{"black","white","gamma"})setFieldVisible(key,p["curve-mode"]=="levels");
+            for(const auto* key:{"black","white","gamma","out-black","out-white"})setFieldVisible(key,p["curve-mode"]=="levels");
             setFieldVisible("north-angle",p["north-mode"]=="manual");
             setFieldVisible("gong-utc",p["north-mode"]=="gong");
             for(const auto* key:{"crop-x","crop-y","crop-width","crop-height"})setFieldVisible(key,p["enable-crop"]=="1");
@@ -700,9 +777,23 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         connect(input,&AssetInput::pathChanged,utc,refresh);refresh();
     }
     if(solarPanel||tool.id=="animate"){
-        auto* format=fieldControls.value(solarPanel?"export-format":"format");
-        auto* width=fieldControls.value(solarPanel?"export-width":"width");
-        connect(format,&ParameterControl::valueChanged,pane,[=]{if(format->value()=="gif"&&width->value().toInt()==0)width->setValue(960);});
+        const QString prefix=solarPanel?"export-":"";
+        auto* format=fieldControls.value(prefix+"format");
+        auto* width=fieldControls.value(prefix+"width");
+        auto* gifWidth=fieldControls.value(prefix+"gif-width");
+        gifWidth->setToolTip("只改变 GIF 的宽度，高度按比例计算。0 跟随最大宽度。多格式导出的图像序列保留处理后的分辨率。");
+        fieldControls.value(prefix+"gif-mb")->setToolTip("0 表示不限。1 MB 为 1,000,000 字节。试编码后检查实际大小，不截断动图。");
+        fieldControls.value(prefix+"gif-auto-fps")->setToolTip("优先保留全部帧。超限时可降低 GIF 帧数并保持时长，不影响视频与图像序列。关闭时仅调整调色板与抖动。");
+        auto updateFormats=[=]{
+            const auto list=format->value().toString().split(',');
+            const bool gif=list.contains("gif"),mp4=list.contains("mp4");
+            setFieldVisible(prefix+"fps",gif||mp4);
+            setFieldVisible(prefix+"width",mp4||!gif||!gifWidth->value().toInt());
+            for(auto key:{"gif-width","gif-mb","gif-fps","gif-auto-fps"})setFieldVisible(prefix+key,gif);
+        };
+        connect(format,&ParameterControl::valueChanged,pane,updateFormats);
+        connect(gifWidth,&ParameterControl::valueChanged,pane,updateFormats);
+        updateFormats();
     }
     if(auto* outputFormat=fieldControls.value("stack-output")){
         auto* useUtc=new QPushButton(pane);
@@ -1067,9 +1158,10 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         actions->insertWidget(actions->indexOf(run),resume);
         resume->setContextMenuPolicy(Qt::CustomContextMenu);
     }
-    connect(reset,&QPushButton::clicked,pane,[&tool,setParameters,state]{
+    connect(reset,&QPushButton::clicked,pane,[&tool,setParameters,state,solarPanel]{
         QVariantMap defaults;
         for(const auto& f:tool.fields)defaults.insert(f.key,f.initial);
+        if(solarPanel)defaults.insert(solarPanel->haDefaults);
         setParameters(defaults);
         state->setText("已恢复默认参数");
     });
@@ -1120,7 +1212,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         };
         connect(solarPanel->previewFrame,&QPushButton::clicked,pane,[=]{representative(false);});
         connect(solarPanel,&SolarScriptPanel::pageChanged,pane,[=,this](int page){
-            if((page==3||page==4)&&(!preview||!preview->follows(pane))&&accepts(tool,input->path()))representative(false);
+            if((page==3||page==4||page==5)&&(!preview||!preview->follows(pane))&&accepts(tool,input->path()))representative(false);
         });
         auto* live=new QTimer(pane);live->setSingleShot(true);live->setInterval(55);
         connect(live,&QTimer::timeout,pane,[=,this]{
@@ -1172,7 +1264,10 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
             refreshJointPreview();
         }
     });
-    auto* window=openSubWindow(pane,tool.name,solarPanel?QSize(790,620):qualityReview?QSize(635,490):derotation?QSize(625,635):
+    const int availableHeight=currentDesk()->viewport()->height()-10;
+    auto* window=openSubWindow(pane,tool.name,solarPanel?QSize(810,qBound(560,availableHeight,780)):
+        tool.id=="solar-colorize"?QSize(565,qBound(490,availableHeight,695)):
+        qualityReview?QSize(635,490):derotation?QSize(625,635):
         QSize(tool.fields.size()>7?540:480,qBound(260,220+(useAdvancedGroup?basicCount+1:int(tool.fields.size()))*36,600)));
     bindToolIcon(window,tool);
     auto loadRanking=[=](const QString& path){
@@ -1231,6 +1326,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         auto p=values();p["createCopy"]=copy->isChecked();
         if(qualityReview)p.insert(qualityReview->exportParameters());
         if(screenFrames&&screenFrames->property("timelineState").isValid())p["timeline-state"]=screenFrames->property("timelineState");
+        if(screenFrames&&!screenFrames->property("solarReport").toString().isEmpty())p["solar-report"]=screenFrames->property("solarReport");
         return p;
     });
     connect(save,&QPushButton::clicked,pane,[this,&tool,pane,values,copy]{bool ok=false;auto title=QInputDialog::getText(pane,"保存处理实例","图标名称",QLineEdit::Normal,tool.name,&ok);
@@ -1408,7 +1504,29 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     if(solarPanel){
         auto* estimate=new QPushButton("导出预估…");
         estimate->setToolTip("核对输出尺寸、两处磁盘空间、可复用阶段和单帧试算耗时");
-        estimate->setObjectName("estimateExport");solarPanel->section("export-format")->addRow(estimate);
+        estimate->setObjectName("estimateExport");
+        auto* actions=new QHBoxLayout;actions->addWidget(estimate);
+        auto* cacheChoice=new QPushButton("缓存选盘…");actions->addWidget(cacheChoice);
+        cacheChoice->setObjectName("chooseSolarCache");
+        cacheChoice->setToolTip("比较新任务缓存盘的读写速度和可用空间，保留现有断点和输出位置。");
+        connect(cacheChoice,&QPushButton::clicked,pane,[=,this]{
+            const auto current=settings.value("solarCacheRoot",resultsDir).toString();
+            chooseSolarCache(pane,input->path(),values(),current,resultsDir,[=,this](const QString& path){
+                if(path==resultsDir)settings.remove("solarCacheRoot");else settings.setValue("solarCacheRoot",path);
+                state->setText("新任务使用 "+QDir::toNativeSeparators(path)+"。原有断点保留在原目录。");
+            });
+        });
+        if(lastSolarReview){
+            actions->addWidget(lastSolarReview);
+            lastSolarReview->setVisible(!screenFrames->property("solarReport").toString().isEmpty());
+            scriptRunner->solarReportSaved=[=](const QString& source,const QString& report,int pending){
+                if(input->path().isEmpty()||QFileInfo(source)!=QFileInfo(input->path()))return;
+                screenFrames->setProperty("solarReport",report);
+                lastSolarReview->setText(pending?QString("复核上次成片（%1 帧）…").arg(pending):QString("复核上次成片…"));
+                lastSolarReview->show();
+            };
+        }
+        solarPanel->section("export-format")->addRow(actions);
         connect(estimate,&QPushButton::clicked,pane,[=,this,&tool]{
             auto source=input->path();
             if(source.isEmpty()){state->setText("请先选择太阳序列");return;}

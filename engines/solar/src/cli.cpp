@@ -45,15 +45,27 @@ int wmain(int argc,wchar_t** argv){
     try{
         fs::path input,output,report,project,gongCache=L"data/gong";std::string gongUTC;bool stfAuto=false;std::optional<OrientationResult> orientation;Settings settings;int limit=0,stride=1,width=0;double fps=15;size_t reference=0;double threshold=-1;bool benchmark=false,explicitReference=false;ExportFormat format=ExportFormat::Tiff16;
         bool doStack=false,screenOnly=false,requireDisk=false,explicitWidth=false,manualOnly=false;int previewFrames=0;
+        double brightnessJump=0;
+        ExportEffects effects;
         fs::path exclusionFile;StackOptions stackOptions;size_t stackFirst=1,stackLast=0,stackStep=1,stackCount=0;std::vector<size_t> stackIndices;
         for(int i=1;i<argc;++i){std::wstring arg=argv[i];auto value=[&](){if(++i>=argc)throw std::runtime_error("Missing argument value");return std::wstring(argv[i]);};
             auto scalar=[&](){const auto text=value();size_t end=0;const auto n=std::stod(text,&end);
                 if(end!=text.size()||!std::isfinite(n))throw std::runtime_error("Invalid value for "+utf8(arg));return n;};
             if(arg==L"--input")input=value();else if(arg==L"--export")output=value();else if(arg==L"--report")report=value();else if(arg==L"--limit")limit=std::stoi(value());else if(arg==L"--stride")stride=std::stoi(value());else if(arg==L"--width"){width=std::stoi(value());explicitWidth=true;}else if(arg==L"--reference"){reference=std::stoull(value())-1;explicitReference=true;}else if(arg==L"--threshold")threshold=scalar();else if(arg==L"--benchmark")benchmark=true;
             else if(arg==L"--mode"){auto v=value();if(v==L"disk")settings.mode=AlignMode::Disk;else if(v==L"hybrid")settings.mode=AlignMode::Hybrid;else if(v==L"texture")settings.mode=AlignMode::Texture;else if(v==L"none")settings.mode=AlignMode::None;else throw std::runtime_error("Unknown alignment mode");}
-            else if(arg==L"--format"){auto v=value();if(v==L"png")format=ExportFormat::Png;else if(v==L"tiff")format=ExportFormat::Tiff16;else if(v==L"mp4")format=ExportFormat::Mp4;else if(v==L"gif")format=ExportFormat::Gif;else if(v==L"fits")format=ExportFormat::Fits;else throw std::runtime_error("Format must be png, tiff, fits, mp4 or gif");}
+            else if(arg==L"--format")format=effects.outputs.selectFormats(utf8(value()));
+            else if(arg==L"--gif-width"){
+                const auto pixels=scalar();
+                if(pixels<0||pixels>8192||pixels!=std::floor(pixels))throw std::runtime_error("GIF 宽度须为 0 到 8192 之间的整数");
+                effects.outputs.gifWidth=int(pixels);
+            }
+            else if(arg==L"--gif-mb")effects.outputs.gifMB=scalar();
+            else if(arg==L"--gif-fps")effects.outputs.gifFps=scalar();
+            else if(arg==L"--gif-auto-fps")effects.outputs.gifAutoFps=true;
             else if(arg==L"--match")settings.match=scalar();
             else if(arg==L"--temporal-flat")settings.flat.strength=scalar();
+            else if(arg==L"--flat-recover")settings.flat.recoverDisk=true;
+            else if(arg==L"--meridian-flip")settings.meridianFlip=true;
             else if(arg==L"--flat-scale")settings.flat.scale=scalar();
             else if(arg==L"--flat-limit")settings.flat.limit=scalar();
             else if(arg==L"--flat-anchor")settings.flat.anchor=scalar();
@@ -69,12 +81,19 @@ int wmain(int argc,wchar_t** argv){
                 if(n<1||n>15||std::floor(n)!=n)throw std::runtime_error("Flat window radius must be an integer from 1 to 15");
                 settings.flat.radius=int(n);
             }
+            else if(arg==L"--jitter-radius"){
+                const int radius=std::stoi(value());
+                if(radius<1||radius>50)throw std::runtime_error("Jitter radius must be 1 to 50 frames");
+                settings.jitterWindow=2*radius+1;
+            }
             else if(arg==L"--preview-frames")previewFrames=std::stoi(value());
             else if(arg==L"--cloud-scale")settings.cloudScale=scalar();
             else if(arg==L"--saturation")settings.saturation=scalar();
             else if(arg==L"--gradient"){settings.gradient=parseGradient(utf8(value()));settings.palette=Palette::Custom;}
             else if(arg==L"--palette"){
                 const auto v=value();
+                if(v==L"ha4"){settings.gradient=haFourPointGradient();settings.palette=Palette::Custom;continue;}
+                if(v==L"xihe"){settings.gradient=xiheGradient();settings.palette=Palette::Custom;continue;}
                 const std::array<std::wstring_view,7> names{L"mono",L"halpha",L"gold",L"red",L"cak",L"custom",L"original"};
                 const auto found=std::find(names.begin(),names.end(),v);
                 if(found==names.end())throw std::runtime_error("Unknown color palette");
@@ -87,6 +106,7 @@ int wmain(int argc,wchar_t** argv){
             else if(arg==L"--manual-only")manualOnly=true;
             else if(arg==L"--exclude-frames-file")exclusionFile=value();
             else if(arg==L"--require-disk")requireDisk=true;
+            else if(arg==L"--brightness-jump")brightnessJump=scalar();
             else if(arg==L"--flat-output")settings.flatOutput=true;
             else if(arg==L"--auto-crop")settings.autoCrop=true;
             else if(arg==L"--fps"){auto text=value();size_t end=0;fps=std::stod(text,&end);if(end!=text.size())throw std::runtime_error("Invalid FPS value");}
@@ -118,15 +138,16 @@ int wmain(int argc,wchar_t** argv){
             else if(arg==L"--stack-no-normalize")stackOptions.normalizeBrightness=false;
             else if(arg==L"--stack-percentile")stackOptions.percentile=std::stod(value());else if(arg==L"--stack-trim")stackOptions.trimPercent=std::stod(value());else if(arg==L"--stack-sigma")stackOptions.sigma=std::stod(value());else if(arg==L"--stack-threshold")stackOptions.trailThreshold=std::stod(value())/100;
             else if(arg==L"--cloud")settings.cloud=std::stod(value());else if(arg==L"--mono")settings.palette=Palette::Mono;else if(arg==L"--color")settings.palette=Palette::Original;
-            else if(arg==L"--help"){std::cout<<"solar_cli --input DIR [--mode hybrid|disk|texture|none] [--limit N] [--stride N]\n  [--reference N (1 based)] [--threshold 60] [--benchmark] [--report FILE.json]\n  [--export DIR --format tiff|png|fits|mp4|gif --width 0 --fps 15] [--cloud 0.4] [--mono]\n  [--linear --match 0.85 --cloud-scale 0.20 | --passthrough] [--flat-output]\n  [--palette original|mono|halpha|gold|red|cak|custom] [--gradient JSON] [--saturation 1] [--invert]\n  [--linear --temporal-flat 0.8 --flat-radius 3 --flat-scale 0.16 --flat-limit 1.35 --flat-gap 0 --flat-anchor 0] [--flat-meter x,y,w,h --flat-protect x,y,w,h]\n  [--screen-only --require-disk] [--auto-crop]\n  [--wiener 2 --psf 1 --hf-size 1 --hf-strength 120 --lf-size 12 --lf-strength 25]\n  [--noise-prefilter 0 --adaptive-noise 20] [--legacy-sharpen]\n  [--stf-auto --stf-export] [--gong-utc 2026-10-10T07:52:30Z --north-up]\n  [--gong-cache DIR] [--north-angle 37 --mirror --north-up] [--save-project FILE.sunproj]\n  [--stack min|max|mean|median|percentile|dark-trail|light-trail|...]\n  [--stack-first 1 --stack-last 134 --stack-step 6] [--stack-frames 1,7,13,25] [--stack-count 37]\n  [--stack-align disk|none|current] [--stack-no-normalize]\n  [--stack-percentile 10 --stack-trim 10 --stack-sigma 2.5 --stack-threshold 3]\n";return 0;}
+            else if(arg==L"--help"){std::cout<<"solar_cli --input DIR [--mode hybrid|disk|texture|none] [--jitter-radius N] [--meridian-flip] [--limit N] [--stride N]\n  [--reference N (1 based)] [--threshold 60] [--benchmark] [--report FILE.json]\n  [--export DIR --format mp4,gif,png --width 0 --fps 60]\n  [--gif-width 640 --gif-mb 20 --gif-fps 0 --gif-auto-fps]\n  [--format tiff|png|fits|mp4|gif] [--cloud 0.4] [--mono]\n  [--linear --match 0.85 --cloud-scale 0.20 | --passthrough] [--flat-output]\n  [--palette original|mono|halpha|ha4|xihe|gold|red|cak|custom] [--gradient JSON] [--saturation 1] [--invert]\n  [--linear --temporal-flat 0.8 --flat-radius 3 --flat-scale 0.16 --flat-limit 1.35 --flat-gap 0 --flat-anchor 0 --flat-recover] [--flat-meter x,y,w,h --flat-protect x,y,w,h]\n  [--screen-only --require-disk --brightness-jump 12] [--auto-crop]\n  [--wiener 2 --psf 1 --hf-size 1 --hf-strength 120 --lf-size 12 --lf-strength 25]\n  [--noise-prefilter 0 --adaptive-noise 20] [--legacy-sharpen]\n  [--stf-auto --stf-export] [--gong-utc 2026-10-10T07:52:30Z --north-up]\n  [--gong-cache DIR] [--north-angle 37 --mirror --north-up] [--save-project FILE.sunproj]\n  [--stack min|max|mean|median|percentile|dark-trail|light-trail|...]\n  [--stack-first 1 --stack-last 134 --stack-step 6] [--stack-frames 1,7,13,25] [--stack-count 37]\n  [--stack-align disk|none|current] [--stack-no-normalize]\n  [--stack-percentile 10 --stack-trim 10 --stack-sigma 2.5 --stack-threshold 3]\n";return 0;}
             else throw std::runtime_error("Unknown argument: "+utf8(arg));
         }
         if(input.empty()||stride<1||limit<0||width<0||!std::isfinite(settings.cloud)||settings.cloud<0||settings.cloud>1||
            !settings.flat.valid()||settings.match<0||settings.match>1||settings.cloudScale<.05||settings.cloudScale>.8||
-           settings.saturation<0||settings.saturation>3||threshold < -1||threshold>100)
+           settings.saturation<0||settings.saturation>3||threshold < -1||threshold>100||brightnessJump<0||brightnessJump>100)
             throw std::runtime_error("Specify --input; numeric arguments must be in range");
         if(previewFrames<0||previewFrames>240||(previewFrames&&output.empty())||
-           (!screenOnly&&(manualOnly||!exclusionFile.empty()))||
+           (!screenOnly&&(manualOnly||!exclusionFile.empty()||brightnessJump>0))||
+           (settings.flat.recoverDisk&&!settings.flat.strength)||
            (screenOnly&&(previewFrames||!exclusionFile.empty())&&(stride!=1||limit!=0))||
            (settings.flat.strength>0&&!settings.linear)||(settings.linear&&settings.passthrough)||(settings.autoCrop&&!settings.linear)||
            (settings.passthrough&&(settings.northUp||threshold>=0))||(screenOnly&&(output.empty()||doStack))||
@@ -181,7 +202,7 @@ int wmain(int argc,wchar_t** argv){
             if(!project.empty()){settings.hasStackRecipe=true;settings.stackOptions=stackOptions;settings.stackIndices=stackIndices;saveProject(project,seq,settings);}return 0;
         }
         auto analysisStart=Clock::now();fs::path screened;
-        if(screenOnly)screened=screenSequence(seq,output,std::max(0.,threshold),requireDisk,progress,!manualOnly);
+        if(screenOnly)screened=screenSequence(seq,output,std::max(0.,threshold),requireDisk,progress,!manualOnly,brightnessJump);
         else if(!settings.passthrough){
             analyze(seq,settings,progress);
             if(threshold>=0){for(auto& f:seq.frames)f.enabled=f.readable&&f.metrics.score>=threshold;analyze(seq,settings,progress);}
@@ -195,13 +216,27 @@ int wmain(int argc,wchar_t** argv){
             const auto timer=Clock::now();
             const auto enabled=std::count_if(seq.frames.begin(),seq.frames.end(),[](const auto& frame){return frame.enabled&&frame.readable;});
             progress(0,size_t(enabled),L"处理与导出帧");
-            exported=exportSequence(seq,settings,output,format,format==ExportFormat::Gif&&!explicitWidth?960:width,fps,progress);
+            exported=exportSequence(seq,settings,output,format,format==ExportFormat::Gif&&!explicitWidth?960:width,fps,progress,nullptr,effects);
             exportSeconds=seconds(timer);
         }
         PROCESS_MEMORY_COUNTERS counters{};GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof(counters));size_t readable=0,enabled=0,disks=0,reliable=0;std::vector<double> scores;
         for(auto& f:seq.frames){readable+=f.readable;enabled+=f.enabled;disks+=f.metrics.disk.valid;reliable+=f.confidence>.15;scores.push_back(f.metrics.score);}std::sort(scores.begin(),scores.end());
         std::ostringstream json;json<<std::setprecision(10)<<"{\n  \"version\": \"1.4-native\",\n  \"input\": "<<jsonString(utf8(seq.folder.wstring()))<<",\n  \"available_frames\": "<<available<<",\n  \"selected_frames\": "<<seq.frames.size()<<",\n  \"readable_frames\": "<<readable<<",\n  \"enabled_frames\": "<<enabled<<",\n  \"disk_frames\": "<<disks<<",\n  \"confident_alignment_frames\": "<<reliable<<",\n  \"reference_size\": ["<<seq.w<<','<<seq.h<<"],\n  \"analysis_seconds\": "<<analysisSeconds<<",\n  \"read_seconds\": "<<readSeconds<<",\n  \"processing_seconds\": "<<processingSeconds<<",\n  \"processing_megapixels_per_second\": "<<(processingSeconds>0?pixels/processingSeconds/1e6:0)<<",\n  \"export_seconds\": "<<exportSeconds<<",\n  \"elapsed_seconds\": "<<seconds(start)<<",\n  \"peak_working_set_mb\": "<<double(counters.PeakWorkingSetSize)/1048576<<",\n  \"quality_min_median_max\": ["<<scores.front()<<','<<scores[scores.size()/2]<<','<<scores.back()<<"],\n  \"output\": "<<jsonString(utf8(exported.wstring()))<<",\n  \"checksum\": "<<checksum<<"\n}\n";
         std::string reportText=json.str();auto end=reportText.rfind("\n}");if(end!=std::string::npos){std::ostringstream solarReport;solarReport<<",\n  \"stf_enabled\": "<<(settings.stfEnabled?"true":"false")<<",\n  \"stf_export\": "<<(settings.stfExport?"true":"false")<<",\n  \"stf\": ["<<settings.stfShadows<<','<<settings.stfMidtones<<','<<settings.stfHighlights<<"],\n  \"solar_north_calibrated\": "<<(settings.northCalibrated?"true":"false")<<",\n  \"north_up\": "<<(settings.northUp?"true":"false")<<",\n  \"north_angle\": "<<settings.northAngle<<",\n  \"solar_mirror\": "<<(settings.solarMirror?"true":"false")<<",\n  \"gong_utc\": "<<jsonString(settings.gongUtc)<<",\n  \"gong_id\": "<<jsonString(settings.gongId);if(orientation)solarReport<<",\n  \"orientation_score\": "<<orientation->score<<",\n  \"orientation_anchors\": "<<orientation->matchedAnchorCount<<",\n  \"orientation_residual\": "<<orientation->anchorResidual<<",\n  \"orientation_uniqueness\": "<<orientation->anchorUniqueness;solarReport<<'\n';reportText.insert(end,solarReport.str());}
+        if(settings.meridianFlip){
+            std::ostringstream events;
+            size_t turns=0,rotated=0;
+            for(auto& f:seq.frames){
+                if(!f.enabled||!f.readable)continue;
+                if(f.halfTurn)++rotated;
+                if(!f.meridianTransition)continue;
+                if(turns++)events<<',';
+                events<<"{\"original\":"<<size_t(f.recordingIndex)+1<<",\"source\":"<<jsonString(utf8(f.path.filename().wstring()))
+                      <<",\"same\":"<<f.sameScore<<",\"opposite\":"<<f.oppositeScore
+                      <<",\"step_deg\":"<<f.meridianStep<<",\"pairs\":"<<f.meridianPairs<<"}";
+            }
+            reportText.insert(reportText.rfind("\n}"),",\n  \"meridian_transitions\": ["+events.str()+"],\n  \"meridian_rotated_frames\": "+std::to_string(rotated));
+        }
         std::cout<<reportText;if(!report.empty()){std::ofstream f(report,std::ios::binary);f<<reportText;if(!f)throw std::runtime_error("Cannot write benchmark report");auto csv=report;csv.replace_extension(L".csv");qualityCSV(csv,seq);}if(!project.empty())saveProject(project,seq,settings);return 0;
     }catch(const std::exception& e){std::cerr<<"ERROR: "<<e.what()<<'\n';return 1;}
 }

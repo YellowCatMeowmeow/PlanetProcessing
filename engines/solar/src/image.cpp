@@ -1,4 +1,5 @@
 #include "solar.hpp"
+#include "wic_input.h"
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -53,6 +54,28 @@ static Image readFits(const fs::path& path){
     if(naxis==2)planes=1;
     dimensions(w,h);if(bitpix!=8&&bitpix!=16&&bitpix!=32&&bitpix!=-32&&bitpix!=-64)throw std::runtime_error("Unsupported FITS BITPIX");
     file.seekg(std::streamoff(((cards*80+2879)/2880)*2880));Image out(w,h);if(planes==3)out.rgb.resize(out.p.size()*3);const int bytes=std::abs(bitpix)/8;
+    // Linear intermediate files are unscaled, big-endian float planes. Use
+    // bounded blocks here so each frame needs only a handful of stream reads.
+    if(bitpix==-32&&scale==1&&zero==0){
+        const int rows=std::min(h,std::max(1,262144/w));
+        std::vector<uint32_t> block(size_t(rows)*w);
+        for(int c=0;c<planes;++c)for(int start=0;start<h;start+=rows){
+            const int count=std::min(h-start,rows);
+            if(!file.read(reinterpret_cast<char*>(block.data()),std::streamsize(count)*w*4))
+                throw std::runtime_error("Truncated FITS data");
+            for(int y=0;y<count;++y){
+                const int dst=topDown?start+y:h-1-start-y;
+                const auto* values=block.data()+size_t(y)*w;
+                auto* pixels=(planes==1?out.p:out.rgb).data()+size_t(dst)*w*planes+c;
+                for(int x=0;x<w;++x){
+                    const float v=std::bit_cast<float>(uint32_t(_byteswap_ulong(values[x])));
+                    pixels[x*planes]=std::isfinite(v)&&v!=0.f?v:0.f;
+                }
+            }
+        }
+        out.updateLuminance();
+        return out;
+    }
     std::vector<unsigned char> row(size_t(w)*bytes);
     for(int channel=0;channel<planes;++channel)for(int y=0;y<h;++y){if(!file.read(reinterpret_cast<char*>(row.data()),std::streamsize(row.size())))throw std::runtime_error("Truncated FITS data");
         for(int x=0;x<w;++x){uint64_t v=0;for(int b=0;b<bytes;++b)v=(v<<8)|row[size_t(x)*bytes+b];double n=0;
@@ -66,7 +89,8 @@ static Image readFits(const fs::path& path){
 Image readImage(const fs::path& path){
     std::wstring extension=path.extension().wstring();std::transform(extension.begin(),extension.end(),extension.begin(),towlower);
     if(extension==L".fits"||extension==L".fit"||extension==L".fts")return readFits(path);
-    ComPtr<IWICBitmapDecoder> decoder;hr(codec()->CreateDecoderFromFilename(path.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&decoder),"Decode image");
+    std::vector<BYTE> staging;
+    ComPtr<IWICBitmapDecoder> decoder;hr(sms::openWicInput(codec(),path,&decoder,&staging),"Decode image");
     ComPtr<IWICBitmapFrameDecode> frame;hr(decoder->GetFrame(0,&frame),"Read image frame");
     UINT w,h;hr(frame->GetSize(&w,&h),"Read image size");dimensions(int(w),int(h));
     WICPixelFormatGUID format;hr(frame->GetPixelFormat(&format),"Read pixel format");Image out{int(w),int(h)};

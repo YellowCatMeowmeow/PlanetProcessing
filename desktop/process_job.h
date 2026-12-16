@@ -4,6 +4,7 @@
 #include "job_progress.h"
 #include "solar_checkpoint.h"
 #include <QProcess>
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QMdiSubWindow>
 #include <QHash>
@@ -51,6 +52,7 @@ public:
     void setProgressPanel(ProgressPanel* panel){display=panel;}
     std::function<void(const QString&)> progress;
     std::function<bool(const QString&)> retainCache;
+    std::function<void(const QString& source,const QString& report,int pending)> solarReportSaved;
     QString cleanupNotice;
     std::function<void(const JobTarget&,const Tool&,const QString&,const QByteArray&,bool)> publish;
     std::function<void(int,int,bool)> finished;
@@ -76,6 +78,8 @@ private:
     int referenceSamples=-1;
     bool copy=true,cancelled=false,solarResults=false,solarScript=false;
     ProgressStream progressStream;
+    QElapsedTimer stageTimer;
+    QJsonArray stageTimings;
     QPointer<ProgressPanel> display;
     void readProgress(bool end=false);
     QProcess process;

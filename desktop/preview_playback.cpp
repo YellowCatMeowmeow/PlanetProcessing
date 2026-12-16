@@ -140,8 +140,12 @@ PreviewPlayback::~PreviewPlayback(){
 }
 void PreviewPlayback::close(){
     pause();++generation;count=0;presented.reset();busy=false;row->hide();
-    const QSignalBlocker block(slider);
+    const QSignalBlocker block(slider),blockNumber(number);
     slider->setSliderDown(false);
+    // Do not expose Qt's default range or the previous movie's length while
+    // the decoder is opening the next clip on the background thread.
+    slider->setRange(0,0);number->setRange(0,0);number->setSpecialValueText("—");
+    refreshControls();
     if(auto old=std::exchange(session,{})){
         old->cancelled=true;
         QMetaObject::invokeMethod(decoderWorker,[old]{
@@ -156,7 +160,7 @@ void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<
     close();
     animationFps=fps;
     session=std::make_shared<Session>();session->path=path;session->lease=std::move(lease);session->exportedMovie=exportedMovie;
-    desired=qMax(0,initialFrame);busy=true;row->show();total->setText({});refreshControls();
+    desired=qMax(0,initialFrame);busy=true;row->show();total->setText("读取帧数…");refreshControls();
     const auto id=generation;
     QMetaObject::invokeMethod(decoderWorker,[this,state=session,id]{
         if(state->cancelled.load())return;
@@ -174,7 +178,7 @@ void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<
             count=frames;
             {
                 const QSignalBlocker blockSlider(slider),blockNumber(number);
-                slider->setRange(1,count);number->setRange(1,count);
+                slider->setRange(1,count);number->setSpecialValueText({});number->setRange(1,count);
             }
             total->setText(QString("/ %1 帧").arg(count));
             playing=animationFps>0&&count>1;

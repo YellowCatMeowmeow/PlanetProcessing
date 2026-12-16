@@ -8,9 +8,16 @@
 #include <utility>
 
 namespace {
-const std::array<std::pair<const char*,solar::Palette>,5> builtins{{
-    {"Hα 橙红",solar::Palette::Halpha},{"金黄白光",solar::Palette::Gold},{"炽红日珥",solar::Palette::Red},
-    {"CaK 蓝紫",solar::Palette::CaK},{"黑白灰度",solar::Palette::Mono}}};
+using Gradient=std::vector<solar::GradientStop>;
+const std::array<std::pair<const char*,Gradient>,8> builtins{{
+    {"Hα 四点橙金",solar::haFourPointGradient()},
+    {"Hα 绛红橙金",solar::haCrimsonGradient()},
+    {"Hα 羲和号风格",solar::xiheGradient()},
+    {"Hα 橙红",solar::paletteGradient(solar::Palette::Halpha)},
+    {"金黄白光",solar::paletteGradient(solar::Palette::Gold)},
+    {"炽红日珥",solar::paletteGradient(solar::Palette::Red)},
+    {"CaK 蓝紫",solar::paletteGradient(solar::Palette::CaK)},
+    {"黑白灰度",solar::paletteGradient(solar::Palette::Mono)}}};
 
 QJsonObject library(const QString& path){
     QFile file(path);
@@ -129,7 +136,7 @@ private:
     bool isMid=false;
 };
 
-GradientMapControl::GradientMapControl(QWidget* parent):QWidget(parent),stops(solar::paletteGradient(solar::Palette::Halpha)){
+GradientMapControl::GradientMapControl(QWidget* parent):QWidget(parent),stops(builtins.front().second){
     setObjectName("gradientMapControl");
     auto* column=new QVBoxLayout(this);column->setContentsMargins(0,0,0,0);column->setSpacing(4);
     auto* top=new QHBoxLayout;
@@ -230,7 +237,7 @@ void GradientMapControl::loadLibrary(const QString& name){
     const QSignalBlocker block(presets);
     presets->clear();presets->addItem("当前渐变");
     for(const auto& item:builtins)
-        presets->addItem(QString::fromUtf8(item.first),QString::fromStdString(solar::gradientJson(solar::paletteGradient(item.second))));
+        presets->addItem(QString::fromUtf8(item.first),QString::fromStdString(solar::gradientJson(item.second)));
     const auto records=library(libraryPath);
     for(auto it=records.begin();it!=records.end();++it){
         const auto json=QJsonDocument(it.value().toArray()).toJson(QJsonDocument::Compact);
@@ -249,7 +256,10 @@ void GradientMapControl::sync(){
     ramp->update();
 }
 void GradientMapControl::edited(){
-    presets->setCurrentIndex(0);deletePreset->setEnabled(false);sync();emit valueChanged();
+    const int index=presets->findData(value());
+    presets->setCurrentIndex(std::max(index,0));
+    deletePreset->setEnabled(index>int(builtins.size()));
+    sync();emit valueChanged();
 }
 void GradientMapControl::pickColor(){
     const auto picked=QColorDialog::getColor(swatch(stops[selected].color),this,"选取渐变色");

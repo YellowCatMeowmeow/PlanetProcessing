@@ -117,7 +117,8 @@ const QVector<Tool>& catalog() {
             choice("kernel","插值核",{"Mitchell","Lanczos 3","B-Spline","Bell","最近邻（复制像素）"})});
         image("panel-levels","分通道直方图黑白点与伽马",detail,"黑白",{
             choice("channel","处理通道",{"全部","R","G","B"}),n("black","输入黑点",0,0,1,5),
-            n("white","输入白点",1,0,1,5),n("gamma","显示伽马（1 为线性）",1,.05,10,3)});
+            n("white","输入白点",1,0,1,5),n("gamma","显示伽马（1 为线性）",1,.05,10,3),
+            n("out-black","输出黑场",0,0,1,4),n("out-white","输出白场",1,0,1,4)});
         image("panel-resample","重采样滤镜缩放",geometryGroup,"RS",{choice("kernel","插值核",{"Mitchell","Lanczos 3","B-Spline","Bell"}),n("scale","倍率（%）",100,1,400,1)});
         image("panel-spectrum","傅里叶功率谱","图像分析与测量","FFT",{});
         image("panel-notch","傅里叶周期噪声抑制",detail,"±ƒ",{n("fx","水平频率（周期/px）",.125,-.5,.5,5),
@@ -229,8 +230,10 @@ const QVector<Tool>& catalog() {
             choice("check-disk","检查盘面",{"启用","关闭"}),n("diameter","目标最小直径（px）",10,1,64000),
             n("margin","边缘保留（px）",1,0,1000),n("threshold","目标亮度阈值（0–1）",.18,0,1,3),
             n("saturation","过曝阈值（0–1）",.99,.01,1,3),n("max-saturated","允许过曝像素数（−1 关闭）",20,-1,1000000000)}});
-        items.push_back({"limb-stabilize","完整日轮边缘稳像",time,"日",Input::Sequence,Engine::Image,"limb-stabilize",{
-            n("reference-frame","参考帧（从 1 开始）",1,1,1000000000),choice("missing","日轮拟合失败",{"遇到无效帧停止","跳过无效帧"})}});
+        items.push_back({"limb-stabilize","整盘与局部稳像",time,"日",Input::Sequence,Engine::Image,"limb-stabilize",{
+            choice("align-mode","配准方式",{"disk","hybrid","texture"},{"整盘轮廓","整盘 + 邻帧互相关","局部相位相关"}),
+            n("jitter-radius","互相关平滑半径（帧）",10,1,50),
+            n("reference-frame","参考帧（从 1 开始）",1,1,1000000000),choice("missing","配准失败",{"遇到无效帧停止","跳过无效帧"})}});
         auto recipe=[&](QString key,QString title,QString filter,bool required=false){auto f=file(key,title,required);f.fileFilter=filter;return f;};
         auto original=[&](QString id,QString name,QString mark,Input in,QVector<Field> fields){
             items.push_back({id,name,detail,mark,in,Engine::Image,id,fields});};
@@ -362,9 +365,8 @@ const QVector<Tool>& catalog() {
         items.push_back({"temporal","序列统计合成",time,"μ",Input::Folder,Engine::Solar,"stack",{
             choice("stack","合成方式",{"mean","median","min","max","sigma","dark-trail","light-trail"}),
             choice("stack-align","几何配准",{"none","disk","current"}),n("stack-step","帧步长",1,1,100000)}});
-        items.push_back({"animate","导出延时动画",time,"▷",Input::Sequence,Engine::Solar,"export",{
-            choice("format","输出格式",{"mp4","gif","tiff"}),n("fps","帧率",15,.01,100,2),
-            choice("mode","配准方式",{"none","texture","disk","hybrid"}),n("width","最大宽度（0 原宽）",0,0,8192),
+        items.push_back({"animate","导出延时动画",time,"▷",Input::Sequence,Engine::Solar,"export",animationOutputFields()+QVector<Field>{
+            choice("mode","配准方式",{"none","texture","disk","hybrid"},{"无","局部相位相关","整盘轮廓","整盘 + 邻帧互相关"}),
             n("match","帧间亮度匹配",.85,0,1,2),toggle("passthrough","直通编码")}});
         items.append(solarPrograms());
         const QString rotation=measurementGroup;
@@ -845,21 +847,25 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
             if(mode=="gong")args<<"--gong-utc"<<params.value("gong-utc").toString();
         }else if(params.value("mirror").toString()=="1")args<<"--north-up"<<"--north-angle"<<"0";
     }
-    if(t.id=="animate"&&params.value("format")=="tiff")args<<"--flat-output";
+    if(t.id=="animate"&&!params.value("format","mp4").toString().contains("mp4")&&!params.value("format","mp4").toString().contains("gif"))args<<"--flat-output";
     const bool nativeStack=t.id=="stack"&&params.value("drizzle",1).toDouble()==1;
     for(const auto& f:t.fields) {
         if(f.key=="sequence-output"||f.key=="preview-range")continue;
         if(t.id=="solar-photometry"){
+            if(f.key=="jitter-radius"&&params.value("mode")!="hybrid")continue;
+            if(f.key=="meridian-flip"&&params.value("mode")!="hybrid"&&params.value("mode")!="disk")continue;
             const bool temporal=params.value("temporal-flat").toDouble()>0;
             if(!temporal&&(f.key=="temporal-flat"||f.key.startsWith("flat-")))continue;
             if(temporal&&f.key=="linear"){args<<"--linear";continue;}
             if(temporal&&f.key.startsWith("cloud"))continue;
         }
         if(t.id=="solar-screen"&&(f.key=="screen-mode"||f.key=="screen-selection"||
-           (params.value("screen-mode")=="manual"&&(f.key=="threshold"||f.key=="require-disk"))))continue;
+           (f.key=="brightness-jump"&&!params.value(f.key).toDouble())||
+           (params.value("screen-mode")=="manual"&&(f.key=="threshold"||f.key=="require-disk"||f.key=="brightness-jump"))))continue;
         if(t.id=="solar-north"&&QStringList{"north-mode","north-angle","gong-utc","north-timezone"}.contains(f.key))continue;
         if(t.engine==Engine::Solar&&f.key=="reference"&&params.value("manifest-reference").toBool())continue;
         if(t.id=="animate"&&f.key=="mode"&&params.value("passthrough")=="启用")continue;
+        if(t.id=="animate"&&f.key.startsWith("gif-")&&!params.value("format").toString().contains("gif"))continue;
         if(nativeStack&&(f.key.startsWith("drizzle")||f.key=="pixfrac"))continue;
         const auto v=f.key=="drizzle-kernel"&&params.contains("pixfrac")&&!params.contains(f.key)?
             QString("square"):params.value(f.key,f.initial).toString();

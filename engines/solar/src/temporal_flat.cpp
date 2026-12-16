@@ -44,7 +44,7 @@ FlatResult estimateFlat(const Image& now,const std::vector<const Image*>& adjace
         if(m>0)neighbors.emplace_back(im,m);
     }
     result.neighbors=int(neighbors.size());
-    if(neighbors.size()<2)return result;
+    if(neighbors.size()<2){result.issue="neighbors";return result;}
     const float fixed=anchor&&anchor->w==now.w&&anchor->h==now.h?level(*anchor,disk):0;
     Image delta(now.w,now.h),weight(now.w,now.h),mask(now.w,now.h);
     std::vector<float> pool;
@@ -70,13 +70,15 @@ FlatResult estimateFlat(const Image& now,const std::vector<const Image*>& adjace
         // before smoothing; never blend any neighboring texture into the result.
         double r=std::log((v/base)/target);
         double trust=std::clamp((.34-r)/.14,0.,1.)*std::clamp((.82+r)/.32,0.,1.);
-        mask.p[i]=float(edge);
+        // Keep the conservative fit weights near the limb. In disk recovery
+        // mode carry the smooth correction farther out, still fading to zero.
+        mask.p[i]=float(cfg.recoverDisk&&disk.valid?std::min(1.,edge*4):edge);
         weight.p[i]=float(trust*edge);
         delta.p[i]=float(r*weight.p[i]);
         if(weight.p[i]>.2)++accepted;
     }
     result.coverage=double(accepted)/std::max(1,possible);
-    if(result.coverage<.4||accepted<32)return result;
+    if(result.coverage<.4||accepted<32){result.issue="coverage";return result;}
     const double sigma=std::max(1.2,cfg.scale*(disk.valid?disk.r:.5*std::min(now.w,now.h)));
     auto num=blur(delta,sigma),den=blur(weight,sigma);
     pool.clear();
@@ -84,7 +86,7 @@ FlatResult estimateFlat(const Image& now,const std::vector<const Image*>& adjace
         num.p[i]/=std::max(den.p[i],.01f);
         if(den.p[i]>.4f&&weight.p[i]>.5f)pool.push_back(num.p[i]);
     }
-    if(pool.empty())return result;
+    if(pool.empty()){result.issue="coverage";return result;}
     double center=median(pool);
     if(cfg.meter.enabled()){
         pool.clear();
@@ -93,7 +95,7 @@ FlatResult estimateFlat(const Image& now,const std::vector<const Image*>& adjace
                 pool.push_back(num.at(x,y));
         }
         result.meterSamples=int(pool.size());
-        if(result.meterSamples<12)return result;
+        if(result.meterSamples<12){result.issue="meter";return result;}
         center=median(pool);
     }
     double bound=std::log(cfg.limit),sq=0;
@@ -102,19 +104,21 @@ FlatResult estimateFlat(const Image& now,const std::vector<const Image*>& adjace
         auto smoothMask=blur(mask,1.7);
         for(size_t i=0;i<mask.p.size();++i)mask.p[i]=std::min(mask.p[i],smoothMask.p[i]);
     }
-    int clipped=0;
     for(size_t i=0;i<num.p.size();++i){
         // Keep the smooth field across small excluded events. Larger holes decay to unity.
-        double confidence=mask.p[i]*std::clamp((den.p[i]-.12)/.5,0.,1.);
+        const double support=cfg.recoverDisk&&disk.valid?(den.p[i]-.06)/.24:(den.p[i]-.12)/.5;
+        double confidence=mask.p[i]*std::clamp(support,0.,1.);
         double diff=confidence*cfg.strength*(center-num.p[i]);
-        if(std::abs(diff)>bound)++clipped;
+        if(std::abs(diff)>0&&std::abs(diff)>=bound)++result.limited;
         double k=std::exp(std::clamp(diff,-bound,bound));
         result.gain.p[i]=float(k);
         result.peak=std::max({result.peak,k,1/k});
         sq+=diff*diff;
     }
     result.rms=std::sqrt(sq/possible);
-    result.review=clipped>possible/20||result.coverage<.7;
+    // Even a small shadow may exhaust the correction range near the limb.
+    result.issue=result.limited?"limit":result.coverage<.7?"coverage":"";
+    result.review=*result.issue!=0;
     return result;
 }
 
@@ -149,20 +153,36 @@ TemporalFlat::TemporalFlat(const Sequence& s,const Settings& config,const std::v
     }
 }
 
+std::shared_ptr<const Image> sampleFlatSource(const Image& source){
+    if(source.empty()||source.color())return {};
+    auto size=sms::RasterSize{source.w,source.h}.fit({flatSampleSize,flatSampleSize});
+    auto sample=std::make_shared<Image>(size.w,size.h);
+    for(int y=0;y<size.h;++y){
+        const int sy=int(int64_t(y)*source.h/size.h);
+        for(int x=0;x<size.w;++x)
+            sample->at(x,y)=source.at(int(int64_t(x)*source.w/size.w),sy);
+    }
+    return sample;
+}
+
 Image TemporalFlat::proxy(size_t i) const{
     const auto& f=sequence.frames[i];
     if((settings.mode==AlignMode::Disk||settings.mode==AlignMode::Hybrid)&&!f.metrics.disk.valid)return {};
     if(settings.mode==AlignMode::Texture&&f.confidence<=0)return {};
-    constexpr sms::RasterSize limit{192,192};
-    sms::RasterSize full;
-    sms::Image raw;
-    if(auto& reader=sequence.recording){
-        full={reader->info.w,reader->info.h};auto size=full.fit(limit);
-        raw=reader->sampledFrame(f.recordingIndex,size.w,size.h);
-    }else raw=sms::readImageSampled(f.path,nullptr,limit,full);
-    if(raw.empty())return {};
-    auto gray=sms::gray(std::move(raw));Image small;
-    small.w=gray.w;small.h=gray.h;small.p=std::move(gray.p);
+    constexpr sms::RasterSize limit{flatSampleSize,flatSampleSize};
+    sms::RasterSize full{f.metrics.w,f.metrics.h};
+    Image decoded;
+    if(!f.flatSample){
+        sms::Image raw;
+        if(auto& reader=sequence.recording){
+            full={reader->info.w,reader->info.h};auto size=full.fit(limit);
+            raw=reader->sampledFrame(f.recordingIndex,size.w,size.h);
+        }else raw=sms::readImageSampled(f.path,nullptr,limit,full);
+        if(raw.empty())return {};
+        auto gray=sms::gray(std::move(raw));
+        decoded.w=gray.w;decoded.h=gray.h;decoded.p=std::move(gray.p);
+    }
+    const auto& small=f.flatSample?*f.flatSample:decoded;
     auto target=sms::RasterSize{sequence.w,sequence.h}.fit(limit);
     double sx=double(full.w)/small.w,sy=double(full.h)/small.h;
     double tx=double(target.w)/sequence.w,ty=double(target.h)/sequence.h;

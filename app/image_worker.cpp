@@ -40,6 +40,9 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QLockFile>
+#include <QElapsedTimer>
+#include <QProcess>
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <QTemporaryDir>
@@ -61,6 +64,27 @@ static void report(QJsonObject result) {
 
 static sms::Image process(sms::Image image,const QString& op,const Params& p,sms::Observation& observation,
                           QJsonObject* measurement=nullptr,const ChannelFrames* frames=nullptr);
+static QString toneRecord(solar::DiskTones tones){
+    return QString::fromUtf8(QJsonDocument(QJsonArray{tones.low,tones.mid,tones.high}).toJson(QJsonDocument::Compact));
+}
+static solar::DiskTones readTones(const QString& text){
+    const auto values=QJsonDocument::fromJson(text.toUtf8()).array();
+    if(values.size()!=3)return {};
+    return {values[0].toDouble(),values[1].toDouble(),values[2].toDouble()};
+}
+static solar::GradientLevels gradientLevels(const Params& p,const sms::Image* light=nullptr){
+    solar::GradientLevels result{number(p,"map-black",0,0,255)/255.,number(p,"map-white",255,0,255)/255.,
+            number(p,"map-gamma",1,.05,10),number(p,"map-out-black",0,0,255)/255.,
+            number(p,"map-out-white",255,0,255)/255.};
+    if(p.value("map-adapt")=="1"){
+        result.target=readTones(p.value("map-reference"));
+        if(!result.target.valid())throw std::runtime_error("请先选取完整日面设为配色基准");
+        if(p.contains("disk-source"))result.source=readTones(p.value("disk-source"));
+        else if(light)result.source=solar::diskTones(light->p,light->w,light->h);
+    }
+    return result;
+}
+
 static sms::Image processPixels(sms::Image image,const QString& op,const Params& p,sms::Observation& observation,
                                 QJsonObject* measurement,const ChannelFrames* frames);
 static sms::Observation frameObservation(const sms::SerReader& reader,uint32_t index){
@@ -585,7 +609,7 @@ static sms::Image processPixels(sms::Image image,const QString& op,const Params&
         const auto light=sms::gray(std::move(image));
         sms::Image output;
         output.w=light.w;output.h=light.h;output.c=3;
-        output.p=solar::colorize(light.p,gradient,p.value("invert")=="启用"||p.value("invert")=="1",number(p,"saturation",1,0,3));
+        output.p=solar::colorize(light.p,gradient,p.value("invert")=="启用"||p.value("invert")=="1",number(p,"saturation",1,0,3),gradientLevels(p,&light));
         return output;
     }
     if(op=="disk-calibration"){
@@ -753,6 +777,12 @@ static sms::Image processPixels(sms::Image image,const QString& op,const Params&
 static QJsonObject applyFramesOutput(const sms::SerReader& reader,const QString& input,const QString& output,const QString& operation,Params params){
     ChannelFrames auxiliary;
     const auto sourceHints=pp::SolarSequenceHints::read(input.toStdWString());
+    if(operation=="solar-colorize"&&params.value("map-adapt")=="1"){
+        const auto ref=sourceHints.reference.value_or(0);
+        if(ref>=reader.info.frames)throw std::runtime_error("配色参考帧超出范围");
+        const auto image=reader.frame(uint32_t(ref));
+        params["disk-source"]=toneRecord(solar::diskTones(image.p,image.w,image.h,image.c));
+    }
     std::map<QString,std::unique_ptr<sms::SerReader>> recordings;
     QStringList keys;
     if(operation=="rgb-combine")keys<<"green"<<"blue";
@@ -846,6 +876,9 @@ static QJsonObject applyFrames(const QString& input,const QString& output,Params
     const auto nativeInput=input.toStdWString();
     if(sms::isImagePath(nativeInput)&&!QFileInfo(input).isDir())throw std::runtime_error("请选择录像或图像序列");
     sms::SerReader reader(nativeInput,nullptr,sms::SequenceMetadata::Preview);
+#ifdef PP_RUST_SHARPEN
+    pp_set_sequence_length(reader.info.frames);
+#endif
     if(operation=="extract-channel"){
         const auto channels=selectedChannels(params);
         if(channels.size()>1)return splitChannelProducts(output,channels,[&](const QString& channel,const QString& path){
@@ -861,10 +894,19 @@ static QJsonObject streamSolarMovie(const QString& input,const QString& output,c
     if(!file.open(QIODevice::ReadOnly)||file.size()>16*1024*1024)throw std::runtime_error("无法读取太阳动画处理参数");
     const auto data=QJsonDocument::fromJson(file.readAll()).object();
     const auto format=data.value("format").toString();
-    if(format!="mp4"&&format!="gif")throw std::runtime_error("太阳动画直通编码支持 MP4 和 GIF");
-    const auto before=parsePreviewSteps(data["before"].toArray()),after=parsePreviewSteps(data["after"].toArray());
+    solar::ExportEffects effects;
+    const auto primary=effects.outputs.selectFormats(format.toStdString());
+    if(primary!=solar::ExportFormat::Mp4&&primary!=solar::ExportFormat::Gif)throw std::runtime_error("直通编码需要选择视频或动图");
+    effects.outputs.gifWidth=data["gif-width"].toVariant().toInt();
+    effects.outputs.gifFps=data["gif-fps"].toVariant().toDouble();
+    effects.outputs.gifMB=data["gif-mb"].toVariant().toDouble();
+    effects.outputs.gifAutoFps=data["gif-auto-fps"].toVariant().toString()=="1";
+    auto before=parsePreviewSteps(data["before"].toArray()),after=parsePreviewSteps(data["after"].toArray());
     const auto north=data["north"].toObject();
     auto sequence=solar::loadSequence(input.toStdWString(),false);
+#ifdef PP_RUST_SHARPEN
+    pp_set_sequence_length(sequence.frames.size());
+#endif
     if(!north.isEmpty()&&!north["manifest-reference"].toBool()){
         const int frame=north.value("reference").toInt(1);
         if(frame<=0||size_t(frame)>sequence.frames.size())throw std::runtime_error("参考帧号超出素材范围");
@@ -910,7 +952,26 @@ static QJsonObject streamSolarMovie(const QString& input,const QString& output,c
     auto progress=[](size_t current,size_t total,const std::wstring& phase){
         if(total<=4||pp::progressSample(current,total))pp::workProgress(QString::fromStdWString(phase).toStdString(),current,total);
     };
-    solar::ExportEffects effects;
+    // Freeze the transfer before the first frame, including all detail steps.
+    // Measuring each frame independently would make moving highlights pump the palette.
+    for(auto it=before.begin();it!=before.end();++it){
+        if(it->id!="solar-colorize"||it->values.value("map-adapt")!="1")continue;
+        auto ref=apply(solar::readFrame(sequence,sequence.reference),sequence.reference,
+                       std::vector<PreviewStep>(before.begin(),it));
+        it->values["disk-source"]=toneRecord(solar::diskTones(ref.p,ref.w,ref.h));
+    }
+    // Only fuse a terminal palette. Geometry and later filters must still
+    // see the full floating-point color image, in the original step order.
+    if(settings.passthrough){
+        auto& tail=after.empty()?before:after;
+        if(!tail.empty()&&tail.back().id=="solar-colorize"){
+            const auto& p=tail.back().values;
+            const auto text=p.value("gradient-stops");
+            const auto stops=text.isEmpty()?solar::paletteGradient(solar::Palette::Halpha):solar::parseGradient(text.toStdString());
+            effects.outputGradient=solar::gradientCodes(stops,p.value("invert")=="启用"||p.value("invert")=="1",number(p,"saturation",1,0,3),gradientLevels(p));
+            tail.pop_back();
+        }
+    }
     if(!before.empty())effects.beforeGeometry=[&](solar::Image image,size_t index){return apply(std::move(image),index,before);};
     if(!after.empty())effects.afterGeometry=[&](solar::Image image,size_t index){return apply(std::move(image),index,after);};
     solar::Image reference;
@@ -936,15 +997,35 @@ static QJsonObject streamSolarMovie(const QString& input,const QString& output,c
         solar::analyze(sequence,settings,progress);
         sequence.profile=solar::profile(reference,settings.black,settings.white);
     }
-    const auto path=solar::exportSequence(sequence,settings,output.toStdWString(),format=="gif"?solar::ExportFormat::Gif:solar::ExportFormat::Mp4,
+    const auto path=solar::exportSequence(sequence,settings,output.toStdWString(),primary,
         data["width"].toVariant().toInt(),settings.fps,progress,nullptr,effects);
-    const auto product=path/(format=="gif"?L"animation.gif":L"timelapse.mp4");
+    const auto product=path/(primary==solar::ExportFormat::Gif?L"animation.gif":L"timelapse.mp4");
     if(!estimatedFrames.isEmpty()){
         QFile record(QString::fromStdWString((path/L"estimated-disks.json").wstring()));
         if(record.open(QIODevice::WriteOnly))record.write(QJsonDocument(estimatedFrames).toJson());
     }
     return {{"output",QString::fromStdWString(path.wstring())},{"file",QString::fromStdWString(product.wstring())},{"estimated_disks",estimatedFrames}};
 }
+
+#ifdef PP_RUST_SHARPEN
+// The adapters and shader pipelines in a calibration worker are already
+// initialized. Time fresh short-lived workers as well, including teardown.
+static double launchTime(int kind){
+    std::array<double,3> times{};
+    for(auto& result:times){
+        QProcess probe;
+        QElapsedTimer timer;timer.start();
+        probe.start(QCoreApplication::applicationFilePath(),{"--compute-launch-probe",QString::number(kind)});
+        if(!probe.waitForStarted(5000)||!probe.waitForFinished(15000)){
+            probe.kill();probe.waitForFinished(1000);return 0;
+        }
+        if(probe.exitStatus()!=QProcess::NormalExit||probe.exitCode()!=0)return 0;
+        result=timer.nsecsElapsed()/1.e6;
+    }
+    std::sort(times.begin(),times.end());
+    return times[1];
+}
+#endif
 
 int main(int argc, char** argv) {
     const bool previewRequest=argc>1&&QByteArrayView(argv[1])=="preview";
@@ -958,6 +1039,31 @@ int main(int argc, char** argv) {
     else app=std::make_unique<QCoreApplication>(argc,argv);
     try {
         const auto args = app->arguments();
+#ifdef PP_RUST_SHARPEN
+        if(args.value(1)=="--compute-launch-probe"){
+            bool ok=false;auto kind=args.value(2).toUInt(&ok);
+            return ok&&kind<=5&&pp_compute_launch_probe(kind)==PP_OK?0:1;
+        }
+        if(args.value(1)=="--calibrate-compute"){
+            const auto base=qEnvironmentVariable("PP_COMPUTE_CACHE",
+                QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath("PlanetProcessing/compute"));
+            if(base.isEmpty()||!QDir().mkpath(base))return 1;
+            QLockFile calibration(QDir(base).filePath("performance.lock"));
+            calibration.setStaleLockTime(0);
+            if(!calibration.tryLock())return 2;
+            const bool update=args.contains("--force")||!pp_compute_profile_current();
+            PpLaunchTimes launch{};
+            if(update){
+                const auto baseTime=launchTime(0);
+                for(int i=0;i<5;++i){
+                    const auto ms=launchTime(i+1);
+                    if(ms>0)launch.ms[i]=std::max(.001,ms-baseTime);
+                    std::cout<<"progress\t"<<i+1<<"\t15"<<std::endl;
+                }
+            }
+            return pp_calibrate_compute(update,launch)==PP_OK?0:1;
+        }
+#endif
         if(server){
             if(args.size()!=2)throw std::runtime_error("Use: pp_image --serve");
             servePreviews(runPreviewStep);
@@ -979,8 +1085,18 @@ int main(int argc, char** argv) {
         if (op == "preview") { preview(input,output,params); return 0; }
         pp::workProgress("Preparing source");
         if(op=="compose-layers"){composeFile(input,output,runPreviewStep);report({{"output",output}});return 0;}
-        if(op=="apply-frames"){report(applyFrames(input,output,params));return 0;}
-        if(op=="solar-stream-movie"){report(streamSolarMovie(input,output,params.value("recipe")));return 0;}
+        if(op=="apply-frames"||op=="solar-stream-movie"){
+#ifdef PP_RUST_SHARPEN
+            beginSharpenTimings();
+#endif
+            auto result=op=="apply-frames"?applyFrames(input,output,params):
+                         streamSolarMovie(input,output,params.value("recipe"));
+#ifdef PP_RUST_SHARPEN
+            const auto timings=takeSharpenTimings();
+            if(!timings.isEmpty())result["sharpening"]=timings;
+#endif
+            report(result);return 0;
+        }
         if (op == "center") { centerSequence(input,output,params); return 0; }
         if(op=="planet-screen"){report(screenPlanetFrames(input,output,params));return 0;}
         if(op.startsWith("pipp-")){report(processSequence(input,output,params,op));return 0;}

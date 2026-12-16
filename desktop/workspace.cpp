@@ -25,6 +25,7 @@
 #include "core.h"
 #include <QtWidgets>
 #include <QStandardPaths>
+#include "compute_calibration.h"
 #include <algorithm>
 #include <iostream>
 
@@ -305,11 +306,38 @@ Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSetti
         auto p=record["parameters"].toObject().toVariantMap();
         auto removed=record["review"].toArray();
         auto prompt=QString("可载入太阳脚本参数。%1 帧的局部平场需要复核。\n%2").arg(removed.size()).arg(QDir::toNativeSeparators(source));
+        QStringList details;
+        double processingSeconds=0;
+        for(auto item:record["timings"].toArray()){
+            const auto stage=item.toObject();
+            auto id=stage["id"].toString();
+            const auto* tool=findTool(id);
+            const auto name=id=="solar-stream-movie"?QString("逐帧处理与导出"):tool?tool->name:id;
+            if(stage["reused"].toBool()){details<<name+" · 复用上次结果";continue;}
+            const double seconds=stage["elapsed_ms"].toDouble()/1000;
+            processingSeconds+=seconds;
+            details<<QString("%1 · %2 秒").arg(name).arg(seconds,0,'f',2);
+            for(const auto step:stage["sharpening"].toArray()){
+                const auto timing=step.toObject();
+                auto op=timing["operation"].toString();
+                if(const auto* filter=findTool(op))op=filter->name;
+                details<<QString("    %1 · CPU %2 次 / GPU %3 次 · %4 秒").arg(op)
+                    .arg(timing["cpu_calls"].toInt()).arg(timing["gpu_calls"].toInt())
+                    .arg(timing["elapsed_ms"].toDouble()/1000,0,'f',2);
+            }
+        }
+        if(!details.isEmpty())prompt+=QString("\n处理用时 %1 秒。展开详细信息查看各阶段耗时与锐化后端。").arg(processingSeconds,0,'f',1);
+        if(!removed.isEmpty()){
+            QStringList frames;
+            for(auto n:removed)frames<<QString::number(n.toInt());
+            details<<"待复核原帧号  "+frames.join("、");
+        }
         QMessageBox box(QMessageBox::Question,"太阳流程记录",prompt,QMessageBox::Cancel,this);
+        box.setTextFormat(Qt::PlainText);
         auto* full=box.addButton("连同原片打开",QMessageBox::AcceptRole);
         auto* params=box.addButton("只载入参数",QMessageBox::ActionRole);
         full->setEnabled(QFileInfo::exists(source));
-        if(!removed.isEmpty())box.setDetailedText(QString::fromUtf8(QJsonDocument(removed).toJson()));
+        if(!details.isEmpty())box.setDetailedText(details.join('\n'));
         box.exec();
         if(box.clickedButton()!=full&&box.clickedButton()!=params)return;
         if(box.clickedButton()==params||solarSequenceStamp(source)!=record["stamp"].toString()){
@@ -436,6 +464,9 @@ Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSetti
         }
     });
     auto* help=menuBar()->addMenu("帮助");
+#ifdef PP_COMPUTE_CALIBRATION
+    installComputeCalibration(this,help);
+#endif
     help->addAction("快捷键速查…",this,[this]{showShortcutGuide(this);})->setObjectName("shortcutGuide");
     help->addAction("快速上手指南…",this,[this]{openHelpFile(this,"README.md");})->setObjectName("quickStartGuide");
     help->addAction("六套软件菜单与参数对照…",this,[this]{openHelpFile(this,"docs/menu-audit-0.15.0.html");});

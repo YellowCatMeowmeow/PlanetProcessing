@@ -14,7 +14,7 @@ namespace {
 const std::array<const char*,8> keys{"enable-screen","enable-align","enable-photometry","enable-curve","enable-detail",
     "enable-colorize","enable-geometry","enable-export"};
 const std::array<const char*,8> names{"筛帧","几何稳像","去薄云与亮度匹配","统一亮度曲线","图像细节处理",
-    "统一上色","裁切 / 北向 / 缩放","导出 MP4 / GIF"};
+    "统一上色","裁切 / 北向 / 缩放","导出视频 / 动图 / 图像"};
 constexpr int storedStep=Qt::UserRole, stepId=Qt::UserRole+1;
 QString gradient(solar::Palette palette){return QString::fromStdString(solar::gradientJson(solar::paletteGradient(palette)));}
 QString number(const QVariant& value){return QString::number(value.toDouble(),'g',5);}
@@ -46,6 +46,38 @@ SolarScriptPanel::SolarScriptPanel(QWidget* parent):QWidget(parent){
     const auto rl=[](int iterations,double psf){
         return storeSteps({{findTool("rl"),{{"psf",psf},{"iterations",iterations},{"deringing","启用"},{"dark-mask","启用"}}}});
     };
+    // Two-pixel row/column and checkerboard components measured on stacked ASI183MM frames.
+    const QVariantMap grid{{"fx",.5},{"fy",.5},{"band",.006},{"strength",1.},
+        {"notches",QStringLiteral(R"([{"fx":0.5,"fy":0,"band":0.006,"strength":1},{"fx":0,"fy":0.5,"band":0.006,"strength":1}])")}};
+    const QVariantMap sharp{{"hfSize",1.},{"lfSize",1.5},{"hfGain",400},{"lfGain",400},{"noise",0}};
+    auto detail=storeSteps({{findTool("panel-notch"),grid},{findTool("wavelet"),sharp}});
+    auto first=detail[0].toMap();first["label"]="傅里叶去网格 · 2 px";detail[0]=first;
+    auto second=detail[1].toMap();second["label"]="小波锐化 · 1 / 1.5 px · 双 400%";detail[1]=second;
+    preset("Hα 四点橙金 · 傅里叶去网格 + 双频小波",{{"detail-steps",detail},{"curve-mode","levels"}});
+    QVariantMap selected{{"enable-screen","1"},{"screen-mode","auto"},{"screen-require-disk","1"},
+        {"screen-threshold",60},{"screen-brightness-jump",12},{"align-mode","hybrid"},{"meridian-flip","1"},{"jitter-radius",10},
+        {"match",1.},{"curve-mode","levels"},{"detail-steps",detail},{"map-gamma",1.29}};
+    preset("Hα 精选混合稳像 · 剔除亮度突变",selected);
+    selected["screen-brightness-jump"]=0;
+    selected["temporal-flat"]=1.;
+    selected["flat-recover"]="1";
+    selected["flat-radius"]=5;
+    selected["flat-scale"]=.08;
+    preset("Hα 精选混合稳像 · 邻帧平场修复",selected);
+    selected["gradient-stops"]=QString::fromStdString(solar::gradientJson(solar::haCrimsonGradient()));
+    selected["map-adapt"]="1";
+    selected["enable-geometry"]="1";
+    selected["north-mode"]="gong";
+    selected["enable-colorize"]="1";
+    selected["export-format"]="mp4,gif,png";
+    selected["export-fps"]=60;
+    selected["export-gif-width"]=640;
+    selected["export-gif-mb"]=20;
+    selected["export-gif-auto-fps"]="1";
+    haDefaults=selected;
+    preset("Hα 绛红橙金 · 日面自适应",selected);
+    menu->actions().last()->setToolTip("Hα 默认预设 · GONG 北向 · MP4 + GIF + PNG 序列");
+    menu->insertAction(menu->actions().first(),menu->actions().last());
     for(const auto& recipe:Presets::examples())if(recipe["name"]=="太阳 · 日面、盘缘、日珥分区")
         preset("日面、盘缘、日珥分区",{{"layer-recipe",recipe}});
     preset("Hα 完整日轮（无云标准）",{{"detail-steps",rl(12,1.2)}});
@@ -76,6 +108,10 @@ SolarScriptPanel::SolarScriptPanel(QWidget* parent):QWidget(parent){
         auto* page=new QWidget;auto* pageLayout=new QVBoxLayout(page);pageLayout->setContentsMargins(8,4,8,4);
         auto* heading=new QLabel(QString::fromUtf8(names[i]));auto font=heading->font();font.setBold(true);heading->setFont(font);
         pageLayout->addWidget(heading);
+        if(i==1){
+            auto* hint=new QLabel("整盘轮廓锁定圆心和尺度。邻帧互相关用盘内多处纹理修正快速抖动，保留自转造成的缓慢移动。局部特写用相位相关跟踪参考帧纹理。");
+            hint->setWordWrap(true);pageLayout->addWidget(hint);
+        }
         forms[i]=new QFormLayout;forms[i]->setRowWrapPolicy(QFormLayout::WrapLongRows);
         if(i>=3&&i<=5){
             auto* block=new QGroupBox("图层配方 · 取消勾选可隐藏单项效果");block->setObjectName("solarLayerBlock"+QString::number(i));
@@ -106,7 +142,7 @@ SolarScriptPanel::SolarScriptPanel(QWidget* parent):QWidget(parent){
     steps->setCurrentRow(0);
     auto* hint=new QLabel("在列表中按 X 排除、P 保留并前进，R 设为参考。画面上滚轮逐帧查看。");
     hint->setWordWrap(true);forms[0]->addRow(hint);
-    auto* cloudHint=new QLabel("时序局部平场会替代单帧薄云补偿。建议先试 0.8，前后各 3 帧。若调谐后亮斑持续，可选正常参考帧并适当提高参考帧权重。在筛帧时间轴的「平场选区」可框出安静区与保护区。请用动态预览查看效果。");
+    auto* cloudHint=new QLabel("时序平场会替代单帧薄云补偿。全日面可启用整盘修复，按亮度匹配强度重新测光。想保留突暗帧，请将筛帧中的亮度突变阈值设为 0。可在时间轴「平场选区」框出安静区与保护区。请用动态预览查看效果。");
     cloudHint->setWordWrap(true);forms[2]->addRow(cloudHint);
     advancedCloud=new QToolButton;advancedCloud->setText("高级参数");advancedCloud->setCheckable(true);
     forms[2]->addRow(advancedCloud);
@@ -276,19 +312,37 @@ void SolarScriptPanel::synchronize(const Tool& tool,const QVariantMap& p){
         if(process.tool->id=="solar-screen"){
             const auto mode=process.values["screen-mode"];
             if(mode=="manual")stages<<"手动筛帧";
-            else stages<<((mode=="both"?QString("自动 + 手动筛帧"):QString("自动筛帧"))+"（≥"+number(process.values["threshold"])+"）");
+            else{
+                auto label=mode=="both"?QString("自动 + 手动筛帧"):QString("自动筛帧");
+                label+="（≥"+number(process.values["threshold"])+" 分";
+                const auto jump=process.values["brightness-jump"];
+                if(jump.toDouble()>0)label+="，剔除亮度突变 ≥"+number(jump)+"%";
+                stages<<(label+"）");
+            }
         }
         else if(process.tool->id=="solar-photometry"){
-            const QMap<QString,QString> labels{{"disk","日轮稳像"},{"hybrid","混合稳像"},{"texture","局部纹理稳像"}};
+            const QMap<QString,QString> labels{{"disk","整盘轮廓"},{"hybrid","整盘 + 邻帧互相关"},{"texture","局部相位相关"}};
             QStringList parts;
             const auto mode=labels.value(process.values["mode"].toString());
             if(!mode.isEmpty())parts<<mode;
+            if(process.values["meridian-flip"]=="1")parts<<"自动纠正翻中天";
             if(process.values["temporal-flat"].toDouble()>0)parts<<("时序局部平场 "+number(process.values["temporal-flat"]));
+            if(process.values["flat-recover"]=="1")parts<<"整盘修复";
             if(process.values["cloud"].toDouble()>0)parts<<("去薄云 "+number(process.values["cloud"]));
             if(process.values["match"].toDouble()>0)parts<<("亮度匹配 "+number(process.values["match"]));
             stages<<(parts.isEmpty()?QString("线性整理"):parts.join(" + "));
-        }else if(process.tool->id=="animate")stages<<("导出 "+process.values["format"].toString().toUpper()+" · "+number(process.values["fps"])+" fps");
+        }else if(process.tool->id=="animate"){
+            const auto formats=process.values["format"].toString().split(',',Qt::SkipEmptyParts);
+            QString output="导出 "+formats.join(" + ").toUpper();
+            if(formats.contains("mp4")||formats.contains("gif"))output+=" · "+number(process.values["fps"])+" fps";
+            if(formats.contains("gif")){
+                if(process.values["gif-width"].toInt())output+=" · GIF "+number(process.values["gif-width"])+" px";
+                if(process.values["gif-mb"].toDouble())output+=" ≤ "+number(process.values["gif-mb"])+" MB";
+            }
+            stages<<output;
+        }else if(process.tool->id=="solar-north"&&process.values["north-mode"]=="gong")stages<<"GONG 北向校正";
         else if(process.tool->id=="solar-north"&&process.values["north-mode"]=="none")stages<<"公共黑边裁切 / 镜像";
+        else if(process.tool->id=="solar-colorize"&&process.values["map-adapt"]=="1")stages<<"日面自适应上色";
         else if(process.tool->id=="layer-recipe"){
             for(auto key:plan.blocks.keys())if(plan.process(key).values==process.values){
                 for(auto label:plan.labels)if(label.startsWith(QString::number(key)))stages<<label;

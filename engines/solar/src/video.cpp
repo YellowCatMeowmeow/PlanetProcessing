@@ -1,4 +1,5 @@
 #include "solar.hpp"
+#include "gif_writer.hpp"
 #include <windows.h>
 #include <sstream>
 #include <iomanip>
@@ -42,25 +43,28 @@ void VideoWriter::write(const RGB& rgb){
 void VideoWriter::finish(){
     if(impl->input){CloseHandle(impl->input);impl->input=nullptr;}DWORD begin=GetTickCount();while(WaitForSingleObject(impl->process,200)==WAIT_TIMEOUT){checkCancel(impl->cancel);if(GetTickCount()-begin>120000)throw std::runtime_error("FFmpeg finalization timed out; see ffmpeg.log");}
     DWORD exit=1;GetExitCodeProcess(impl->process,&exit);if(exit!=0)throw std::runtime_error("FFmpeg encoding failed; see ffmpeg.log in the output folder");
+    verifyMovie(impl->encoder,impl->file,impl->width,impl->height,impl->frames,impl->cancel);
+}
+void verifyMovie(const QString& encoder,const QString& file,int w,int h,size_t frames,const std::atomic_bool* cancel){
     // Check every decoded frame before the caller publishes the partial file.
     QProcess verify;
-    verify.start(impl->encoder,{"-v","error","-xerror","-nostdin","-i",impl->file,"-map","0:v:0","-fps_mode","passthrough","-f","framecrc","-"});
+    verify.start(encoder,{"-v","error","-xerror","-nostdin","-i",file,"-map","0:v:0","-fps_mode","passthrough","-f","framecrc","-"});
     QElapsedTimer timer;timer.start();
     if(!verify.waitForStarted())throw std::runtime_error("无法启动视频校验");
     while(!verify.waitForFinished(250)){
-        if((impl->cancel&&impl->cancel->load())||timer.elapsed()>600000||verify.state()==QProcess::NotRunning){
-            verify.kill();verify.waitForFinished(3000);checkCancel(impl->cancel);
+        if((cancel&&cancel->load())||timer.elapsed()>600000||verify.state()==QProcess::NotRunning){
+            verify.kill();verify.waitForFinished(3000);checkCancel(cancel);
             throw std::runtime_error("视频完整性校验中断，保留可继续的缓存");
         }
     }
     size_t count=0;bool sizeMatches=false;
-    auto size=QByteArray::number(impl->width)+"x"+QByteArray::number(impl->height);
+    auto size=QByteArray::number(w)+"x"+QByteArray::number(h);
     for(auto line:verify.readAllStandardOutput().split('\n')){
         line=line.trimmed();
         if(line.startsWith("#dimensions 0:"))sizeMatches=line.mid(line.indexOf(':')+1).trimmed()==size;
         else if(line.startsWith("0,"))++count;
     }
-    if(verify.exitStatus()!=QProcess::NormalExit||verify.exitCode()||!sizeMatches||count!=impl->frames)
+    if(verify.exitStatus()!=QProcess::NormalExit||verify.exitCode()||!sizeMatches||count!=frames)
         throw std::runtime_error("成片解码、尺寸或帧数校验失败，请保留缓存后重试");
 }
 }

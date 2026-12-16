@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -62,11 +63,13 @@ struct FlatSettings {
     FlatRegion meter,protect;
     double strength=0,scale=.16,limit=1.35,anchor=0,gap=0;
     int radius=3;
+    bool recoverDisk=false;
     bool valid() const;
 };
 struct Settings {
     FlatSettings flat;
     AlignMode mode=AlignMode::Hybrid;
+    bool meridianFlip=false;
     int jitterWindow=21, brightnessWindow=5;
     double match=0.85,cloud=0,cloudScale=0.2;
     double black=0.25,white=99.75,exposure=0,gamma=1,contrast=1;
@@ -93,11 +96,18 @@ struct Settings {
     std::vector<std::array<double,2>> curve={{0,0},{1,1}};
 };
 struct Profile {double low=0,high=1,mid=0.5; Disk disk;};
+// Disk-relative tile levels, normalized to the frame's median. Zero means no sample.
+using DiskTiles=std::array<uint8_t,81>;
+using ShadowCells=std::bitset<81>;
+DiskTiles diskTiles(const Image&,Disk);
+double localizedShadow(const DiskTiles&,std::span<const DiskTiles* const> neighbors,ShadowCells* cells=nullptr);
+inline constexpr double shadowThreshold=.20;
 struct Metrics {
     double sharpness=0,brightness=0,contrast=0,clipped=0,seam=0,asQuality=-1,score=0;
     int w=0,h=0;
     Disk disk;
     std::string reason;
+    DiskTiles tiles{};
 };
 struct Frame {
     fs::path path;
@@ -106,6 +116,11 @@ struct Frame {
     Metrics metrics;
     double gain=1,confidence=0;
     uint32_t recordingIndex=0;
+    std::shared_ptr<const Image> flatSample;
+    bool halfTurn=false,meridianTransition=false;
+    double sameScore=0,oppositeScore=0;
+    double meridianStep=0,meridianExtra=0;
+    int meridianPairs=0;
 };
 struct Sequence {
     fs::path folder;
@@ -120,14 +135,29 @@ struct Sequence {
 
 Image readFrame(const Sequence&,size_t);
 std::vector<fs::path> sequenceImagePaths(const fs::path&);
+// Signed deviation from both sides of a short excursion. Negative samples are unavailable.
+double brightnessJumpPercent(std::span<const double> levels,size_t index);
 fs::path screenSequence(Sequence&,const fs::path&,double threshold,bool requireDisk,
-    std::function<void(size_t,size_t,const std::wstring&)> progress={},bool automatic=true);
+    std::function<void(size_t,size_t,const std::wstring&)> progress={},bool automatic=true,double brightnessJump=0);
 fs::path writePreviewSequence(const Sequence&,const fs::path&,size_t reference,size_t frameLimit,
     std::function<void(size_t,size_t,const std::wstring&)> progress={});
 std::vector<GradientStop> parseGradient(std::string_view);
 std::string gradientJson(std::span<const GradientStop>);
-std::vector<float> colorize(std::span<const float> luminance,std::span<const GradientStop>,bool invert,double saturation);
-Image processLinear(const Image&,const Image&,const Profile&,const Settings&,const Transform&,double gain,const Image* localGain=nullptr);
+// Pre-gradient linear luminance, sampled inside the solar disk (P10, P50, P90).
+struct DiskTones {
+    double low=0,mid=0,high=0;
+    bool valid()const{return low>0&&low+.0001<mid&&mid+.0001<high&&high<.9995;}
+    bool operator==(const DiskTones&)const=default;
+};
+DiskTones diskTones(std::span<const float> pixels,int w,int h,int channels=1);
+std::vector<GradientStop> haCrimsonGradient();
+struct GradientLevels {
+    double black=0,white=1,gamma=1,outputBlack=0,outputWhite=1;
+    DiskTones source{},target{};
+};
+std::vector<float> colorize(std::span<const float> luminance,std::span<const GradientStop>,bool invert,double saturation,GradientLevels levels={});
+Image processLinear(const Image&,const Image&,const Profile&,const Settings&,const Transform&,double gain,
+                    const Image* localGain=nullptr,double* appliedGain=nullptr);
 struct StackSource {
     size_t index=0;fs::path path;uintmax_t bytes=0;int64_t writeTicks=0;
     Transform transform;double gain=1;
@@ -140,9 +170,22 @@ struct RGB {
     int w=0,h=0;
     std::vector<uint16_t> p; // RGB, 16 bits per channel throughout export.
 };
+using GradientCodes=std::vector<std::array<uint16_t,3>>;
+GradientCodes gradientCodes(std::span<const GradientStop>,bool invert,double saturation,GradientLevels levels={});
+RGB applyGradientCodes(const Image&,const GradientCodes&);
+struct ExportOptions {
+    // Secondary outputs, in addition to the primary ExportFormat.
+    bool png=false,tiff=false,gif=false;
+    int gifWidth=0; // 0 inherits the legacy export width
+    double gifMB=0,gifFps=0;
+    bool gifAutoFps=false;
+    ExportFormat selectFormats(std::string_view csv);
+};
 struct ExportEffects {
     const Image* reference=nullptr;
     std::function<Image(Image,size_t)> beforeGeometry,afterGeometry;
+    GradientCodes outputGradient;
+    ExportOptions outputs;
 };
 RGB pixelCodes(const Image&);
 struct Shift {double x=0,y=0,confidence=0;};
@@ -187,6 +230,9 @@ std::vector<double> jitterCorrections(const std::vector<double>& positions,size_
 Image correctCloud(const Image& in,const Image& ref,const Profile& p,double amount,double scale);
 std::array<double,3> gradientColor(const std::vector<GradientStop>& stops,double position);
 std::vector<GradientStop> paletteGradient(Palette palette);
+// A display gradient inspired by CHASE H-alpha composites, not a radiometric scale.
+std::vector<GradientStop> xiheGradient();
+std::vector<GradientStop> haFourPointGradient();
 Image wienerDeconvolve(const Image& input,double strength,double psfSize);
 Image waveletSharpen(const Image& input,double hfSize,double hfStrength,double lfSize,double lfStrength,double adaptiveNoise);
 Image waveletLayers(const Image& input,const std::array<double,6>& gainPercent,double adaptiveNoise);

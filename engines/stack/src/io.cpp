@@ -1,4 +1,5 @@
 #include "core.h"
+#include "wic_input.h"
 #include "observation.h"
 #include "capture_metadata.h"
 #include <windows.h>
@@ -49,9 +50,9 @@ struct WicFrame {
     ComPtr<IWICBitmapFrameDecode> frame;
     UINT w,h;int channels,storageChannels;bool floating;
 };
-static WicFrame openWic(const fs::path& path){
+static WicFrame openWic(const fs::path& path,std::vector<BYTE>* staging=nullptr){
     ComPtr<IWICBitmapDecoder> decoder;
-    check(imageCodec()->CreateDecoderFromFilename(path.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&decoder),"Open image");
+    check(openWicInput(imageCodec(),path,&decoder,staging),"Open image");
     ComPtr<IWICBitmapFrameDecode> frame;check(decoder->GetFrame(0,&frame),"Read image frame");
     UINT w=0,h=0;check(frame->GetSize(&w,&h),"Image dimensions");
     WICPixelFormatGUID native;check(frame->GetPixelFormat(&native),"Image pixel format");
@@ -70,7 +71,9 @@ RasterInfo inspectRaster(const fs::path& path){
 Image readImageSampled(const fs::path& path,Observation* observation,RasterSize limit,RasterSize& original){
     if(isFitsPath(path))return readFitsSampled(path,observation,limit,original);
     if(observation)*observation={};
-    const auto [frame,w,h,channels,storageChannels,floating]=openWic(path);
+    std::vector<BYTE> staging;
+    const auto [frame,w,h,channels,storageChannels,floating]=openWic(path,
+        limit.w>0&&limit.h>0&&limit.w<=512&&limit.h<=512?&staging:nullptr);
     original={int(w),int(h)};const auto size=original.fit(limit);Image image(size.w,size.h,channels);
     const uint64_t stride64=uint64_t(w)*storageChannels*(floating?sizeof(float):sizeof(uint16_t));
     if(stride64>UINT_MAX)throw std::runtime_error("Image row exceeds WIC size limit");
@@ -179,12 +182,17 @@ void writeFitsRows(const fs::path& path,int w,int h,int channels,const Observati
     for(const auto& item:observation.cards)header+=item;
     std::string end="END";end.resize(80,' ');header+=end;header.resize(((header.size()+2879)/2880)*2880,' ');f.write(header.data(),header.size());checkWrite();
     std::vector<float> line(w);
-    std::vector<char> row(size_t(w)*4);
+    const int rows=std::min(h,std::max(1,262144/w));
+    std::vector<uint32_t> block(size_t(w)*rows);
+    size_t used=0;
     for(int c=0;c<channels;++c)for(int y=h-1;y>=0;--y){
         fill(c,y,line.data());
-        for(int x=0;x<w;++x){float v=line[x];uint32_t u;std::memcpy(&u,&v,4);auto* b=row.data()+size_t(x)*4;
-            b[0]=char(u>>24);b[1]=char(u>>16);b[2]=char(u>>8);b[3]=char(u);}
-        f.write(row.data(),std::streamsize(row.size()));checkWrite();
+        for(int x=0;x<w;++x)block[used+x]=_byteswap_ulong(std::bit_cast<uint32_t>(line[x]));
+        used+=w;
+        if(used==block.size()||y==0){
+            f.write(reinterpret_cast<const char*>(block.data()),std::streamsize(used*4));
+            checkWrite();used=0;
+        }
     }
     size_t bytes=size_t(w)*h*channels*4,pad=(2880-bytes%2880)%2880;std::string zeros(pad,'\0');f.write(zeros.data(),zeros.size());
     f.close();checkWrite();

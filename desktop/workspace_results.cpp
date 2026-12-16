@@ -14,7 +14,7 @@
 namespace {
 class ExportedAnimation final : public QWidget {
 public:
-    explicit ExportedAnimation(const QString& path):player(this){
+    ExportedAnimation(Workspace& host,const QString& path):player(this){
         auto* layout=new QVBoxLayout(this);
         auto* image=new ImageView;image->setObjectName("exportedAnimationPicture");
         auto* status=new QLabel("正在打开动画…",this);status->setAlignment(Qt::AlignCenter);status->setWordWrap(true);
@@ -23,6 +23,20 @@ public:
         auto* location=new QHBoxLayout;layout->addLayout(location);
         auto* name=new QLabel(QFileInfo(path).fileName(),this);name->setTextFormat(Qt::PlainText);name->setToolTip(QDir::toNativeSeparators(path));
         location->addWidget(name,1);
+        const auto dir=QFileInfo(path).absoluteDir();
+        if(dir.exists("manifest.json")){
+            for(const auto& file:QStringList{"timelapse.mp4","animation.gif","PNG/sequence.smslist","TIFF/sequence.smslist"}){
+                const auto target=dir.filePath(file);
+                if(!QFileInfo(target).isFile()||QFileInfo(target)==QFileInfo(path))continue;
+                const bool sequence=file.endsWith("smslist");
+                auto* other=new QPushButton(sequence?file.section('/',0,0)+" 序列":QFileInfo(file).suffix().toUpper(),this);
+                other->setToolTip(QDir::toNativeSeparators(target));
+                location->addWidget(other);
+                connect(other,&QPushButton::clicked,this,[&host,target,sequence]{
+                    if(sequence)host.openAsset(target);else host.openAnimation(target);
+                });
+            }
+        }
         auto* open=new QPushButton("打开输出目录",this);location->addWidget(open);
         connect(open,&QPushButton::clicked,this,[path]{QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));});
         image->togglePlay=[this]{player.togglePlay();};
@@ -41,7 +55,7 @@ private:
 }
 
 QMdiSubWindow* Workspace::openAnimation(const QString& path){
-    auto* window=openSubWindow(new ExportedAnimation(path),QFileInfo(path).fileName(),{760,560});
+    auto* window=openSubWindow(new ExportedAnimation(*this,path),QFileInfo(path).fileName(),{760,560});
     window->setObjectName("exportedAnimation");window->setProperty("animationPath",path);
     return window;
 }

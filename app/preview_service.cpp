@@ -217,6 +217,7 @@ QString limbReport(const QString& source) {
 }
 
 bool canCropBefore(const PreviewStep& step,const QString& source) {
+    if(step.id=="solar-colorize"&&step.values.value("map-adapt")=="1")return false;
     static const QSet<QString> local{"convert","unsharp","rl","wiener","wavelet","wavelet-layers","rwv-wavelets","solar-colorize"};
     return step.values.value("edge-rind")!="1"&&local.contains(step.id)&&(step.id!="wavelet"||limbReport(source).isEmpty());
 }
@@ -567,6 +568,10 @@ public:
             checkPreviewCancellation();
             // Account for base64 expansion and UTF-16 storage conservatively.
             displays.insert(rendered,new QJsonObject(result),bmp.size()*3+2048);
+        }
+        if(request["statistics"].toBool()&&request["disk_tones"].toBool()){
+            const auto tones=solar::diskTones(image.p,image.w,image.h,image.c);
+            if(tones.valid())result["disk_tones"]=QJsonArray{tones.low,tones.mid,tones.high};
         }
         if(request["statistics"].toBool())
             result["statistics"]=imageStatistics(image,request.contains("stats_roi")?readRegion(request["stats_roi"]):sms::Rect{});

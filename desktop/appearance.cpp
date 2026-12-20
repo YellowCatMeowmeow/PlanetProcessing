@@ -198,6 +198,14 @@ void paintTheme(QApplication& app,const AppearanceSettings& s){
           selection-background-color:@accentColor;selection-color:@selectedInk;}
       QComboBox:focus,QLineEdit:focus,QAbstractSpinBox:focus {border-color:@focus;}
       QComboBox:disabled,QLineEdit:disabled,QAbstractSpinBox:disabled {background-color:@panelBg;color:@mutedTextColor;}
+      QAbstractSpinBox::up-button,QAbstractSpinBox::down-button {
+          width:17px;background:@button;border-left:1px solid @borderColor;subcontrol-origin:padding;}
+      QAbstractSpinBox::up-button {subcontrol-position:top right;border-top-right-radius:3px;}
+      QAbstractSpinBox::down-button {subcontrol-position:bottom right;border-bottom-right-radius:3px;}
+      QAbstractSpinBox::up-button:hover,QAbstractSpinBox::down-button:hover {background:@hover;}
+      QAbstractSpinBox::up-button:pressed,QAbstractSpinBox::down-button:pressed {background:@pressed;}
+      QAbstractSpinBox::up-arrow {image:url(:/controls/up-@arrow.svg);width:9px;height:6px;}
+      QAbstractSpinBox::down-arrow {image:url(:/controls/down-@arrow.svg);width:9px;height:6px;}
       QPushButton,QToolButton {background:@button;color:@textColor;border:1px solid @borderColor;border-radius:4px;padding:@vpx @hpx;}
       QToolBar QToolButton {background:transparent;border-color:transparent;padding:@vpx 8px;}
       QWidget#assetPane QToolButton {padding:2px 5px;}
@@ -220,6 +228,7 @@ void paintTheme(QApplication& app,const AppearanceSettings& s){
       QToolTip {background:@inputBg;color:@textColor;border:1px solid @borderColor;padding:4px 6px;}
       QSplitter::handle {background:@borderColor;}
     )");
+    qss.replace("@arrow",s.preset=="night"&&!s.custom?"night":button.lightnessF()<.5?"dark":"light");
     for(auto it=colors.cbegin();it!=colors.cend();++it)qss.replace("@"+it.key(),it->name());
     qss.replace("@vpx",QString::number(s.padV())+"px").replace("@hpx",QString::number(s.padH())+"px")
         .replace("@fieldpx",QString::number(s.padV()-1)+"px");

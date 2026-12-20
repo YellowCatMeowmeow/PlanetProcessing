@@ -5,6 +5,60 @@
 #include "catalog_consolidation.h"
 #include <QtWidgets>
 
+namespace {
+class LibrarySearch final : public QLineEdit {
+    QList<bool> expanded;
+    QTreeWidgetItem* previous=nullptr;
+    int scroll=0;
+public:
+    QList<QTreeWidgetItem*> hits;
+    std::function<void(int)> navigate;
+
+    void rememberTree(QTreeWidget* tree){
+        if(!expanded.isEmpty())return;
+        previous=tree->currentItem();
+        scroll=tree->verticalScrollBar()->value();
+        for(int i=0;i<tree->topLevelItemCount();++i)expanded<<tree->topLevelItem(i)->isExpanded();
+    }
+    void restoreTree(QTreeWidget* tree){
+        if(expanded.isEmpty())return;
+        tree->setCurrentItem(previous);
+        for(int i=0;i<expanded.size();++i)tree->topLevelItem(i)->setExpanded(expanded[i]);
+        tree->verticalScrollBar()->setValue(scroll);
+        expanded.clear();
+    }
+protected:
+    void keyPressEvent(QKeyEvent* event) override{
+        if(event->modifiers()==Qt::NoModifier&&!text().isEmpty()){
+            switch(event->key()){
+            case Qt::Key_Escape: clear();return;
+            case Qt::Key_Down: navigate(1);return;
+            case Qt::Key_Up: navigate(-1);return;
+            }
+        }
+        QLineEdit::keyPressEvent(event);
+    }
+};
+
+QString searchAliases(const QString& id){
+    static const QHash<QString,QString> aliases{
+        {"analyze","帧质量分析 按已有质量排名导出 导出优质帧"},
+        {"disk-calibration","盘面自动测量 自动定标 轮廓拟合 盘面定标与特征叠印 盘面轮廓与经纬网测量 盘面经纬度 diskgrid"},
+        {"derotate","修自转 去自转"},
+        {"derotate-rgb","修自转 去自转"},
+        {"derotate-stack","修自转 去自转"},
+        {"derotate-windows","木星滑窗自转叠加 赤道仪 滑窗修自转 滑窗去自转"},
+        {"derotate-combine","多图修自转"},
+        {"script-derotation","多图修自转"},
+        {"panel-notch","傅里叶去网格 去栅格 FFT 陷波"},
+        {"solar-photometry","去薄云 薄云补偿 云影修正 亮度归一化 邻帧平场"},
+        {"script-solar-timelapse","太阳后期 太阳延时 太阳延时摄影"},
+        {"animate","延时摄影 延时导出 导出动图 GIF MP4"}
+    };
+    return aliases.value(id);
+}
+}
+
 void Workspace::setupProgramLibrary(){
     auto* dock=new QDockWidget("处理程序库",this);dock->setObjectName("programLibraryDock");dock->setMinimumWidth(226);dock->setFeatures(QDockWidget::DockWidgetMovable|QDockWidget::DockWidgetFloatable);
     library=new QTreeWidget;library->setObjectName("processLibrary");library->setHeaderHidden(true);library->setIndentation(14);library->setIconSize({22,22});
@@ -22,9 +76,10 @@ void Workspace::setupProgramLibrary(){
     for(const auto& name:order)if(auto* group=groups.take(name))library->addTopLevelItem(group);
     library->addTopLevelItems(groups.values());
     auto* palette=new QWidget;auto* column=new QVBoxLayout(palette);column->setContentsMargins(4,4,4,4);column->setSpacing(4);
-    auto* search=new QLineEdit;search->setObjectName("processSearch");search->setClearButtonEnabled(true);
-    search->setPlaceholderText("搜索程序 · > 命令 · @ 素材");search->setToolTip("Ctrl+K 搜索处理程序，> 搜索菜单命令与布局，@ 搜索打开的素材");search->setAccessibleName("搜索处理程序");
+    auto* search=new LibrarySearch;search->setObjectName("processSearch");search->setClearButtonEnabled(true);
+    search->setPlaceholderText("搜索程序 · > 命令 · @ 素材");search->setToolTip("Ctrl+K 搜索处理程序，> 搜索菜单命令与布局，@ 搜索打开的素材\n↑↓ 选择，回车打开，Esc 清空并恢复程序库");search->setAccessibleName("搜索处理程序");
     auto* searchHint=new QLabel;searchHint->setObjectName("processSearchHint");searchHint->setTextFormat(Qt::PlainText);searchHint->hide();
+    searchHint->setWordWrap(true);searchHint->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     auto* quick=new QToolButton;quick->setObjectName("quickPrograms");quick->setText("常用与最近");
     quick->setCheckable(true);quick->setArrowType(Qt::RightArrow);quick->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     auto* quickTabs=new QTabWidget;quickTabs->setMaximumHeight(160);quickTabs->hide();
@@ -73,9 +128,45 @@ void Workspace::setupProgramLibrary(){
         else if(command&&command->isEnabled())command->trigger();
     };
     connect(matches,&QListWidget::itemActivated,this,invoke);
-    connect(search,&QLineEdit::textChanged,this,[this,searchHint,matches](const QString& value){
+    search->navigate=[this,search,matches](int step){
+        const bool flat=!matches->isHidden();
+        const int count=flat?matches->count():int(search->hits.size());
+        if(!count)return;
+        const int index=flat?matches->currentRow():int(search->hits.indexOf(library->currentItem()));
+        const int next=index<0?(step>0?0:count-1):(index+step+count)%count;
+        if(flat)matches->setCurrentRow(next);
+        else{
+            auto* item=search->hits[next];item->parent()->setExpanded(true);
+            library->setCurrentItem(item);library->scrollToItem(item);
+        }
+    };
+    auto updateHint=[this,search,searchHint,matches]{
+        const auto query=search->text().trimmed();
+        if(query.isEmpty()){searchHint->hide();return;}
+        const bool flat=!matches->isHidden();
+        const int count=flat?matches->count():int(search->hits.size());
+        const int index=flat?matches->currentRow():int(search->hits.indexOf(library->currentItem()));
+        const QString kind=flat?(query.startsWith('>')?"命令":"素材"):"程序";
+        QString hint;
+        if(!count)hint="没有匹配的"+kind;
+        else if(index<0)hint=QString("%1 共 %2 项 · ↑↓ 选择").arg(kind).arg(count);
+        else{
+            hint=QString("%1 %2/%3 · ↑↓ 选择，回车打开").arg(kind).arg(index+1).arg(count);
+            if(!flat){
+                const auto* row=search->hits[index];
+                const auto* tool=findTool(row->data(0,Qt::UserRole).toString());
+                if(tool&&modesFor(tool->id))hint+="\n当前模式 · "+programBaseName(tool->name).toString();
+            }
+        }
+        searchHint->setText(hint);searchHint->show();
+    };
+    connect(library,&QTreeWidget::currentItemChanged,search,updateHint);
+    connect(matches,&QListWidget::currentRowChanged,search,updateHint);
+    connect(search,&QLineEdit::textChanged,this,[this,search,matches,updateHint](const QString& value){
         const auto query=value.simplified();
         const bool commands=query.startsWith('>'),media=query.startsWith('@');
+        if(!query.isEmpty())search->rememberTree(library);
+        search->hits.clear();
         library->setVisible(!commands&&!media);matches->setVisible(commands||media);matches->clear();
         if(commands||media){
             auto filter=query.mid(1).trimmed();
@@ -98,8 +189,8 @@ void Workspace::setupProgramLibrary(){
                 auto* row=new QListWidgetItem(assetName(path),matches);
                 row->setToolTip(path);row->setData(Qt::UserRole,path);
             }
-            searchHint->setText(matches->count()?"回车打开首项，双击选择其他项":"没有匹配项");searchHint->show();
             if(matches->count())matches->setCurrentRow(0);
+            updateHint();
             return;
         }
         const auto words=query.split(' ',Qt::SkipEmptyParts);QTreeWidgetItem* first=nullptr;
@@ -113,10 +204,7 @@ void Workspace::setupProgramLibrary(){
                 const bool entryMatch=query==entryName||query==programBaseName(entryName);
                 for(const auto& mode:family?family->ids:QStringList{id}){
                     const auto* t=findTool(mode);if(!t)continue;
-                    auto names=entryName+" "+t->name+" "+t->id+" "+t->command+" "+t->group;
-                    if(t->id=="analyze")names+=" 帧质量分析 按已有质量排名导出 导出优质帧";
-                    if(t->id=="disk-calibration")names+=" 盘面自动测量 自动定标 轮廓拟合 盘面定标与特征叠印 盘面轮廓与经纬网测量 盘面经纬度 diskgrid";
-                    if(t->id=="derotate-windows")names+=" 木星滑窗自转叠加 赤道仪";
+                    const auto names=entryName+" "+t->name+" "+t->id+" "+t->command+" "+t->group+" "+searchAliases(t->id);
                     if(std::all_of(words.begin(),words.end(),[&](const auto& word){return names.contains(word,Qt::CaseInsensitive);})){
                         const bool exact=query.compare(programBaseName(t->name),Qt::CaseInsensitive)==0||
                             query.compare(t->name,Qt::CaseInsensitive)==0||query.compare(t->id,Qt::CaseInsensitive)==0;
@@ -126,22 +214,17 @@ void Workspace::setupProgramLibrary(){
                 }
                 item->setHidden(!bestMode);
                 if(bestMode>bestOverall){first=item;bestOverall=bestMode;}
-                if(bestMode)any=true;
+                if(bestMode){any=true;if(!words.isEmpty())search->hits<<item;}
             }
             group->setHidden(!any);if(any&&!words.isEmpty())group->setExpanded(true);
         }
         if(!words.isEmpty()){
             library->setCurrentItem(first);
-            if(first){
-                const auto* matched=findTool(first->data(0,Qt::UserRole).toString());
-                searchHint->setText(matched&&matched->name!=first->text(0)?"回车打开："+first->text(0)+" → "+matched->name:QString());
-                searchHint->setVisible(!searchHint->text().isEmpty());
-            }else{
-                searchHint->setText("没有匹配的处理程序");searchHint->show();
-            }
+            if(first)library->scrollToItem(first);
         }else{
-            searchHint->hide();
+            search->restoreTree(library);
         }
+        updateHint();
     });
     connect(search,&QLineEdit::returnPressed,this,[this,matches,invoke]{
         if(!matches->isHidden()){invoke(matches->currentItem());return;}

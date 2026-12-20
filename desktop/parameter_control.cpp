@@ -574,7 +574,7 @@ ParameterControl::ParameterControl(const Field& field,const QVariant& initial,QW
             detected->setToolTip(source);detected->setProperty("utc",value);
             refresh();
         };
-        detected->setText("自动读取参考帧文件名");refresh();
+        detected->setText("自动读取参考帧时间");refresh();
         connect(stored,&QLineEdit::textChanged,this,[this,refresh]{refresh();emit valueChanged();});
         connect(reset,&QPushButton::clicked,stored,&QLineEdit::clear);
         connect(select,&QPushButton::clicked,this,[=]{

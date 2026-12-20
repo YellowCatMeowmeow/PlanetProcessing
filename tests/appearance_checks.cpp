@@ -3,6 +3,8 @@
 #include <stdexcept>
 #include "appearance_dialog.h"
 #include "tool_icon_registry.h"
+#include "tool_artwork.h"
+#include "catalog_consolidation.h"
 #include "tool_icon_dialog.h"
 #include "workspace_paths.h"
 
@@ -78,6 +80,77 @@ void checkAppearance(Workspace& host,const QDir& dir){
         workspaceResource(&host,"solar_gradients.json")==dir.filePath("solar_gradients.json"),"configuration isolation");
 }
 
+// Render through the same registry as the library. Exercise both palettes independently
+// of the test machine's current theme and keep legacy ids resolvable in saved projects.
+static void checkBuiltinArtwork(ToolIconRegistry& registry){
+    const auto tools=containerTools()+scriptTools()+catalog()+observingTools()+
+        QVector<Tool>{ephemerisTool(),ephemerisTableTool(),*findTool("layer-recipe")};
+    QMap<QString,QList<Tool>> groups;
+    QStringList order;
+    QHash<QByteArray,QString> seen;
+    for(const auto& t:tools){
+        const bool legacy=isCompatibilityTool(t.id);
+        for(bool night:{false,true}){
+            QImage proof(48,48,QImage::Format_ARGB32_Premultiplied);proof.fill(Qt::transparent);
+            QPainter p(&proof);p.setRenderHint(QPainter::Antialiasing);
+            if(!paintToolArtwork(p,t.id,QColor(night?"#dd6464":"#87bdef"),night))
+                throw std::runtime_error(("Missing artwork for "+t.id).toStdString());
+            p.end();
+            if(night)for(int y=0;y<48;++y)for(int x=0;x<48;++x){
+                const auto c=proof.pixelColor(x,y);
+                if(c.alpha()>150)require(c.red()>=c.green()&&c.red()>=c.blue(),"non-red night icon");
+            }
+        }
+        for(int size:{18,40}){
+            const auto pix=registry.preview(t,{}).pixmap(QSize(size,size),1.).toImage();
+            require(pix.size()==QSize(size,size)&&pix.pixelColor(size/2,size/2).alpha()>200,"bad icon size or blank centre");
+            if(legacy)continue;
+            const QByteArray pixels(reinterpret_cast<const char*>(pix.constBits()),pix.sizeInBytes());
+            if(seen.contains(pixels))throw std::runtime_error(("Duplicate artwork for "+t.id+" and "+seen.value(pixels)).toStdString());
+            seen.insert(pixels,t.id);
+        }
+        if(!legacy){
+            if(!groups.contains(t.group))order.append(t.group);
+            groups[t.group].append(t);
+        }
+    }
+    const auto root=qEnvironmentVariable("PP_UI_ARTIFACTS");
+    if(root.isEmpty())return;
+    constexpr int columns=5,cellW=310,cellH=60,gutter=34;
+    int h=112,count=0;
+    for(const auto& group:order){
+        const int n=int(groups[group].size());count+=n;
+        h+=48+((n+columns-1)/columns)*cellH;
+    }
+    QImage sheet(columns*cellW+2*gutter,h,QImage::Format_RGB32);sheet.fill(QColor("#101924"));
+    QPainter p(&sheet);p.setRenderHint(QPainter::Antialiasing);
+    auto font=[&](int size,bool bold){
+        QFont f("Microsoft YaHei UI");f.setPixelSize(size);f.setBold(bold);p.setFont(f);
+    };
+    font(29,true);p.setPen(QColor("#f0f6ff"));p.drawText(gutter,54,"PlanetProcessing    /    工作台图标");
+    font(17,false);p.setPen(QColor("#94b5d3"));
+    p.drawText(QRect(0,23,sheet.width()-gutter,40),Qt::AlignVCenter|Qt::AlignRight,
+        QString("%1 个分组     ·     %2 个程序、模式与脚本").arg(order.size()).arg(count));
+    int y=82;
+    for(const auto& group:order){
+        font(18,true);p.setPen(QColor("#8fdcd5"));p.drawText(gutter,y+28,group);
+        p.setPen(QColor("#2f4357"));p.drawLine(gutter+p.fontMetrics().horizontalAdvance(group)+20,y+21,sheet.width()-gutter,y+21);
+        y+=48;int i=0;
+        for(const auto& t:groups[group]){
+            const int x=gutter+(i%columns)*cellW,top=y+(i/columns)*cellH;
+            registry.preview(t,{}).paint(&p,QRect(x,top+2,46,46));
+            p.setPen(QColor("#e0eaf7"));font(16,false);
+            if(p.fontMetrics().horizontalAdvance(t.name)>cellW-67)font(14,false);
+            p.drawText(QRect(x+56,top,cellW-63,50),Qt::AlignVCenter|Qt::TextWordWrap,t.name);
+            ++i;
+        }
+        y+=((i+columns-1)/columns)*cellH;
+    }
+    p.end();
+    require(sheet.save(QDir(root).filePath("workbench-icons.png")),"save icon atlas");
+    require(sheet.scaledToWidth(940,Qt::SmoothTransformation).save(QDir(root).filePath("icons-overview.png")),"save icon preview");
+}
+
 void checkCustomIcons(Workspace& host,const QDir& dir){
     host.show();QApplication::processEvents();
     const auto& tool=*findTool("wavelet");
@@ -88,12 +161,35 @@ void checkCustomIcons(Workspace& host,const QDir& dir){
     QTreeWidgetItem* row=nullptr;
     for(QTreeWidgetItemIterator it(tree);*it;++it)if((*it)->data(0,Qt::UserRole)==tool.id)row=*it;
     require(registry&&row&&handle,"icon connections");
+    checkBuiltinArtwork(*registry);
     const auto old=row->icon(0).cacheKey();
     capture(&host,"desktop");
     const auto previousWindow=form->windowIcon().cacheKey();
     QString error;
     QVariantMap text{{"mode","text"},{"text","☀🌙"},{"fontScale",1.2}};
     require(registry->setToolSpec(tool.id,text,error),"set Unicode icon");
+    bool galleryOk=false;
+    QTimer::singleShot(0,&host,[&]{
+        auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if(!dialog)return;
+        auto* list=dialog->findChild<QListWidget*>("iconGallery");
+        auto* query=dialog->findChild<QLineEdit*>("iconSearch");
+        auto* group=dialog->findChild<QComboBox*>("iconGroup");
+        auto* custom=dialog->findChild<QCheckBox*>("customIconsOnly");
+        if(list&&query&&custom&&group){
+            const int count=list->count();
+            capture(dialog,"icon-gallery");
+            group->setCurrentIndex(group->findData("脚本"));
+            const bool scripts=list->count()>=scriptTools().size()&&list->count()<count;
+            group->setCurrentIndex(0);query->setText("solar-colorize");
+            const bool solar=list->count()==1&&list->item(0)->data(Qt::UserRole)=="solar-colorize";
+            query->clear();custom->setChecked(true);
+            galleryOk=count>=120&&scripts&&solar&&list->count()==1&&list->item(0)->data(Qt::UserRole)==tool.id;
+        }
+        dialog->reject();
+    });
+    manageToolIcons(&host,*registry);
+    require(galleryOk,"icon gallery filters or custom defaults");
     require(row->icon(0).cacheKey()!=old&&form->windowIcon().cacheKey()!=previousWindow&&
         row->icon(0).cacheKey()==handle->icon().cacheKey(),"library or open tool icon stale");
     require(!registry->setToolSpec(tool.id,{{"mode","text"},{"text","ABCDE"}},error),"accepted >4 graphemes");

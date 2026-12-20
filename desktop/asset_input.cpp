@@ -14,6 +14,15 @@ QString localPath(const QMimeData* mime){
     if(urls.size()!=1||!urls.front().isLocalFile())return {};
     return QFileInfo(urls.front().toLocalFile()).absoluteFilePath();
 }
+
+// A file input stores a reference. Acknowledging MoveAction can make Qt
+// remove the original item from a list that also supports internal sorting.
+bool acceptReference(QDropEvent* event,const QString& path){
+    const auto actions=event->possibleActions();
+    if(path.isEmpty()||!(actions&(Qt::CopyAction|Qt::LinkAction))){event->ignore();return false;}
+    event->setDropAction(actions.testFlag(Qt::CopyAction)?Qt::CopyAction:Qt::LinkAction);
+    event->accept();return true;
+}
 }
 
 AssetInput::AssetInput(const Tool& tool,std::function<QString(const QString&)> name):tool(tool),displayName(std::move(name)){
@@ -68,15 +77,14 @@ QString AssetInput::droppedPath(const QMimeData* mime) const{
     const auto path=localPath(mime);return !path.isEmpty()&&accepts(tool,path)?path:QString();
 }
 void AssetInput::dragEnterEvent(QDragEnterEvent* event){
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void AssetInput::dragMoveEvent(QDragMoveEvent* event){
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void AssetInput::dropEvent(QDropEvent* event){
     const auto path=droppedPath(event->mimeData());
-    if(path.isEmpty()){event->ignore();return;}
-    setPath(path,true);event->acceptProposedAction();
+    if(acceptReference(event,path))setPath(path,true);
 }
 
 FileParameter::FileParameter(const Field& spec,std::function<QString(const QString&)> name):field(spec),displayName(std::move(name)){
@@ -103,15 +111,14 @@ QString FileParameter::droppedPath(const QMimeData* mime) const{
 }
 void FileParameter::dragEnterEvent(QDragEnterEvent* event){
     if(!event->mimeData()->hasUrls()){QLineEdit::dragEnterEvent(event);return;}
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void FileParameter::dragMoveEvent(QDragMoveEvent* event){
     if(!event->mimeData()->hasUrls()){QLineEdit::dragMoveEvent(event);return;}
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void FileParameter::dropEvent(QDropEvent* event){
     if(!event->mimeData()->hasUrls()){QLineEdit::dropEvent(event);return;}
     const auto path=droppedPath(event->mimeData());
-    if(path.isEmpty()){event->ignore();return;}
-    setPath(path);event->acceptProposedAction();
+    if(acceptReference(event,path))setPath(path);
 }

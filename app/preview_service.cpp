@@ -42,7 +42,12 @@ std::vector<PreviewStep> parsePreviewSteps(const QJsonArray& array) {
         if(id.isEmpty())throw std::runtime_error("A preview step must specify an id");
         const auto values=object["values"].toObject();
         PreviewStep step{id,name,{}};
-        for(auto it=values.begin();it!=values.end();++it)step.values[it.key()]=it.value().toVariant().toString();
+        for(auto it=values.begin();it!=values.end();++it){
+            if(it.key()=="post-steps"&&it.value().isArray()){
+                const auto effects=it.value().toArray();
+                if(!effects.isEmpty())step.values[it.key()]=QString::fromUtf8(QJsonDocument(effects).toJson(QJsonDocument::Compact));
+            }else step.values[it.key()]=it.value().toVariant().toString();
+        }
         steps.push_back(std::move(step));
     }
     return steps;
@@ -160,6 +165,7 @@ SourceFrame decode(const SourceReference& source) {
         auto& image=result.state.image;
         image=sms::readImage(path,&result.state.observation);
         result.frames=source.frames;result.sourceChannels=image.c;
+        result.hasFrameUtc=source.imagePath!=source.path&&sms::validUtcTicks(result.state.observation.ticks);
         if(source.demosaicImage&&image.c==1&&sms::isFitsPath(path)){
             const int color=sms::inspectFits(path).bayer;
             if(sms::isMosaicColor(color))image=sms::demosaic(image,color);
@@ -226,7 +232,7 @@ QByteArray stepKey(const QByteArray& previous,const PreviewStep& step,const QStr
     if(previous.isEmpty())return {};
     // These steps can depend on files named inside reports, scripts or
     // recipes. Do not reuse their output (or any downstream snapshot).
-    if(step.id=="layer-recipe"||step.id=="wj-macro"||step.id=="registax-original"||step.id.startsWith("drift-")||
+    if(!step.values.value("post-steps").isEmpty()||step.id=="layer-recipe"||step.id=="wj-macro"||step.id=="registax-original"||step.id.startsWith("drift-")||
        step.id=="wj-measurement-time"||
        (step.id=="imppg-original"&&step.values.value("preset").endsWith(".lua",Qt::CaseInsensitive)))return {};
     static const QSet<QString> fileArguments{"preset","rwv","rsf","reference","red","green","blue","luma",

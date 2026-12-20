@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PlanetProcessing VERSION 1.1.0 LANGUAGES C CXX)
+project(PlanetProcessing VERSION 1.2.0 LANGUAGES C CXX)
 set(PP_VERSION_STRING "${PROJECT_VERSION}")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -71,11 +71,14 @@ add_library(process_catalog STATIC desktop/catalog.cpp desktop/catalog_consolida
 target_include_directories(process_catalog PRIVATE shared)
 target_link_libraries(process_catalog PUBLIC Qt6::Core PRIVATE solar_core)
 set(desktop_sources desktop/layers_dock.cpp desktop/layer_stack.cpp
+    desktop/controls/controls.qrc
+    desktop/script_effect_list.cpp desktop/script_effect_list.h desktop/stack_alignment_view.cpp
+    desktop/sequence_script_panel.cpp desktop/script_picture.cpp desktop/file_script_panel.cpp desktop/script_handoff.cpp
   desktop/image_tray_dock.cpp desktop/thumbnail_scheduler.cpp desktop/history_dock.cpp
                     desktop/compare_view.cpp desktop/parameter_compare.cpp desktop/histogram_inspector_dock.cpp
                     desktop/document_manager.cpp desktop/pane_registry.cpp desktop/dock_layout.cpp
                     desktop/workspace_layout.cpp desktop/layout_gestures.cpp desktop/layout_presets.cpp
-                    desktop/workspace_paths.cpp desktop/appearance_dialog.cpp desktop/tool_icon_registry.cpp desktop/tool_icon_dialog.cpp
+                    desktop/workspace_paths.cpp desktop/appearance_dialog.cpp desktop/tool_icon_registry.cpp desktop/tool_icon_dialog.cpp desktop/tool_artwork.cpp
                     desktop/workspace.cpp desktop/workbench_toolbar.cpp desktop/asset_window.cpp desktop/program_library.cpp desktop/process_window.cpp desktop/derotation_frames.cpp desktop/planet_fit.cpp desktop/fits_header_dialog.cpp desktop/workspace_session.cpp desktop/workspace_results.cpp desktop/roi_matrix.cpp desktop/personal_profile.cpp desktop/lunar_workbench.cpp desktop/point_measurement.cpp desktop/process_drag.cpp desktop/asset_input.cpp desktop/appearance.cpp desktop/stack_script_panel.cpp desktop/job_progress.cpp desktop/processing_queue.cpp desktop/result_cache.cpp
                     desktop/gradient_map_control.cpp desktop/gradient_map_control.h desktop/levels_editor.cpp desktop/levels_editor.h
                     desktop/solar_script_panel.cpp desktop/solar_frame_list.cpp desktop/solar_scan.cpp desktop/solar_review.cpp desktop/solar_timeline.cpp desktop/solar_regions.cpp desktop/solar_estimate.cpp desktop/solar_time.cpp desktop/solar_checkpoint.cpp
@@ -87,12 +90,16 @@ if(PP_RUST_SHARPEN)
   set_source_files_properties(desktop/workspace.cpp PROPERTIES COMPILE_DEFINITIONS PP_COMPUTE_CALIBRATION)
 endif()
 qt_add_executable(PlanetProcessing WIN32 desktop/main.cpp ${desktop_sources})
-set_target_properties(PlanetProcessing PROPERTIES AUTOMOC ON)
+set_target_properties(PlanetProcessing PROPERTIES AUTOMOC ON AUTORCC ON)
 target_include_directories(PlanetProcessing PRIVATE app)
 target_link_libraries(PlanetProcessing PRIVATE Qt6::Widgets Qt6::Concurrent processing_records process_catalog observing_core stack_core solar_core)
 target_compile_definitions(PlanetProcessing PRIVATE PP_VERSION_STRING="${PP_VERSION_STRING}" PP_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(BUILD_TESTING)
   find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
+  add_executable(solar_reference_time_tests tests/solar_reference_time.cpp desktop/solar_time.cpp)
+  target_include_directories(solar_reference_time_tests PRIVATE desktop shared)
+  target_link_libraries(solar_reference_time_tests PRIVATE Qt6::Core stack_core solar_core)
+  add_test(NAME solar_reference_time COMMAND solar_reference_time_tests)
   add_executable(preview_service_tests tests/preview_service.cpp)
   target_include_directories(preview_service_tests PRIVATE shared)
   target_link_libraries(preview_service_tests PRIVATE stack_core Qt6::Gui)
@@ -107,7 +114,7 @@ if(BUILD_TESTING)
   set_tests_properties(observing_calculations observing_transit_pipeline observing_disk_calibration
     PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;OMP_NUM_THREADS=3" TIMEOUT 90)
   add_executable(desktop_interactions tests/desktop_interactions.cpp tests/appearance_checks.cpp tests/layout_checks.cpp tests/studio_checks.cpp ${desktop_sources})
-  set_target_properties(desktop_interactions PROPERTIES AUTOMOC ON)
+  set_target_properties(desktop_interactions PROPERTIES AUTOMOC ON AUTORCC ON)
   target_include_directories(desktop_interactions PRIVATE desktop app)
   target_compile_definitions(desktop_interactions PRIVATE PP_VERSION_STRING="${PP_VERSION_STRING}" PP_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   target_link_libraries(desktop_interactions PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Test processing_records process_catalog observing_core stack_core solar_core)
@@ -145,6 +152,8 @@ if(BUILD_TESTING)
   set_tests_properties(panel_drag_workflow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
   add_test(NAME quality_review COMMAND desktop_interactions --quality)
   add_test(NAME stacking_script_workflow COMMAND desktop_interactions --stack-script)
+  add_test(NAME script_studio_workflow COMMAND desktop_interactions --script-studio)
+  set_tests_properties(script_studio_workflow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;OMP_NUM_THREADS=3" TIMEOUT 90)
   add_test(NAME astrodrizzle_desktop_workflow COMMAND desktop_interactions --drizzle-workflow)
   add_test(NAME stacking_preview_reuse_and_compare COMMAND desktop_interactions --observed-workflow)
   add_test(NAME processing_progress_panel COMMAND desktop_interactions --job-progress)

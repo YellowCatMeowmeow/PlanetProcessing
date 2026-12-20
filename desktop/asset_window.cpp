@@ -419,7 +419,9 @@ void Workspace::openAsset(const QString& path,bool recordRecent,bool asCopy){
         QString details=QString("%1 × %2   ·   %3").arg(meta["width"].toInt()).arg(meta["height"].toInt())
             .arg(meta["channels"].toInt()==3?"RGB":"单色");
         if(count>1)details+=QString("   ·   共 %1 帧").arg(count);
-        const bool canLocate=file.suffix().compare("ser",Qt::CaseInsensitive)==0&&meta["has_frame_utc"].toBool();
+        // Keep the shortcut when playback crosses an untimed member of a mixed sequence.
+        if(sequence&&meta["has_frame_utc"].toBool())locate->setProperty("timedSource",file.filePath());
+        const bool canLocate=sequence&&locate->property("timedSource")==file.filePath();
         window->setProperty("hasFrameUtc",meta["has_frame_utc"].toBool());
         frameTime->setText(utc.isEmpty()?QString():"拍摄 UTC   "+QString(utc).replace('T',' '));
         frameTime->setVisible(!utc.isEmpty());locate->setVisible(canLocate);timeBar->setVisible(canLocate||!utc.isEmpty());

@@ -7,6 +7,7 @@
 #include "workspace_state.h"
 #include "image_view.h"
 #include "asset_input.h"
+#include "script_workflow.h"
 #include "preview_window.h"
 #include <QDir>
 #include <QFileInfo>
@@ -59,8 +60,8 @@ QVariantMap mapParameters(const Tool& tool,QVariantMap params,const QDir& base,b
             for(auto& item:items){auto row=item.toMap();row["path"]=storedPath(base,row.value("path").toString(),reading);item=row;}
             params[key]=items;
         }
-    }else if(tool.id=="process-container"||tool.id=="script-solar-timelapse"){
-        const auto key=tool.id=="process-container"?"steps":"detail-steps";
+    }else if(tool.id=="process-container"||tool.id=="script-solar-timelapse"||hasScriptPostSteps(tool)){
+        const auto key=tool.id=="process-container"?"steps":tool.id=="script-solar-timelapse"?"detail-steps":"post-steps";
         if(!params.contains(key))return params;
         auto steps=params.value(key).toList();
         for(auto& item:steps){

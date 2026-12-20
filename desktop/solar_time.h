@@ -4,6 +4,8 @@
 struct SolarCaptureTime {
     QDateTime utc;
     QString filename;
+    QString basis;
+    QString tooltip() const {return basis.isEmpty()?filename:filename+"\n"+basis;}
 };
 
 SolarCaptureTime solarReferenceTime(const QString& source,int reference,bool filenameIsUtc);

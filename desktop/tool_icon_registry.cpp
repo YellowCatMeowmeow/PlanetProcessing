@@ -1,4 +1,5 @@
 #include "tool_icon_registry.h"
+#include "tool_artwork.h"
 #include "workspace_paths.h"
 #include "catalog.h"
 #include <QtGui>
@@ -59,10 +60,10 @@ bool validPng(const QByteArray& bytes,const QString& name){
 
 // Paint in a logical 48 px square. Qt can request the same icon at arbitrary DPR.
 class GlyphEngine final : public QIconEngine {
-    QString label;
+    QString label,defaultId;
     QColor background,border,ink;
     QImage image;
-    bool frame,cover;
+    bool frame,cover,night;
     double factor;
 public:
     GlyphEngine(const Tool& tool,const QVariantMap& s,const QImage& image):image(image){
@@ -70,7 +71,8 @@ public:
             const QColor c(s.value(key).toString());return c.isValid()?c:fallback;
         };
         const auto panel=QApplication::palette().color(QPalette::Window);
-        const bool night=panel.red()>panel.blue()*2&&panel.lightness()<80;
+        night=panel.red()>panel.blue()*2&&panel.lightness()<80;
+        if(s.isEmpty()&&image.isNull())defaultId=tool.id;
         label=s.value("text",tool.mark).toString();
         border=color("borderColor",night?QColor("#dd6464"):QColor(colorFor(tool)));
         background=color("bgColor",night?panel:QColor("#243043"));ink=color("textColor",border);
@@ -85,6 +87,9 @@ public:
         p->scale(z,z);
         p->setRenderHints(QPainter::Antialiasing|QPainter::SmoothPixmapTransform|QPainter::TextAntialiasing);
         if(mode==QIcon::Disabled)p->setOpacity(p->opacity()*.48);
+        if(!defaultId.isEmpty()&&paintToolArtwork(*p,defaultId,border,night)){
+            p->restore();return;
+        }
         if(frame||image.isNull()){
             p->setPen(QPen(border,1.6));p->setBrush(background);
             p->drawRoundedRect(QRectF(2,2,44,44),10,10);

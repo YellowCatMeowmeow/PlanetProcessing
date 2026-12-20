@@ -1,9 +1,8 @@
 #include "solar_script_panel.h"
+#include "tool_icon_registry.h"
 #include <QGroupBox>
 #include "solar_layer_plan.h"
-#include "catalog_consolidation.h"
-#include "container_drop_list.h"
-#include "effect_controls.h"
+#include "script_effect_list.h"
 #include "solar_programs.h"
 #include "script_workflow.h"
 #include "solar.hpp"
@@ -15,19 +14,12 @@ const std::array<const char*,8> keys{"enable-screen","enable-align","enable-phot
     "enable-colorize","enable-geometry","enable-export"};
 const std::array<const char*,8> names{"筛帧","几何稳像","去薄云与亮度匹配","统一亮度曲线","图像细节处理",
     "统一上色","裁切 / 北向 / 缩放","导出视频 / 动图 / 图像"};
-constexpr int storedStep=Qt::UserRole, stepId=Qt::UserRole+1;
 QString gradient(solar::Palette palette){return QString::fromStdString(solar::gradientJson(solar::paletteGradient(palette)));}
 QString number(const QVariant& value){return QString::number(value.toDouble(),'g',5);}
-void addDetailItem(QListWidget* list,const ProcessStep& step,bool enabled=true,QString label={}){
-    auto* item=new QListWidgetItem(step.tool->name);
-    item->setCheckState(enabled?Qt::Checked:Qt::Unchecked);
-    if(!label.isEmpty())item->setData(effectLabelRole,label);
-    item->setData(storedStep,storeSteps({step}).front());
-    item->setData(stepId,QUuid::createUuid().toString());list->addItem(item);
-}
+constexpr int iconId=Qt::UserRole+7;
 }
 
-SolarScriptPanel::SolarScriptPanel(QWidget* parent):QWidget(parent){
+SolarScriptPanel::SolarScriptPanel(QWidget* parent,ToolIconRegistry* registry):QWidget(parent),icons(registry){
     setObjectName("solarScriptPanel");
     auto* layout=new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);layout->setSpacing(6);
     auto* shortcuts=new QHBoxLayout;layout->addLayout(shortcuts);
@@ -101,8 +93,11 @@ SolarScriptPanel::SolarScriptPanel(QWidget* parent):QWidget(parent){
     steps=new QListWidget;steps->setObjectName("solarWorkflowSteps");steps->setMinimumWidth(162);steps->setMaximumWidth(212);
     auto* pages=new QStackedWidget;pages->setObjectName("solarWorkflowPages");
     body->addWidget(steps);body->addWidget(pages,1);
+    const char* stageIcons[]={"solar-screen","limb-stabilize","solar-photometry","stretch","wavelet","solar-colorize","solar-north","animate"};
     for(int i=0;i<8;++i){
         auto* item=new QListWidgetItem(QString::number(i)+". "+QString::fromUtf8(names[i]),steps);
+        item->setData(iconId,stageIcons[i]);item->setIcon(icons->render(*findTool(stageIcons[i])));
+        item->setToolTip(item->text());
         item->setFlags(item->flags()|Qt::ItemIsUserCheckable);item->setCheckState(Qt::Unchecked);
         auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);
         auto* page=new QWidget;auto* pageLayout=new QVBoxLayout(page);pageLayout->setContentsMargins(8,4,8,4);
@@ -157,69 +152,28 @@ SolarScriptPanel::SolarScriptPanel(QWidget* parent):QWidget(parent){
     curve("Hα 反色","[[0,1],[0.25,0.74],[0.7,0.2],[1,0]]");
     forms[3]->addRow(curveButtons);
 
-    auto* detailHint=new QLabel("拖入程序或程序容器。双击编辑参数，右键复制，按 S 独显或恢复。");
-    detailHint->setWordWrap(true);forms[4]->addRow(detailHint);
-    details=new DropList;details->setObjectName("solarDetailSteps");
-    details->setMinimumHeight(145);details->setDragDropMode(QAbstractItemView::InternalMove);
-    details->setDefaultDropAction(Qt::MoveAction);
+    details=new ScriptEffectList(this,icons,true);
     forms[4]->addRow(details);
-    auto* detailActions=new QWidget;auto* actions=new QHBoxLayout(detailActions);actions->setContentsMargins(0,0,0,0);
-    auto* add=new QToolButton;add->setText("添加程序");add->setPopupMode(QToolButton::InstantPopup);
-    auto* programs=new QMenu(add);add->setMenu(programs);actions->addWidget(add);
-    QMap<QString,QMenu*> groups;
-    for(const auto& tool:catalog()){
-        if(!isSolarDetailTool(tool)||isCompatibilityTool(tool.id))continue;
-        if(!groups.contains(tool.group))groups[tool.group]=programs->addMenu(tool.group);
-        connect(groups[tool.group]->addAction(tool.name),&QAction::triggered,this,[this,program=&tool]{
-            appendDetails({{program,{}}});
-        });
-    }
-    auto button=[actions](const QString& label,const QString& name){
-        auto* b=new QPushButton(label);b->setObjectName(name);actions->addWidget(b);return b;
+    details->droppedSteps=[this](const QMimeData* mime){
+        return droppedSteps?droppedSteps(mime):QVector<ProcessStep>{};
     };
-    auto* edit=button("编辑参数","solarDetailEdit");
-    auto* up=button("上移","solarDetailUp");
-    auto* down=button("下移","solarDetailDown");
-    auto* remove=button("移除","solarDetailRemove");
-    actions->addWidget(attachEffectControls(details,stepId,up,down,remove));
-    actions->addStretch();forms[4]->addRow(detailActions);
-    auto updateButtons=[=,this]{
-        const int row=details->currentRow();
-        edit->setEnabled(row>=0);remove->setEnabled(row>=0);
-        up->setEnabled(row>0);down->setEnabled(row>=0&&row+1<details->count());
+    details->editStep=[this](const ProcessStep& step,std::function<void(QVariantMap)> edited){
+        return editStep?editStep(step,std::move(edited)):nullptr;
     };
-    auto* model=details->model();
-    connect(details,&QListWidget::currentRowChanged,this,updateButtons);
-    auto updated=[this,updateButtons]{updateButtons();emit detailsChanged();};
-    connect(model,&QAbstractItemModel::rowsMoved,this,updated);
-    connect(model,&QAbstractItemModel::dataChanged,this,[updated](auto,auto,const QList<int>& roles){
-        if(roles.contains(Qt::CheckStateRole)||roles.contains(effectLabelRole))updated();
+    connect(details,&ScriptEffectList::stepsAdded,this,[this]{
+        if(loadPreset)loadPreset({{"enable-detail","1"}});
     });
-    auto move=[this,updated](int offset){
-        const int row=details->currentRow(),to=row+offset;
-        if(row<0||to<0||to>=details->count())return;
-        auto* item=details->takeItem(row);details->insertItem(to,item);details->setCurrentItem(item);updated();
-    };
-    connect(up,&QPushButton::clicked,this,[move]{move(-1);});
-    connect(down,&QPushButton::clicked,this,[move]{move(1);});
-    connect(remove,&QPushButton::clicked,this,[this,updated]{
-        if(const auto* item=details->currentItem()){
-            const auto editor=detailEditors.take(item->data(stepId).toString());
-            delete item;
-            if(editor)editor->close();
-            updated();
+    connect(details,&ScriptEffectList::changed,this,&SolarScriptPanel::detailsChanged);
+    connect(icons,&ToolIconRegistry::iconsChanged,this,[this](const QString& id){
+        for(auto* list:findChildren<QListWidget*>()){
+            const QSignalBlocker guard(list);
+            for(int i=0;i<list->count();++i){
+                auto* row=list->item(i);const auto key=row->data(iconId).toString();
+                if(!key.isEmpty()&&(id.isEmpty()||id==key))
+                    if(const auto* t=findTool(key))row->setIcon(icons->render(*t));
+            }
         }
     });
-    connect(edit,&QPushButton::clicked,this,[this]{if(auto* item=details->currentItem())openDetail(*item);});
-    connect(details,&QListWidget::itemDoubleClicked,this,[this](auto* item){openDetail(*item);});
-    details->externalDrop=[this](const QMimeData* mime,bool submit){
-        if(!droppedSteps)return false;
-        const auto steps=droppedSteps(mime);
-        if(steps.isEmpty()||!std::all_of(steps.begin(),steps.end(),[](const auto& step){return isSolarDetailTool(*step.tool);}))return false;
-        if(submit)appendDetails(steps);
-        return true;
-    };
-    updateButtons();
 
     auto* animationActions=new QWidget;auto* animationRow=new QHBoxLayout(animationActions);
     animationRow->setContentsMargins(0,0,0,0);
@@ -239,55 +193,8 @@ SolarScriptPanel::SolarScriptPanel(QWidget* parent):QWidget(parent){
 }
 
 QFormLayout* SolarScriptPanel::section(const QString& key) const{return forms[size_t(solarScriptPage(key))];}
-QVariantList SolarScriptPanel::detailSteps() const{
-    QVariantList result;
-    for(int i=0;i<details->count();++i){
-        auto* row=details->item(i);auto data=row->data(storedStep).toMap();
-        if(row->checkState()!=Qt::Checked)data["enabled"]=false;
-        if(!row->data(effectLabelRole).toString().isEmpty())data["label"]=row->data(effectLabelRole);
-        result<<data;
-    }
-    return result;
-}
-void SolarScriptPanel::setDetailSteps(const QVariantList& recipe){
-    if(detailSteps()==recipe||!validSolarDetailRecipe(recipe))return;
-    for(const auto& editor:detailEditors)if(editor)editor->close();
-    detailEditors.clear();details->clear();
-    int i=0;for(const auto& step:restoreSteps(recipe)){
-        auto entry=recipe[i++].toMap();
-        addDetailItem(details,step,entry.value("enabled",true).toBool(),entry["label"].toString());
-    }
-    details->setCurrentRow(details->count()-1);
-    emit detailsChanged();
-}
-void SolarScriptPanel::appendDetails(const QVector<ProcessStep>& steps){
-    for(const auto& step:steps)addDetailItem(details,step);
-    details->setCurrentRow(details->count()-1);
-    if(loadPreset)loadPreset({{"enable-detail","1"}});
-    emit detailsChanged();
-}
-void SolarScriptPanel::openDetail(QListWidgetItem& item){
-    if(!editStep)return;
-    const auto id=item.data(stepId).toString();
-    if(auto editor=detailEditors.value(id)){editor->showNormal();editor->raise();editor->setFocus();return;}
-    const auto step=restoreSteps({item.data(storedStep)}).front();
-    auto* editor=editStep(step,[panel=QPointer<SolarScriptPanel>(this),id,tool=step.tool](QVariantMap values){
-        if(!panel)return;
-        values.remove("createCopy");
-        for(int i=0;i<panel->details->count();++i){
-            auto* row=panel->details->item(i);
-            if(row->data(stepId)!=id)continue;
-            row->setData(storedStep,storeSteps({{tool,values}}).front());
-            emit panel->detailsChanged();
-            break;
-        }
-    });
-    if(!editor)return;
-    const auto guard=QPointer<QMdiSubWindow>(editor);
-    connect(this,&QObject::destroyed,editor,[guard]{if(guard)guard->close();});
-    editor->setWindowTitle("图像细节处理 · "+step.tool->name);
-    detailEditors[id]=editor;
-}
+QVariantList SolarScriptPanel::detailSteps() const{return details->steps();}
+void SolarScriptPanel::setDetailSteps(const QVariantList& recipe){details->setSteps(recipe);}
 void SolarScriptPanel::reportProblem(const QString& why){summary->setText(why);}
 void SolarScriptPanel::synchronize(const Tool& tool,const QVariantMap& p){
     const QSignalBlocker barrier(steps),lock(reference);
@@ -303,6 +210,9 @@ void SolarScriptPanel::synchronize(const Tool& tool,const QVariantMap& p){
         list->setProperty("steps",block);QSignalBlocker lock(list);list->clear();
         for(auto v:block){
             auto l=v.toMap();auto* row=new QListWidgetItem(l["name"].toString(),list);
+            if(const auto* t=findTool(l["toolId"].toString())){
+                row->setData(iconId,t->id);row->setIcon(icons->render(*t));
+            }
             row->setData(Qt::UserRole,l["id"]);row->setCheckState(l.value("visible",true).toBool()?Qt::Checked:Qt::Unchecked);
         }
     }

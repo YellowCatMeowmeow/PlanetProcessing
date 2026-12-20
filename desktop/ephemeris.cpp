@@ -112,9 +112,10 @@ QMdiSubWindow* Workspace::openEphemeris(const QVariantMap& preset,bool timeline)
     auto* stop=new QPushButton("停止");stop->setObjectName("wjStop");stop->setEnabled(false);
     row->addWidget(stop);
     auto* run=new QPushButton;run->setObjectName("wjRun");row->addWidget(run);
-    auto* w=addWorkspaceWindow(pane);w->setAttribute(Qt::WA_DeleteOnClose);w->setWindowTitle(ephemerisTool().name);
+    auto* w=addWorkspaceWindow(pane);w->setAttribute(Qt::WA_DeleteOnClose);
     auto updateMode=[=](int index){
         const bool multiple=index==1;
+        w->setWindowTitle(multiple?ephemerisTableTool().name:ephemerisTool().name);
         form->setRowVisible(count,multiple);form->setRowVisible(seconds,multiple);
         table->setVisible(multiple);csv->setVisible(multiple);stop->setVisible(multiple);
         result->setMaximumHeight(multiple?108:QWIDGETSIZE_MAX);run->setText(multiple?"预览时间表":"预览星历");

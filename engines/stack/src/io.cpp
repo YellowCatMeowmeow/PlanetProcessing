@@ -24,14 +24,18 @@ struct ComScope{
     }
     ~ComScope(){if(SUCCEEDED(hr))CoUninitialize();}
 };
-static IWICImagingFactory* imageCodec(){
-    struct Codec {
-        ComScope scope;ComPtr<IWICImagingFactory> factory;
-        Codec(){check(scope.hr,"COM initialization");
-            check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),"Create WIC factory");}
-    };
-    thread_local Codec codec;return codec.factory.Get();
-}
+// Keep decoders, encoders and their factory within a single operation. A
+// thread_local factory can otherwise outlive WindowsCodecs during process exit.
+struct ImageCodec {
+    ComScope scope;
+    ComPtr<IWICImagingFactory> factory;
+    ImageCodec(){
+        check(scope.hr,"COM initialization");
+        check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),"Create WIC factory");
+    }
+    ImageCodec(const ImageCodec&)=delete;
+    ImageCodec& operator=(const ImageCodec&)=delete;
+};
 std::string utf8(const std::wstring& w){if(w.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);std::string s(n,0);WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr);return s;}
 std::wstring wide(const std::string& s){if(s.empty())return {};int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);std::wstring w(n,0);MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);return w;}
 std::string jsonEscape(const std::string& s){std::string b;for(unsigned char c:s){if(c=='"'||c=='\\'){b+='\\';b+=c;}else if(c=='\n')b+="\\n";else if(c=='\r')b+="\\r";else if(c=='\t')b+="\\t";else if(c<32){const char* h="0123456789abcdef";b+="\\u00";b+=h[c>>4];b+=h[c&15];}else b+=c;}return b;}
@@ -50,9 +54,9 @@ struct WicFrame {
     ComPtr<IWICBitmapFrameDecode> frame;
     UINT w,h;int channels,storageChannels;bool floating;
 };
-static WicFrame openWic(const fs::path& path,std::vector<BYTE>* staging=nullptr){
+static WicFrame openWic(IWICImagingFactory* factory,const fs::path& path,std::vector<BYTE>* staging=nullptr){
     ComPtr<IWICBitmapDecoder> decoder;
-    check(openWicInput(imageCodec(),path,&decoder,staging),"Open image");
+    check(openWicInput(factory,path,&decoder,staging),"Open image");
     ComPtr<IWICBitmapFrameDecode> frame;check(decoder->GetFrame(0,&frame),"Read image frame");
     UINT w=0,h=0;check(frame->GetSize(&w,&h),"Image dimensions");
     WICPixelFormatGUID native;check(frame->GetPixelFormat(&native),"Image pixel format");
@@ -66,13 +70,15 @@ static WicFrame openWic(const fs::path& path,std::vector<BYTE>* staging=nullptr)
 }
 RasterInfo inspectRaster(const fs::path& path){
     if(isFitsPath(path))return inspectFits(path);
-    const auto header=openWic(path);return {int(header.w),int(header.h),header.channels};
+    ImageCodec codec;
+    const auto header=openWic(codec.factory.Get(),path);return {int(header.w),int(header.h),header.channels};
 }
 Image readImageSampled(const fs::path& path,Observation* observation,RasterSize limit,RasterSize& original){
     if(isFitsPath(path))return readFitsSampled(path,observation,limit,original);
     if(observation)*observation={};
+    ImageCodec codec;
     std::vector<BYTE> staging;
-    const auto [frame,w,h,channels,storageChannels,floating]=openWic(path,
+    const auto [frame,w,h,channels,storageChannels,floating]=openWic(codec.factory.Get(),path,
         limit.w>0&&limit.h>0&&limit.w<=512&&limit.h<=512?&staging:nullptr);
     original={int(w),int(h)};const auto size=original.fit(limit);Image image(size.w,size.h,channels);
     const uint64_t stride64=uint64_t(w)*storageChannels*(floating?sizeof(float):sizeof(uint16_t));
@@ -114,7 +120,7 @@ Image readImageSampled(const fs::path& path,Observation* observation,RasterSize 
     };
     if(floating)collect.operator()<float>(frame.Get(),[](float v){return v;});
     else{
-        ComPtr<IWICFormatConverter> converter;check(imageCodec()->CreateFormatConverter(&converter),"Image converter");
+        ComPtr<IWICFormatConverter> converter;check(codec.factory->CreateFormatConverter(&converter),"Image converter");
         const auto format=channels==1?GUID_WICPixelFormat16bppGray:GUID_WICPixelFormat48bppRGB;
         check(converter->Initialize(frame.Get(),format,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom),"Convert image pixels");
         collect.operator()<uint16_t>(converter.Get(),[](uint16_t v){return v/65535.f;});
@@ -123,7 +129,8 @@ Image readImageSampled(const fs::path& path,Observation* observation,RasterSize 
 }
 static void writeWic(const fs::path& path,const Image& im,bool png,TiffCompression compression=TiffCompression::None){
     if(im.empty())throw std::runtime_error("Cannot save empty image");if(!path.parent_path().empty())fs::create_directories(path.parent_path());
-    auto* factory=imageCodec();
+    ImageCodec codec;
+    auto* factory=codec.factory.Get();
     // CREATE_NEW: never silently replace a prior stack, reference or external file.
     HANDLE guard=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(guard==INVALID_HANDLE_VALUE)throw std::runtime_error("Output exists or cannot create: "+utf8(path.wstring()));CloseHandle(guard);

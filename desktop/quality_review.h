@@ -10,12 +10,18 @@ class QComboBox;
 class QLabel;
 class QSlider;
 class QSpinBox;
+class QPushButton;
 class QTimer;
 class ParameterControl;
 
 class QualityReview final : public QWidget {
 public:
-    explicit QualityReview(const QVariantMap& preset,QWidget* parent=nullptr);
+    explicit QualityReview(const QVariantMap& preset,QWidget* parent=nullptr,bool embedded=false);
+    void clear();
+    void setSelection(double percent,int count,bool global);
+    std::function<void(int)> chooseLimit;
+    std::function<void(int)> choosePercent;
+    std::function<void(int)> frameChanged;
     void load(const QString& path);
     QString source() const;
     bool matchesSource(const QString& path) const;
@@ -24,7 +30,9 @@ public:
     std::function<void(const QualityRanking&,int)> preview;
     std::function<void(const QString&,const QualityRanking&)> ready;
 private:
-    void clear();
+    bool embedded=false,global=true;
+    double ratio=30;
+    int fixed=0;
     void redraw();
     void previewFrame();
     std::shared_ptr<const QualityRanking> ranking;
@@ -36,6 +44,7 @@ private:
     QComboBox* order;
     QSlider* slider;
     QSpinBox* number;
+    QPushButton *jumpCut=nullptr,*useRank=nullptr;
     ParameterControl *percent,*count;
     QTimer* delay;
 };

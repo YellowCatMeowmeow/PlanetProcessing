@@ -255,6 +255,7 @@ static void preview(const QString& source, const QString& output, const Params& 
         const auto imagePath=framePath.toStdWString();
         sms::RasterSize size;
         input=sms::readImageSampled(imagePath,&obs,native?sms::RasterSize{}:sms::RasterSize{1400,1000},size);
+        hasFrameUtc=imageSequence&&sms::validUtcTicks(obs.ticks);
         original={size.w,size.h};
         sourceChannels=input.c;
         if(filtered&&imageSequence&&!solarOrder&&input.c==1&&sms::isFitsPath(imagePath)){
@@ -578,6 +579,25 @@ static sms::Image colorCalibration(sms::Image image,const Params& p,QJsonObject*
 
 static sms::Image process(sms::Image image,const QString& op,const Params& p,sms::Observation& observation,
                           QJsonObject* measurement,const ChannelFrames* frames) {
+    if((op=="imppg-original"||op=="wj-macro")&&!p.value("post-steps").isEmpty()){
+        const auto data=QJsonDocument::fromJson(p.value("post-steps").toUtf8());
+        if(!data.isArray())throw std::runtime_error("无法读取脚本后处理列表");
+        QJsonArray active;
+        for(const auto& entry:data.array()){
+            const auto item=entry.toObject();
+            if(!supportsSolarDetailProcessing(item["id"].toString())||!item["values"].isObject()||
+               item.contains("kind")||item["values"].toObject().contains("post-steps"))
+                throw std::runtime_error("脚本后处理列表包含不支持的步骤");
+            if(!item.contains("enabled")||item["enabled"].toBool())active.append(item);
+        }
+        const auto effects=parsePreviewSteps(active);
+        auto result=processPixels(std::move(image),op,p,observation,measurement,frames);
+        PreviewState state{std::move(result),observation,{}};
+        for(qsizetype i=0;i<qsizetype(effects.size());++i)
+            state=runPreviewStep(std::move(state),effects[i],i+1,p.value("source-file"));
+        observation=std::move(state.observation);
+        return std::move(state.image);
+    }
     if(op=="layer-recipe"){
         LayerCache cache;
         cache.diagnostic["framePath"]=p.value("source-file");
@@ -1077,6 +1097,12 @@ int main(int argc, char** argv) {
         Params params;
         for (int i = 4; i < args.size(); i += 2) params.insert(args[i],args[i+1]);
         params["source-file"]=input;
+        if((op=="imppg-original"||op=="wj-macro")&&params.contains("post-steps-file")){
+            QFile effects(params.take("post-steps-file"));
+            if(!effects.open(QIODevice::ReadOnly)||effects.size()<=0||effects.size()>16*1024*1024)
+                throw std::runtime_error("无法读取脚本后处理参数文件");
+            params["post-steps"]=QString::fromUtf8(effects.readAll());
+        }
         if((op=="layer-recipe"||(op=="apply-frames"&&params.value("frame-operation")=="layer-recipe"))&&params.contains("manifest-file")){
             QFile manifest(params.take("manifest-file"));
             if(!manifest.open(QIODevice::ReadOnly)||manifest.size()>16*1024*1024)throw std::runtime_error("无法读取图层配方");

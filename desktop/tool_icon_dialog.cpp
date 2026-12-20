@@ -1,6 +1,7 @@
 #include "tool_icon_dialog.h"
 #include "tool_icon_registry.h"
 #include "catalog.h"
+#include "catalog_consolidation.h"
 #include <QtWidgets>
 
 bool editToolIcon(QWidget* parent,ToolIconRegistry& registry,const Tool& tool,QVariantMap* instance){
@@ -91,6 +92,7 @@ bool editToolIcon(QWidget* parent,ToolIconRegistry& registry,const Tool& tool,QV
         refreshing=true;pending={};
         draft=local()&&!instance->isEmpty()?*instance:registry.specFor(tool.id);
         if(resetting)draft=local()?registry.specFor(tool.id):QVariantMap{};
+        if(draft.isEmpty())resetting=true;
         imageFile=draft.value("imageFile").toString();
         tabs->setCurrentIndex(draft.value("mode")=="image"?1:0);
         text->setText(draft.value("text",tool.mark).toString());scale->setValue(draft.value("fontScale",1.).toDouble());
@@ -132,21 +134,66 @@ bool editToolIcon(QWidget* parent,ToolIconRegistry& registry,const Tool& tool,QV
 void manageToolIcons(QWidget* parent,ToolIconRegistry& registry){
     QDialog dialog(parent);dialog.setWindowTitle("管理全局图标");dialog.setObjectName("manageToolIcons");
     auto* layout=new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel("已自定义的程序与脚本 · 单个桌面图标请在桌面上修改"));
-    auto* list=new QListWidget;layout->addWidget(list);
+    auto* filters=new QHBoxLayout;layout->addLayout(filters);
+    auto* query=new QLineEdit;query->setObjectName("iconSearch");query->setClearButtonEnabled(true);
+    query->setPlaceholderText("搜索程序、脚本或模式");filters->addWidget(query,1);
+    auto* category=new QComboBox;category->setObjectName("iconGroup");category->addItem("全部分类");filters->addWidget(category);
+    auto* custom=new QCheckBox("仅已自定义");custom->setObjectName("customIconsOnly");filters->addWidget(custom);
+    auto* list=new QListWidget;list->setObjectName("iconGallery");layout->addWidget(list,1);
+    list->setViewMode(QListView::IconMode);list->setResizeMode(QListView::Adjust);list->setMovement(QListView::Static);
+    list->setIconSize({44,44});list->setWordWrap(true);list->setUniformItemSizes(true);
+    const auto metrics=list->fontMetrics();
+    list->setGridSize({qMax(144,metrics.horizontalAdvance("提取颜色通道")+46),64+metrics.lineSpacing()*2});
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    auto* info=new QLabel;info->setWordWrap(true);info->setTextFormat(Qt::PlainText);layout->addWidget(info);
+    auto* notes=new QLabel("双击图标进行编辑。单个快捷方式的图标可在桌面上右键修改。");
+    notes->setWordWrap(true);layout->addWidget(notes);
+    const auto tools=containerTools()+scriptTools()+catalog()+observingTools()+
+        QVector<Tool>{ephemerisTool(),ephemerisTableTool(),*findTool("layer-recipe")};
+    for(const auto& t:tools)if(category->findText(t.group)<0)category->addItem(t.group,t.group);
     auto* buttons=new QDialogButtonBox(QDialogButtonBox::Close);buttons->button(QDialogButtonBox::Close)->setText("关闭");
     auto* edit=buttons->addButton("编辑…",QDialogButtonBox::ActionRole);
     auto* reset=buttons->addButton("恢复选中",QDialogButtonBox::ActionRole);
     auto* all=buttons->addButton("全部恢复…",QDialogButtonBox::ActionRole);layout->addWidget(buttons);
-    auto refresh=[&]{
-        list->clear();
-        for(const auto& id:registry.ids())if(const auto* t=findTool(id)){
-            auto* item=new QListWidgetItem(registry.render(*t),t->name,list);item->setData(Qt::UserRole,id);
-        }
-        list->setCurrentRow(0);edit->setEnabled(list->count());reset->setEnabled(list->count());all->setEnabled(list->count());
+    auto selected=[&]()->const Tool*{
+        const auto* row=list->currentItem();
+        return row?findTool(row->data(Qt::UserRole).toString()):nullptr;
     };
+    auto describe=[&]{
+        const auto* t=selected();
+        const bool special=t&&!registry.specFor(t->id).isEmpty();
+        edit->setEnabled(t!=nullptr);reset->setEnabled(special);all->setEnabled(!registry.ids().isEmpty());
+        info->setText(t?QString("%1 项    ·    %2    /    %3    ·    %4").arg(list->count()).arg(t->group,t->name,
+            special?"自定义图标":"内置图标"):QString("没有匹配的图标"));
+    };
+    auto refresh=[&]{
+        const QSignalBlocker guard(list);
+        const auto previous=selected();
+        const QString filter=query->text().trimmed();
+        list->clear();
+        int take=0;
+        for(const auto& t:tools){
+            const bool special=!registry.specFor(t.id).isEmpty();
+            if(!special&&(custom->isChecked()||isCompatibilityTool(t.id)))continue;
+            if(category->currentIndex()>0&&category->currentData()!=t.group)continue;
+            auto* family=modesFor(t.id);
+            if(!(t.name+" "+t.id+" "+t.group+" "+(family?family->title:QString())).contains(filter,Qt::CaseInsensitive))continue;
+            if(previous&&t.id==previous->id)take=list->count();
+            auto* item=new QListWidgetItem(registry.render(t),t.name,list);item->setData(Qt::UserRole,t.id);
+            // Uniform sizing otherwise uses the width of the first short label for the whole grid.
+            item->setSizeHint(list->gridSize()-QSize(6,5));
+            item->setToolTip(t.group+" · "+t.name+(special?"（已自定义）":""));
+        }
+        if(list->count())list->setCurrentRow(take);
+        describe();
+    };
+    QObject::connect(query,&QLineEdit::textChanged,&dialog,refresh);
+    QObject::connect(category,&QComboBox::currentIndexChanged,&dialog,refresh);
+    QObject::connect(custom,&QCheckBox::toggled,&dialog,refresh);
+    QObject::connect(list,&QListWidget::currentRowChanged,&dialog,describe);
+    QObject::connect(list,&QListWidget::itemActivated,edit,&QPushButton::click);
     QObject::connect(edit,&QPushButton::clicked,&dialog,[&]{
-        if(auto* item=list->currentItem())if(auto* t=findTool(item->data(Qt::UserRole).toString()))editToolIcon(&dialog,registry,*t);
+        if(const auto* t=selected())editToolIcon(&dialog,registry,*t);
         refresh();
     });
     QObject::connect(reset,&QPushButton::clicked,&dialog,[&]{
@@ -161,5 +208,5 @@ void manageToolIcons(QWidget* parent,ToolIconRegistry& registry){
         refresh();
     });
     QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-    refresh();dialog.resize(450,360);dialog.exec();
+    refresh();dialog.resize(780,4*list->gridSize().height()+140);dialog.exec();
 }

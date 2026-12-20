@@ -1,16 +1,19 @@
 #include "catalog.h"
 #include "solar_layer_plan.h"
 #include "catalog_fields.h"
+#include "script_workflow.h"
 #include "catalog_consolidation.h"
 #include "solar_programs.h"
 #include "framewise_operations.h"
 #include "channel_names.h"
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonDocument>
 
 using namespace catalog_fields;
 static const QString measurementGroup="行星测量与自转", observingGroup="观测与天体图鉴";
 static const QString serOutput="16 位 SER", floatingOutput="浮点 FITS 序列";
+static Field postStepsField(){return Field{"post-steps","后处理步骤",QVariantList{}};}
 
 static QString experimentalName(QString name) {
     name.append(experimentalProgramSuffix);
@@ -489,7 +492,7 @@ const QVector<Tool>& catalog() {
                 const QString id=t.id;t.originalModule.clear();
                 if(id=="wj-macro"){
                     t.engine=Engine::Image;t.command="wj-macro";t.input=Input::Image;t.group="脚本";t.name="执行图像处理流程";
-                    t.fields={recipe("preset","处理流程文件","工作台单图流程 (*.json)",true)};
+                    t.fields={recipe("preset","处理流程文件","工作台单图流程 (*.json)",true),postStepsField()};
                 }else{
                     const auto source=*std::find_if(items.cbegin(),items.cend(),[&](const Tool& o){return o.id==native[id];});
                     t=source;t.id=id;
@@ -499,7 +502,7 @@ const QVector<Tool>& catalog() {
             const bool imppg=t.id.startsWith("imppg-");
             if(astro||imppg||t.id.startsWith("registax-")){
                 t.engine=Engine::Image;t.group=detail;t.name.remove("原版");
-                if(t.id=="imppg-original")t.group="脚本";
+                if(t.id=="imppg-original"){t.group="脚本";t.fields<<postStepsField();}
                 if(t.input==Input::Folder)t.group=stacking;
                 if(t.id=="registax-wavelets")t.command="rwv-wavelets";
                 if(t.id=="astro-original"){
@@ -590,9 +593,11 @@ const QVector<Tool>& scriptTools(){
         for(auto& f:fields)f.advanced=false;
         auto fusion=findTool("derotate-combine")->fields;
         fusion<<file("green","可选 G 通道主图")<<file("blue","可选 B 通道主图")<<file("luma","可选 L 通道主图");
+        fields<<postStepsField();fusion<<postStepsField();
+        auto preprocess=planetaryPreprocessFields();preprocess<<postStepsField();
         return QVector<Tool>{{"script-as4","序列分析与叠加","脚本","Σ",Input::Sequence,Engine::Script,"script-as4",fields},
             {"script-derotation","多图定标与去自转合成","脚本","↻",Input::Sequence,Engine::Script,"script-derotation",fusion},
-            {"script-preprocess","行星序列预处理","脚本","⇥",Input::Sequence,Engine::Script,"script-preprocess",planetaryPreprocessFields()},
+            {"script-preprocess","行星序列预处理","脚本","⇥",Input::Sequence,Engine::Script,"script-preprocess",preprocess},
             {"script-solar-timelapse","太阳序列后期与延时","脚本","☀",Input::Sequence,Engine::Script,"script-solar-timelapse",solarScriptFields()}};
     }();
     return scripts;
@@ -851,6 +856,17 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
     const bool nativeStack=t.id=="stack"&&params.value("drizzle",1).toDouble()==1;
     for(const auto& f:t.fields) {
         if(f.key=="sequence-output"||f.key=="preview-range")continue;
+        if(f.key=="post-steps"){
+            if(t.engine==Engine::Image){
+                const auto effects=scriptPostEffects(params.value(f.key));
+                if(!effects.isEmpty()){
+                    const auto file=QFileInfo(output).dir().filePath(scriptPostFile);
+                    if(QFileInfo(file).isFile())args<<"post-steps-file"<<file;
+                    else args<<f.key<<QString::fromUtf8(QJsonDocument::fromVariant(effects).toJson(QJsonDocument::Compact));
+                }
+            }
+            continue;
+        }
         if(t.id=="solar-photometry"){
             if(f.key=="jitter-radius"&&params.value("mode")!="hybrid")continue;
             if(f.key=="meridian-flip"&&params.value("mode")!="hybrid"&&params.value("mode")!="disk")continue;

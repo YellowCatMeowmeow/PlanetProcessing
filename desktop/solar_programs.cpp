@@ -14,7 +14,7 @@ Field reference(){return n("reference","参考帧（从 1 开始）",1,1,999999)
 Field screenMode(){return choice("screen-mode","筛帧方式",{"auto","manual","both"},{"自动","手动","自动 + 手动"});}
 Field brightnessJump(QString key){return n(key,"剔除亮度突变（%，0 关闭）",0,0,100);}
 Field screenSelection(){return Field{"screen-selection","手动筛帧清单",QVariantMap{}};}
-Field filenameTimezone(){return choice("north-timezone","文件名时区",{"local","utc"},{"本机时区","UTC"});}
+Field filenameTimezone(){return choice("north-timezone","未标注时区的文件名",{"local","utc"},{"本机时区","UTC"});}
 Field direction(bool optional){
     QStringList values{"manual","gong"},labels{"手动北向角","GONG UTC 自动定标"};
     if(optional){values.prepend("none");labels.prepend("不旋转");}

@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 class ImageView;
+class StackAlignmentView;
 class ContainerRun;
 class PreviewClient;
 class PreviewPlayback;
@@ -63,13 +64,6 @@ private:
     void updateComparison();
     void rerender();
     void resetAlignment();
-    void queueAlignmentScan();
-    void scanAlignmentPoints();
-    void showAlignmentMarkers();
-    void bindAlignmentEditing();
-    int alignmentPointAt(QPoint position) const;
-    void saveAlignmentEdit(const QVector<QRect>& before);
-    void presentAlignmentReference(const QString& path,const QJsonObject& metadata);
     QTemporaryDir directory;
     PreviewClient* service=nullptr;
     QString serviceRequestId,serviceBeforeId;
@@ -135,27 +129,7 @@ private:
     QMetaObject::Connection pointOwner;
     void clearPoints();
 
-    struct AlignmentScan {
-        QString path,pointsFile,error;
-        std::shared_ptr<const sms::Image> reference;
-        QImage raster;
-        QVector<QRect> boxes;
-    };
-    bool alignmentPreview=false,alignmentPending=false,alignmentBusy=false;
-    QString alignmentPath;
-    QVariantMap alignmentSettings,alignmentParameters;
-    std::shared_ptr<const sms::Image> alignmentReference;
-    QVector<QRect> alignmentBoxes;
-    QVector<QRect> alignmentBeforeDrag;
-    QVector<int> alignmentDragged;
-    QPoint alignmentDragStart;
-    std::function<QString(const QVector<QRect>*)> saveAlignment;
-    QTimer alignmentRefresh;
-    QFutureWatcher<AlignmentScan> alignmentScan;
+    bool alignmentPreview=false;
     QMetaObject::Connection alignmentOwner;
-    QWidget* alignmentControls;
-    QLabel* alignmentCount;
-    QLabel* alignmentHint;
-    QCheckBox *alignmentOutlines,*alignmentGaps,*alignmentDensity;
-    QPushButton* alignmentReset;
+    StackAlignmentView* alignmentEditor=nullptr;
 };

@@ -149,6 +149,48 @@ QJsonObject step(const QString& id,QJsonObject values={}) {
     return {{"id",id},{"values",values}};
 }
 
+void testScriptEffects(const QString& exe,const QDir& dir){
+    // A median first removes the isolated bright pixel. A blur first leaves
+    // a small halo, so a reversed order cannot pass by coincidence.
+    const auto input=dir.filePath("后处理测试.fits");
+    sms::Image image(47,39,1,.2f);image.at(23,19)=.95f;
+    sms::writeFits(input.toStdWString(),image);
+    write(dir.filePath("run.lua"),"local im=imppg.load_image(PP_INPUT); im:multiply(0.7); return im");
+    write(dir.filePath("run.xml"),"<imppg><tone_curve smooth='false'>0;0;1;0.75;</tone_curve></imppg>");
+    write(dir.filePath("run.json"),R"([{"id":"menu-invert","values":{}}])");
+    const auto blur=step("menu-gaussian",{{"sigma",1.0}}),median=step("menu-median",{{"radius",1}});
+    auto disabled=step("menu-gaussian",{{"sigma",5.0}});disabled["enabled"]=false;
+    const QJsonArray effects{blur,disabled,median};
+    const auto file=dir.filePath("post-steps.json");
+    write(file,QJsonDocument(effects).toJson());
+    Service service(exe);
+    for(const QString ext:{"lua","xml","json"}){
+        const QString id=ext=="json"?"wj-macro":"imppg-original";
+        const auto script=dir.filePath("run."+ext);
+        const auto base=step(id,{{"preset",script}});
+        auto with=[&](const QJsonArray& items){return step(id,{{"preset",script},{"post-steps",items}});};
+        auto preview=[&](const QJsonArray& steps){
+            return raster(service.call({{"id","script-effects"},{"op","preview"},{"native",true},{"path",input},{"steps",steps}}));
+        };
+        const auto original=preview({base});
+        require(preview({with({})})==original&&preview({with({disabled})})==original,"legacy or disabled effects changed pixels");
+        const auto expected=preview({base,blur,median});
+        require(expected!=original&&expected!=preview({base,median,blur}),"script fixture does not distinguish effect order");
+        require(preview({with(effects)})==expected,"live preview skipped, reordered or repeated a post effect");
+        const auto fallback=dir.filePath(ext+"-pipeline.json"),bmp=dir.filePath(ext+"-fallback.bmp");
+        write(fallback,QJsonDocument(QJsonArray{with(effects)}).toJson());
+        runCli(exe,{"preview",input,bmp,"native","1","pipeline",fallback});
+        require(QImage(bmp)==expected,"fallback preview differs from live script pipeline");
+        const auto output=dir.filePath(ext+"-processed.fits");
+        runCli(exe,{id,input,output,"preset",script,"post-steps-file",file});
+        const auto published=service.call({{"id","published"},{"op","preview"},{"path",output},{"native",true}});
+        require(raster(published)==expected,"published FITS differs from live script preview");
+        service.send({{"id","nested"},{"op","preview"},{"path",input},{"steps",QJsonArray{with({base})}}});
+        require(!service.receive()["ok"].toBool(),"a nested script was accepted as a post effect");
+    }
+    service.finish();
+}
+
 void testLayers(const QString& exe,const QDir& dir){
     using O=QJsonObject;using A=QJsonArray;
     QString base=dir.filePath("base.fits"),top=dir.filePath("top.fits"),out=dir.filePath("composition.fits");
@@ -364,9 +406,12 @@ void testService(const QString& exe,const QDir& directory) {
         "Mixed image sequence did not use the dimensions and pixels of the chosen frame");
     const auto fallback=directory.filePath("mixed-cli.bmp");
     const auto direct=runCli(exe,{"preview",mixed,fallback,"frame","1","effect","convert","solar-sequence","1","native","1"});
+    require(direct["has_frame_utc"].toBool()&&adaptive["has_frame_utc"].toBool()&&direct["utc"]==adaptive["utc"],
+        "Timed FITS sequence lost UTC lookup in service or fallback preview");
     require(direct["frames"]==3&&raster(adaptive)==QImage(fallback),"CLI fallback did not match the adaptive preview");
     auto rgb=mixedRequest;rgb["frame"]=2;rgb.remove("solar_sequence");
     const auto rgbFrame=service.call(rgb);
+    require(!rgbFrame["has_frame_utc"].toBool(),"An untimed sequence member inherited another frame's UTC");
     require(rgbFrame["width"]==image.w&&rgbFrame["height"]==image.h&&rgbFrame["source_channels"]==3,
         "Ordinary sequence preview did not adapt to an RGB frame after a monochrome one");
 
@@ -391,6 +436,7 @@ int main(int argc,char** argv) {
         const QTemporaryDir directory;
         require(directory.isValid()&&app.arguments().size()==2,"Preview test requires worker binary and scratch space");
         testBoxFilter();
+        testScriptEffects(app.arguments()[1],QDir(directory.path()));
         testLayers(app.arguments()[1],QDir(directory.path()));
         testService(app.arguments()[1],QDir(directory.path()));
         return 0;

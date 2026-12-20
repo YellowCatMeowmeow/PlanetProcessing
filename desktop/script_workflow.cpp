@@ -28,6 +28,10 @@ bool isSolarDetailTool(const Tool& tool){
     return tool.engine==Engine::Image&&tool.input==Input::Image&&supportsSolarDetailProcessing(tool.command);
 }
 
+bool hasScriptPostSteps(const Tool& tool){
+    return std::any_of(tool.fields.cbegin(),tool.fields.cend(),[](const auto& field){return field.key=="post-steps";});
+}
+
 bool validSolarDetailRecipe(const QVariant& recipe){
     if(recipe.typeId()!=QMetaType::QVariantList)return false;
     const auto items=recipe.toList();
@@ -149,9 +153,7 @@ QVector<WorkflowStage> solarStages(const ProcessStep& step,bool preview=false){
 QVariantMap scriptAnalysisParameters(const QVariantMap& params){
     return parametersFor(*findTool("analyze"),params);
 }
-QVector<WorkflowStage> workflowStages(const ProcessStep& step){
-    if(step.tool->engine!=Engine::Script)return {{step}};
-    if(step.tool->id=="script-solar-timelapse")return solarStages(step);
+static QVector<WorkflowStage> baseScriptStages(const ProcessStep& step){
     const auto settings=parametersFor(*step.tool,step.values);
     if(step.tool->id=="script-derotation"){
         const auto* measure=findTool("derotation-calibrate");
@@ -204,6 +206,31 @@ QVector<WorkflowStage> workflowStages(const ProcessStep& step){
     if(scale!="1")stacking["drizzle"]=scale;
     stages.push_back({{stack,stacking}});
     return stages;
+}
+
+QVector<WorkflowStage> workflowStages(const ProcessStep& step){
+    // Image-file recipes stay a single in-memory worker operation, including
+    // their effects, so normal preview, layer and container semantics agree.
+    if(step.tool->engine!=Engine::Script)return {{step}};
+    if(step.tool->id=="script-solar-timelapse")return solarStages(step);
+    const auto recipe=step.values.value("post-steps",QVariantList{});
+    if(!validSolarDetailRecipe(recipe))return {};
+    auto stages=baseScriptStages(step);
+    for(const auto& effect:activeSteps(recipe.toList())){
+        auto values=parametersFor(*effect.tool,effect.values);
+        if(step.tool->id=="script-preprocess")values["sequence-output"]="16 位 SER";
+        stages.push_back({{effect.tool,values}});
+    }
+    return stages;
+}
+
+QVariantList scriptPostEffects(const QVariant& recipe){
+    QVariantList effects;
+    if(!validSolarDetailRecipe(recipe))return effects;
+    for(const auto& step:activeSteps(recipe.toList())){
+        effects<<QVariantMap{{"id",step.tool->command},{"name",step.tool->name},{"values",parametersFor(*step.tool,step.values)}};
+    }
+    return effects;
 }
 
 QVector<ProcessStep> solarPreviewStages(const ProcessStep& step){

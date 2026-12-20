@@ -5,6 +5,7 @@
 #include "channel_names.h"
 #include "core.h"
 #include "framewise_operations.h"
+#include "solar_error.h"
 #include "solar_time.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -151,6 +152,14 @@ AnalysisCache& analysisCache(){static AnalysisCache cache;return cache;}
 }
 
 QString parameterProblem(const Tool& tool,const QVariantMap& params){
+    if(hasScriptPostSteps(tool)&&params.contains("post-steps")){
+        const auto recipe=params.value("post-steps");
+        if(!validSolarDetailRecipe(recipe))return "后处理列表包含不支持的步骤，请检查预设。";
+        for(const auto& step:activeSteps(recipe.toList())){
+            const auto problem=parameterProblem(*step.tool,step.values);
+            if(!problem.isEmpty())return "后处理 · "+step.tool->name+" · "+problem;
+        }
+    }
     if(tool.id=="script-solar-timelapse"){
         auto plan=SolarLayerPlan::compile(params.value("layer-recipe").toMap());if(!plan.problem.isEmpty())return plan.problem;
         const auto stages=workflowStages({&tool,params});
@@ -162,7 +171,7 @@ QString parameterProblem(const Tool& tool,const QVariantMap& params){
     }
     const auto utc=solarManualOverride(params.value("gong-utc").toString());
     if(tool.id=="solar-north"&&params.value("north-mode")=="gong"&&!utc.isEmpty()&&!solarManualTime(utc).isValid())
-        return "请重新选择拍摄 UTC，或使用参考帧文件名的时间";
+        return "请重新选择拍摄 UTC，或使用参考帧的时间";
     if(tool.id=="script-derotation"&&(params.value("green").toString().isEmpty()!=params.value("blue").toString().isEmpty()))
         return "可选 RGB 合成需要同时指定 G、B 通道主图";
     const bool local=tool.engine==Engine::Script&&params.value("selection")=="对齐点局部择优";
@@ -186,7 +195,7 @@ QString resolveSolarNorthTime(const Tool& tool,const QString& source,QVariantMap
     if(!time.isValid()){
         const auto problem=parameterProblem(tool,params);if(!problem.isEmpty())return problem;
         time=solarReferenceTime(source,params.value("reference",1).toInt(),params.value("north-timezone")=="utc").utc;
-        if(!time.isValid())return "无法从参考帧文件名读取拍摄时间。请换一个参考帧，或手动选择拍摄 UTC。";
+        if(!time.isValid())return "无法从参考帧读取拍摄时间。请换一个参考帧，或手动选择拍摄 UTC。";
     }
     params["gong-utc"]=solarUtcString(time);
     return {};
@@ -250,6 +259,17 @@ QString prepareJob(const Tool& tool,const QString& input,const QVariantMap& para
     job=QDir(root).absoluteFilePath(name);
     if(!QDir().mkpath(job))return "无法创建结果目录，请检查目录是否可写："+QDir::toNativeSeparators(root);
     output=outputPath(tool,job,input,params,copy);
+    // Keep arbitrary stacks of Fourier peaks and other settings out of the
+    // Windows command line. Each job owns a fresh, independent directory.
+    if(tool.engine==Engine::Image&&hasScriptPostSteps(tool)){
+        const auto effects=scriptPostEffects(params.value("post-steps"));
+        if(!effects.isEmpty()){
+            const auto bytes=QJsonDocument::fromVariant(effects).toJson(QJsonDocument::Compact);
+            QSaveFile file(QDir(job).filePath(scriptPostFile));
+            if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())
+                return "无法保存后处理参数  "+file.errorString();
+        }
+    }
     if(tool.id=="layer-recipe"){
         QSaveFile file(QDir(job).filePath("layer-recipe.json"));
         auto bytes=params.value("manifest").toString().toUtf8();
@@ -333,7 +353,7 @@ ContainerRun::ContainerRun(QWidget* parent):QObject(parent){
     connect(&process,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
         const auto reply=process.readAllStandardOutput();
         readProgress(true);
-        const auto error=progressStream.lastMessage();
+        const auto error=solarProcessError(progressStream.lastMessage(),process.arguments());
         if(cancelled){markDiscardedResult(jobDirectory);finish(true);return;}
         if(code||status!=QProcess::NormalExit){markDiscardedResult(jobDirectory);nextTarget(error.isEmpty()?QString("处理引擎异常退出"):error);return;}
         const auto& stage=steps[stepIndex];
@@ -347,7 +367,10 @@ ContainerRun::ContainerRun(QWidget* parent):QObject(parent){
         if(!stage.forwardReport.isEmpty()){
             const auto report=stage.forwardReport=="ranking"?QDir(output).filePath("analysis.json"):output;
             if(!QFileInfo(report).isFile()){nextTarget("处理程序未生成所需的中间记录");return;}
-            if(stage.forwardReport=="ranking")analysisCache().remember(analysisKey,report);
+            if(stage.forwardReport=="ranking"){
+                analysisCache().remember(analysisKey,report);
+                if(rankingReady)rankingReady(input,report);
+            }
             pending.push_back({input,stepIndex+1,{{stage.forwardReport,report}},channelSource});continueBranches();return;
         }
         auto paths=productPaths(tool,output,reply);
@@ -534,6 +557,7 @@ void ContainerRun::nextStep(const QVariantMap& forwarded){
         if(!cached.isEmpty()){
             const auto materialized=AnalysisCache::copyAnalysis(QFileInfo(cached).dir(),QDir(output));
             if(!materialized.isEmpty()){
+                if(rankingReady)rankingReady(input,materialized);
                 progress("复用同一素材、帧范围和分析参数的质量排名");
                 if(display)display->updateProgress({"复用帧质量排名",1,1});
                 pending.push_back({input,stepIndex+1,{{"ranking",materialized}},channelSource});continueBranches();return;

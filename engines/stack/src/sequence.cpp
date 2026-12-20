@@ -1,4 +1,5 @@
 #include "sequence.h"
+#include "frame_time_lookup.h"
 #include "indexed_avi.h"
 #include "media.h"
 #include <windows.h>
@@ -40,6 +41,50 @@ std::vector<fs::path> imageSequencePaths(const fs::path& path){
     }else if(isImagePath(path))paths.push_back(path);else throw std::runtime_error("Unsupported input; use SER, AVI, an image directory or .smslist");
     if(paths.empty()||paths.size()>0x7fffffff)throw std::runtime_error("No supported images in sequence");
     return paths;
+}
+FrameTimeMatch FrameTimeLookup::find(const std::string& utc,const std::string& mode,bool refresh,
+                                     const std::atomic_bool* cancelled){
+    const auto target=parseUtc(utc);
+    if(!validUtcTicks(target))throw std::runtime_error("请输入有效的 UTC，例如 2026-12-01T22:15:06.1234567Z");
+    const bool before=mode=="before",after=mode=="after";
+    if(!before&&!after&&mode!="nearest")throw std::runtime_error("未知的 UTC 查找方式");
+    FrameTimeMatch match;
+    uint64_t distance=UINT64_MAX,first=UINT64_MAX,last=0;
+    auto consider=[&](uint32_t index,uint64_t time){
+        if(!validUtcTicks(time))return;
+        ++match.valid;first=std::min(first,time);last=std::max(last,time);
+        if((before&&time>target)||(after&&time<target))return;
+        const auto d=time>=target?time-target:target-time;
+        if(d<distance){distance=d;match.frame=index;match.ticks=time;match.ties=1;}
+        else if(d==distance)++match.ties;
+    };
+    if(extension(path)==L".ser"&&!fs::is_directory(path)){
+        // Only touch the mapped trailer. SER clocks may reverse and repeat.
+        SerReader reader(path);
+        if(!reader.info.hasTimestamps)throw std::runtime_error("原录像没有逐帧 UTC");
+        match.frames=reader.info.frames;
+        for(uint32_t i=0;i<match.frames;++i)consider(i,reader.timestamp(i));
+    }else{
+        const auto current=fs::last_write_time(path);
+        if(refresh||ticks.empty()||version!=current){
+            const auto paths=imageSequencePaths(path);
+            std::vector<uint64_t> next(paths.size());
+            for(size_t i=0;i<paths.size();++i){
+                if(cancelled&&cancelled->load())throw std::runtime_error("已取消时间查找");
+                try{next[i]=readObservation(paths[i]).ticks;}
+                catch(const std::runtime_error&){/* Skip unreadable headers, preserving their frame numbers. */}
+            }
+            if(fs::last_write_time(path)!=current)throw std::runtime_error("序列列表已更改，请重新查找");
+            ticks.swap(next);version=current;
+        }
+        match.frames=uint32_t(ticks.size());
+        for(uint32_t i=0;i<match.frames;++i)consider(i,ticks[i]);
+    }
+    if(!match.valid)throw std::runtime_error("素材没有有效的逐帧 UTC");
+    if(!match.ties)throw std::runtime_error("所选方向没有匹配帧，素材时间范围为 "+utcString(first)+" 至 "+utcString(last));
+    match.delta=int64_t(match.ticks)-int64_t(target);
+    match.outside=target<first||target>last;
+    return match;
 }
 struct SequenceSource::Impl {
     std::vector<fs::path> paths;
@@ -112,7 +157,13 @@ Image SequenceSource::frame(uint32_t index) const {
         if(isMosaicColor(info.color)&&inspectRaster(path).bayer!=info.color)
             throw std::runtime_error("FITS sequence contains inconsistent BAYERPAT values");
         Image im=readImage(path);
-        if(im.w!=info.w||im.h!=info.h||im.c!=info.channels())throw std::runtime_error("Image sequence dimensions or channels differ");
+        if(im.w!=info.w||im.h!=info.h||im.c!=info.channels()){
+            const auto shape=[](int w,int h,int c){
+                return std::to_string(w)+" × "+std::to_string(h)+"，"+std::to_string(c)+" 通道";
+            };
+            throw std::runtime_error("序列画幅或通道不一致。当前图像 "+shape(im.w,im.h,im.c)+
+                "，首帧 "+shape(info.w,info.h,info.channels())+"。请先统一画幅和通道。");
+        }
         return im;
     }
     std::lock_guard<std::mutex> guard(d.mutex);std::vector<uint8_t> raw;BITMAPINFOHEADER* header=nullptr;

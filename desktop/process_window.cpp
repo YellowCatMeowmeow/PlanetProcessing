@@ -510,7 +510,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         updateReference();
     }
     if(auto* kernel=fieldControls.value("drizzle-kernel")){
-        auto* scale=fieldControls.value("scale");
+        auto* scale=fieldControls.value("scale",fieldControls.value("drizzle"));
         kernel->setToolTip("根据入选帧的亚像素位移自动估计核宽，或手动设定。原始 Bayer 优先按感光像素分别投影 R、G、B。");
         auto* recenter=fieldControls.value("drizzle-recenter");
         if(recenter)recenter->setToolTip("只用于原始 Bayer 高斯投影。按实际采样位置校正红蓝通道，减轻边缘的周期性色纹。");
@@ -2069,7 +2069,7 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
         QStringList names;for(const auto& path:productPaths(jobTool,output,bytes))if(!path.isEmpty())names<<QFileInfo(path).fileName();
         QString message="完成";if(!names.isEmpty())message+=" · "+names.join("、");
         if(jobTool.command=="stack"){
-            message+=" · 退出时清理，保留请导出图像";
+            if(job.startsWith(session.files.path()+"/"))message+=" · 退出时清理，保留请导出图像";
             const auto products=productPaths(jobTool,output,bytes);
             if(products.size()==1)message+=stackFramesSummary(products.front())+drizzleSummary(products.front());
         }

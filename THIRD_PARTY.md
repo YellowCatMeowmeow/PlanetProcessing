@@ -1,6 +1,6 @@
 # Runtime and source notices
 
-PlanetProcessing uses shared Qt Core, Gui, Widgets, Concurrent and QPA plugins. Copyright The Qt Company Ltd. and other contributors. The Windows release uses Qt 6.8.3. The macOS application uses the Qt installation selected at build time. See the accompanying files in `licenses`, the [Qt source archives](https://download.qt.io/archive/qt/) and the [Qt licensing documentation](https://doc.qt.io/qt-6/licensing.html).
+PlanetProcessing uses shared Qt Core, Gui, Widgets, Concurrent, SVG and QPA plugins. Copyright The Qt Company Ltd. and other contributors. The Windows release uses Qt 6.8.3. The macOS application uses the Qt installation selected at build time. See the accompanying files in `licenses`, the [Qt source archives](https://download.qt.io/archive/qt/) and the [Qt licensing documentation](https://doc.qt.io/qt-6/licensing.html).
 
 The Windows build uses Microsoft Visual C++, OpenMP, DirectX shader compiler runtime components, Windows Imaging Component and Windows SDK interfaces. The redistributable components are subject to their respective Microsoft terms.
 

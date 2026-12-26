@@ -290,6 +290,13 @@ static void checkParameterControls(Workspace& host){
                 }else if(f.choices.size()<=4){
                     auto* group=window->findChild<QButtonGroup*>("value_"+f.key);
                     require(group&&group->buttons().size()==f.choices.size(),"missing radio options");
+                    if(f.key=="drizzle-recenter"){
+                        // The previous control has just visited every kernel and ended on square.
+                        auto* kernel=window->findChild<QButtonGroup*>("value_drizzle-kernel");
+                        require(kernel&&!group->button(1)->isEnabled(),"Square drops enabled Bayer recentering");
+                        kernel->button(0)->click();
+                        require(group->button(1)->isEnabled(),"Gaussian drops did not enable Bayer recentering");
+                    }
                     for(int i=0;i<f.choices.size();++i){
                         auto* option=qobject_cast<QRadioButton*>(group->button(i));
                         require(option&&option->text()==f.choiceLabels.value(i,f.choices[i]),"wrong radio label");
@@ -1321,6 +1328,11 @@ static void checkInlineStackReview(Workspace& host,const QDir& dir){
     require(counts->text().contains("候选 7 帧")&&counts->text().contains("预计叠加 7 帧")&&
             review->model()->data(review->model()->index(4,2))=="已剔除",
             "marking a frame did not update the displayed candidates");
+    percent->setValue(70); // Keep 5 of 7, skipping the excluded rank 5.
+    script->findChild<QPushButton*>("qualityJumpCut")->click();
+    require(review->currentIndex().row()==5,"The retention boundary still includes a discarded frame");
+    review->setCurrentIndex(row);
+    percent->setValue(100);
     script->findChild<QPushButton*>("stackRestoreFrames")->click();
     require(counts->text().contains("候选 8 帧"),"restore did not return the frame to the selection");
     exclude->click();

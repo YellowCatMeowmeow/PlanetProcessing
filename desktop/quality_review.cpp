@@ -12,6 +12,20 @@ public:
     std::shared_ptr<const QualityRanking> data;
     std::function<void(int)> selected;
     int position=0,keep=0;
+    QVector<int> excludedRanks;
+    void indexExclusions(const QSet<int>& excluded){
+        excludedRanks.clear();
+        if(!data||excluded.isEmpty())return;
+        // Mapping source-frame numbers once avoids scanning the entire
+        // ranking every time the user scrubs a long recording.
+        const auto& byTime=data->chronological;
+        for(int frame:excluded){
+            const auto pos=std::lower_bound(byTime.cbegin(),byTime.cend(),frame,
+                [this](int rank,int target){return data->ranked[rank].frame<target;});
+            if(pos!=byTime.cend()&&data->ranked[*pos].frame==frame)excludedRanks.append(*pos);
+        }
+        std::sort(excludedRanks.begin(),excludedRanks.end());
+    }
     bool chronological=false,showCut=true;
 
     QualityPlot(){
@@ -111,6 +125,8 @@ protected:
             p.setPen(QPen(color,1,style));p.drawLine(QPointF(pt.x(),g.top()),QPointF(pt.x(),g.bottom()));
             p.setPen(QPen(QColor("#18212d"),1.25));p.setBrush(color);p.drawEllipse(pt,3.8,3.8);
         };
+        p.setPen(Qt::NoPen);p.setBrush(QColor("#ff876b"));
+        for(int rank:excludedRanks)p.drawEllipse(point(positionForRank(rank)),3,3);
         cursor(position,QColor("#ffca77"),Qt::SolidLine);
         if(hovered>=0&&hovered!=position)cursor(hovered,QColor("#f4f7fa"),Qt::DashLine);
         p.setPen(QColor("#e1e7f1"));
@@ -119,7 +135,8 @@ protected:
             const int r=rankAt(hovered);
             const auto item=data->ranked[r];
             QString info=QString("第 %1 帧  ·  排名 %2  ·  质量 %3").arg(item.frame+1).arg(r+1).arg(item.value,0,'g',6);
-            if(showCut)info+=r<keep?"  ·  入选":"  ·  未入选";
+            if(std::binary_search(excludedRanks.cbegin(),excludedRanks.cend(),r))info+="  ·  已剔除";
+            else if(showCut)info+=r<keep?"  ·  入选":"  ·  未入选";
             if(fontMetrics().horizontalAdvance(info)>footer.width())
                 info=QString("帧 %1   排名 %2   %3").arg(item.frame+1).arg(r+1).arg(item.value,0,'g',5);
             p.drawText(footer,Qt::AlignCenter,info);
@@ -232,7 +249,7 @@ QualityReview::QualityReview(const QVariantMap& preset,QWidget* parent,bool comp
             if(!ranking)return;
             const int sourceFrame=ranking->ranked[plot->rankAt(plot->position)].frame;
             if(!excluded.remove(sourceFrame))excluded.insert(sourceFrame);
-            frameTable->updateStatus();redraw();
+            plot->indexExclusions(excluded);frameTable->updateStatus();redraw();
             if(exclusionsChanged)exclusionsChanged();
         });
         connect(restoreFrames,&QPushButton::clicked,this,[this]{
@@ -309,7 +326,7 @@ void QualityReview::load(const QString& path){
         if(version!=loadVersion)return;
         if(!data->error.isEmpty()){state->setText(data->error);return;}
         const QSignalBlocker blockSlider(slider),blockNumber(number);
-        ranking=data;plot->setData(data);plot->chronological=order->currentIndex()==1;
+        ranking=data;plot->setData(data);plot->indexExclusions(excluded);plot->chronological=order->currentIndex()==1;
         if(frameTable){frameTable->reset(ranking,plot->chronological);reviewTabs->show();}
         slider->setRange(1,int(data->ranked.size()));number->setRange(1,int(data->ranked.size()));
         slider->setValue(1);number->setValue(1);plot->show();controls->show();redraw();
@@ -340,13 +357,13 @@ void QualityReview::setSelection(double pct,int n,bool byRank){
     ratio=pct;fixed=n;global=byRank;redraw();
 }
 int QualityReview::keptAtRank(int rank) const{
-    int kept=rank+1;
-    for(int i=0;i<=rank&&!excluded.isEmpty();++i)if(excluded.contains(ranking->ranked[i].frame))--kept;
-    return kept;
+    const auto& ranks=plot->excludedRanks;
+    return rank+1-int(std::upper_bound(ranks.begin(),ranks.end(),rank)-ranks.begin());
 }
 void QualityReview::setExcludedFrames(const QVariantList& values){
     excluded.clear();
     for(const auto& value:values)if(const int index=value.toInt();index>=0)excluded.insert(index);
+    plot->indexExclusions(excluded);
     if(frameTable)frameTable->updateStatus();
     redraw();
 }
@@ -369,7 +386,10 @@ void QualityReview::redraw(){
     const int retained=qMin(eligible,wanted);
     plot->keep=retained;
     if(embedded){
-        if(!excluded.isEmpty())for(int i=0;i<plot->keep&&i<n;++i)if(excluded.contains(ranking->ranked[i].frame))++plot->keep;
+        for(int skipped:std::as_const(plot->excludedRanks)){
+            if(skipped>=plot->keep)break;
+            ++plot->keep;
+        }
         const QSignalBlocker block(frames->selectionModel());
         frames->setCurrentIndex(frameTable->index(plot->position,0));
         excludeFrame->setText(excluded.contains(point.frame)?"恢复当前帧":"剔除当前帧");

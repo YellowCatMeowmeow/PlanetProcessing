@@ -127,11 +127,30 @@ private:
 }
 
 QString Workspace::storeAlignmentPoints(FileParameter* destination,const QVector<QRect>* boxes){
-    if(!boxes){destination->setPath({});return {};}
-    QString error;
-    const auto path=writePointList(QDir(QDir(resultsDir).filePath("alignment-points")),*boxes,error);
-    if(!path.isEmpty())destination->setPath(path);
-    return error;
+    // Each edit already has a unique CSV. Reuse those files for undo, including
+    // the empty path that denotes automatic placement, across both editors.
+    struct Change final : QUndoCommand {
+        FileParameter* field;
+        QUndoStack* history;
+        QString before,after;
+        Change(FileParameter* f,QUndoStack* h,const QString& next):field(f),history(h),before(f->path()),after(next){}
+        void apply(const QString& path){
+            history->setProperty("applyingEdit",true);
+            field->setPath(path);
+            history->setProperty("applyingEdit",false);
+        }
+        void undo() override {apply(before);}
+        void redo() override {apply(after);}
+    };
+    QString error,path;
+    if(boxes){
+        path=writePointList(QDir(QDir(resultsDir).filePath("alignment-points")),*boxes,error);
+        if(path.isEmpty())return error;
+    }
+    if(auto* history=destination->findChild<QUndoStack*>("alignmentHistory"))
+        history->push(new Change(destination,history,path));
+    else destination->setPath(path);
+    return {};
 }
 
 void Workspace::editSamplePoints(const QString& source,int size,FileParameter* destination,bool background,ParameterControl* edgePoints){

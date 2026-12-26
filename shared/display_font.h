@@ -4,6 +4,11 @@
 #include <QGuiApplication>
 
 inline QFont displayFont(int points){
+#ifndef Q_OS_WIN
+    auto font=QGuiApplication::font();
+    font.setPointSize(points);
+    return font;
+#else
     // The Windows offscreen plugin does not enumerate system CJK fonts.
     static const QString family=[]{
         if(QGuiApplication::platformName()=="offscreen"){
@@ -14,4 +19,5 @@ inline QFont displayFont(int points){
         return QStringLiteral("Microsoft YaHei UI");
     }();
     return QFont(family,points);
+#endif
 }

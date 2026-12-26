@@ -241,15 +241,19 @@ SerInfo inspectVideoFormat(const fs::path& input,std::atomic<bool>* cancel,bool 
     return probeVideo(input,scratch.directory,cancel,grayAviPalette);
 }
 
-std::unique_ptr<DecodedVideo> decodeVideo(const fs::path& input,std::atomic<bool>* cancel,bool grayAviPalette){
+std::unique_ptr<DecodedVideo> decodeVideo(const fs::path& input,std::atomic<bool>* cancel,bool grayAviPalette,bool displayOnly){
     const auto ffmpeg=findTool(L"ffmpeg");
     auto video=std::make_unique<DecodedVideo>();
     video->directory=temporaryDirectory();
     const auto log=video->directory/"decoder.log",destination=video->directory/"video.ser";
     const auto source=fs::absolute(input).wstring();
     auto info=probeVideo(input,video->directory,cancel,grayAviPalette);
+    const RasterSize original{info.w,info.h};
+    const auto canvas=displayOnly?original.fit({1400,1000}):original;
+    info.w=canvas.w;info.h=canvas.h;
     video->fps=info.nominalFps;
     const bool grayIndexed=info.bits==8,mono=info.channels()==1;
+    if(displayOnly)info.bits=8;
     {
         std::ofstream output(destination,std::ios::binary);
         auto header=serHeader(info);
@@ -259,8 +263,13 @@ std::unique_ptr<DecodedVideo> decodeVideo(const fs::path& input,std::atomic<bool
     std::vector<std::wstring> arguments{L"-hide_banner",L"-nostdin",L"-v",L"error",L"-noautorotate",L"-i",source,
         L"-map",L"0:v:0",L"-an",L"-sn",L"-dn",L"-fps_mode",L"passthrough",L"-c:v",L"rawvideo",L"-threads",L"1"};
     // Palette entries are already gray. Copy one RGB plane to avoid luma rounding.
-    if(grayIndexed)arguments.insert(arguments.end(),{L"-vf",L"format=rgb24,extractplanes=r"});
-    const wchar_t* outputFormat=grayIndexed?L"gray":mono?L"gray16le":L"rgb48le";
+    std::wstring filter=grayIndexed?L"format=rgb24,extractplanes=r":L"";
+    if(canvas.w!=original.w||canvas.h!=original.h){
+        if(!filter.empty())filter+=L",";
+        filter+=L"scale="+std::to_wstring(canvas.w)+L":"+std::to_wstring(canvas.h)+L":flags=area";
+    }
+    if(!filter.empty())arguments.insert(arguments.end(),{L"-vf",filter});
+    const wchar_t* outputFormat=info.bits==8?(mono?L"gray":L"rgb24"):(mono?L"gray16le":L"rgb48le");
     arguments.insert(arguments.end(),{L"-pix_fmt",outputFormat,L"-f",L"rawvideo",L"pipe:1"});
     runTool(ffmpeg,arguments,destination,log,true,cancel);
     uint64_t frameBytes=uint64_t(info.w)*info.h*info.channels()*(info.bits/8);

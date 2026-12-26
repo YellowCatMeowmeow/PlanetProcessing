@@ -13,7 +13,7 @@
 - `native: true` 输出原尺寸，默认按比例缩小到 1400×1000 以内。`stf_shadows`、`stf_midtones`、`stf_highlights` 默认分别为 0、0.5、1。STF 只影响降采样后的显示转换。
 - `stf_auto: true` 从处理后的浮点图估算拉伸。响应中的 `stf_shadows`、`stf_midtones` 和 `stf_highlights` 是该次预览实际使用的值，可传回服务复用同一拉伸。
 - `raw_sequence: true` 让 FITS 图像序列的预览和像素查询返回原始 Bayer 通道。响应中的 `source_channels` 表示素材的原始通道数。
-- 成功响应含 `image_base64` 和 `format: "bmp"`。解码 Base64 即得位图。`width` 和 `height` 是浮点结果的尺寸，`preview_width` 和 `preview_height` 是位图尺寸，`full_width` 和 `full_height` 是裁取 ROI 之前的结果尺寸。诊断字段 `source_cache_hit` 与 `reused_steps` 分别记录源帧和步骤命中情况。
+- 成功响应含 `image_base64` 和 `format: "bmp"`。解码 Base64 即得位图。`width` 和 `height` 是浮点结果的尺寸，`preview_width` 和 `preview_height` 是位图尺寸，`full_width` 和 `full_height` 是裁取 ROI 之前的结果尺寸。诊断字段 `source_cache_hit` 与 `reused_steps` 分别记录源帧和步骤命中情况。`display_cache_hit` 表示复用了已编码的位图。每个常驻会话为这类结果预留最多 32 MiB 的缓存预算。匹配条件包括源文件签名、帧、有效步骤、ROI、尺寸和 STF。包含独立统计、图层清单或依赖未知的处理链时不复用显示结果。
 
 `{"id":"cancel-p1","op":"cancel","target":"p1"}` 会尝试取消请求。确认响应中的 `cancelled: true` 表示目标仍在队列中或运行中。原请求随后返回 `{"id":"p1","ok":false,"cancelled":true}`。已发出的响应仍可由调用方按 `id` 丢弃。运行中的旧计算会在下一处取消检查停止。
 
@@ -34,3 +34,13 @@
 pp_image inspect E:/images/moon.fits pixel x 100 y 200 radius 2
 pp_image inspect E:/images/moon.fits fits-header
 ```
+
+## 收纳与浮点图层
+
+普通预览和图层预览都接受正整数 `max_size`，约束预览位图的最长边，不放大小图。`native=true` 优先。像素查询在邻域足够且亮度方差非零时返回 `snr`，其余情况返回 null。
+
+```json
+{"id":"layer1","op":"compose_layers","manifest":{"version":1,"layers":[{"id":"bg","kind":"pixel","imagePath":"E:/images/sun.fits"},{"id":"detail","kind":"adjustment","step":{"id":"wavelet","values":{"hfGain":40}},"opacity":0.65,"mask":{"kind":"disk","space":"disk","feather":12}}]},"max_size":800,"stf_auto":true}
+```
+
+数组从底层排到顶层。`visible=false` 跳过此层。与原预览相同，ROI、STF 和缩略图仅在输出显示时使用。结果增加 `composition_key`、`reused_layers`、`quality` 和 `geometry`。像素检查可附带同一份清单，默认使用可见合成，`scope=base` 查询源，`scope=current` 搭配 `layerId` 查询像素图层或到指定调整层为止的结果。独立合成使用 `pp_image compose-layers manifest.json output.fits`，文件清单内的路径可相对于清单目录。输出后缀也支持 TIFF、PNG 和 JPEG。STF、蒙版检查视图和透明棋盘均不参与导出。

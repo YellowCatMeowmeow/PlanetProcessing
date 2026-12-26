@@ -6,6 +6,8 @@ The Windows build uses Microsoft Visual C++, OpenMP, DirectX shader compiler run
 
 The macOS build uses the LLVM OpenMP runtime and libtiff. The packaging script copies their license texts from the Homebrew installations into the application bundle's `Resources/licenses` directory.
 
+The sharpening backend links Rust crates including Rayon, wgpu and RustFFT. The Windows release includes their transitive dependency notices under `licenses/Rust-Dependencies.txt`.
+
 Hot-pixel detection and its frame types come from PlanetCapture. Copyright (c) 2026 PlanetCapture contributors. The original MIT notice is included in `licenses/PlanetCapture-MIT.txt`. Stacking and enhancement algorithms were migrated from the local SunMoonPlanetStack and SolarTimeLab projects. The stack project's original algorithm references are retained in its source directory.
 
 PlanetProcessing performs the six applications' workbench operations with its bundled processors. Some video containers and animation export use the optional FFmpeg and FFprobe tools.

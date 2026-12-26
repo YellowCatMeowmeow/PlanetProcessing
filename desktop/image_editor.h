@@ -1,5 +1,6 @@
 #pragma once
 #include "catalog.h"
+#include <QPointer>
 #include <QSplitter>
 #include <functional>
 
@@ -29,7 +30,7 @@ public:
     ~KernelView() override;
     void request(const QString& source,const Tool*,const QVariantMap&,bool bypassed=false);
 private:
-    PreviewClient* service;
+    QPointer<PreviewClient> service;
     QLabel *image,*caption;
     QTimer* delay;
     QString path,requestId,state;

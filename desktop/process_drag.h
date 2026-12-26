@@ -5,10 +5,7 @@
 #include <QPointer>
 #include <functional>
 class QMdiSubWindow;
-QVariantList storeSteps(const QVector<ProcessStep>&);
 QVector<ProcessStep> resolveRecipeKernels(QVector<ProcessStep>);
-QVector<ProcessStep> restoreSteps(const QVariantList&);
-
 // Resolve a native MIME wrapper only while its originating drag is active.
 class ApplyDrop : public QMimeData {
 public:

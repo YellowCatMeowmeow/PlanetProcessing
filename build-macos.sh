@@ -59,7 +59,7 @@ deploy_args=(
     "-executable=$executables/solar_cli"
 )
 for plugin in platforms/libqcocoa.dylib platforms/libqoffscreen.dylib \
-              imageformats/libqgif.dylib imageformats/libqjpeg.dylib; do
+              imageformats/libqgif.dylib imageformats/libqjpeg.dylib imageformats/libqsvg.dylib; do
     installed="$contents/PlugIns/$plugin"
     mkdir -p "${installed%/*}"
     install -m 755 "$qt_plugins/$plugin" "$installed"

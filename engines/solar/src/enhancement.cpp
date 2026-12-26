@@ -21,6 +21,65 @@ std::array<double,3> gradientColor(const std::vector<GradientStop>& stops,double
     return rgb;
 }
 
+// Display colors inspired by the red filaments, orange disk and pale plages
+// in CHASE H-alpha imagery. The input is color-mapped after levels.
+std::vector<GradientStop> xiheGradient(){
+    const auto stop=[](double position,int r,int g,int b){
+        return GradientStop{position,{r/255.,g/255.,b/255.},.5};
+    };
+    return {stop(0,0,0,0),stop(.06,64,0,0),stop(.16,132,1,1),stop(.26,178,2,1),
+            stop(.312,198,12,2),stop(.36,222,40,3),stop(.40,238,68,4),
+            stop(.44,251,98,7),stop(.476,252,132,16),stop(.512,253,168,63),
+            stop(.564,254,209,136),stop(.64,255,241,202),stop(1,255,255,255)};
+}
+
+std::vector<GradientStop> haFourPointGradient(){
+    // Bracket the disk level targeted by "Match disk" (0.38) with the
+    // two interior stops. Leave room above the disk for plages and flares.
+    return {{0.,{0.,0.,0.},.38},
+            {.26,{169/255.,38/255.,3/255.},.46},
+            {.46,{1.,177/255.,18/255.},.18},
+            {1.,{1.,241/255.,206/255.},.5}};
+}
+
+std::vector<GradientStop> haCrimsonGradient(){
+    return {{0.,{0.,0.,0.},.2887323943661972},
+            {.26055045871559634,{.6470588445663452,0.,0.},.46},
+            {.47155963302752296,{1.,177/255.,18/255.},.1874999999999999},
+            {1.,{1.,1.,1.},.5}};
+}
+
+DiskTones diskTones(std::span<const float> pixels,int w,int h,int channels){
+    if(w<32||h<32||(channels!=1&&channels!=3)||pixels.size()/channels!=size_t(w)*h)return {};
+    const double scale=std::min(1.,640./std::max(w,h));
+    Image sample(int(std::round(w*scale)),int(std::round(h*scale)));
+    if(sample.w<32||sample.h<32)return {};
+    for(int y=0;y<sample.h;++y)for(int x=0;x<sample.w;++x){
+        const int sx=int((x+.5)*w/sample.w),sy=int((y+.5)*h/sample.h);
+        const auto i=(size_t(sy)*w+sx)*channels;
+        const float v=channels==1?pixels[i]:.2126f*pixels[i]+.7152f*pixels[i+1]+.0722f*pixels[i+2];
+        sample.at(x,y)=std::isfinite(v)?std::clamp(v,0.f,1.f):0.f;
+    }
+    const auto disk=detectDisk(sample);
+    if(!disk.valid||disk.r<18||std::min({disk.x,disk.y,sample.w-1-disk.x,sample.h-1-disk.y})<.98*disk.r)return {};
+    std::vector<float> pool;
+    size_t count=0;
+    for(int y=0;y<sample.h;++y)for(int x=0;x<sample.w;++x){
+        if(std::hypot(x-disk.x,y-disk.y)>.82*disk.r)continue;
+        ++count;
+        const float v=sample.at(x,y);
+        if(v>1.e-6f&&v<.9995f)pool.push_back(v);
+    }
+    if(pool.size()<512||pool.size()<count*.85)return {};
+    auto percentile=[&](int n){
+        auto pos=pool.begin()+(pool.size()-1)*n/100;
+        std::nth_element(pool.begin(),pos,pool.end());
+        return double(*pos);
+    };
+    DiskTones result{percentile(10),percentile(50),percentile(90)};
+    return result.valid()?result:DiskTones{};
+}
+
 std::vector<GradientStop> paletteGradient(Palette palette){
     if(palette==Palette::Custom)return Settings{}.gradient;
     std::vector<GradientStop> result;
@@ -33,6 +92,76 @@ std::vector<GradientStop> paletteGradient(Palette palette){
         result.push_back({v,color,.5});
     }
     return result;
+}
+
+// Interpolate the two halves with a monotone cubic. Beyond the robust anchors
+// keep a proportional response, so a flare cannot set the exposure or turn into a plateau.
+static double matchTones(double v,const DiskTones& a,const DiskTones& b){
+    if(v<=a.low)return v*(b.low/a.low);
+    if(v>=a.high)return v*(b.high/a.high);
+    const double left=(b.mid-b.low)/(a.mid-a.low),right=(b.high-b.mid)/(a.high-a.mid);
+    const double middle=2*left*right/(left+right);
+    auto cubic=[v](double x0,double x1,double y0,double y1,double s0,double s1){
+        const double t=(v-x0)/(x1-x0),u=1-t;
+        return y0+(y1-y0)*t*t*(3-2*t)+(x1-x0)*t*u*(s0*u-s1*t);
+    };
+    return v<a.mid?cubic(a.low,a.mid,b.low,b.mid,std::min(b.low/a.low,2*left),middle):
+                   cubic(a.mid,a.high,b.mid,b.high,middle,std::min(b.high/a.high,2*right));
+}
+static std::vector<std::array<float,3>> gradientTable(std::span<const GradientStop> stops,bool invert,double saturation,GradientLevels levels){
+    if(!(levels.black>=0&&levels.white<=1&&levels.white>levels.black&&levels.gamma>=.05&&levels.gamma<=10&&
+         levels.outputBlack>=0&&levels.outputBlack<=1&&levels.outputWhite>=0&&levels.outputWhite<=1))
+        throw std::invalid_argument("上色色阶的输入白场必须大于黑场，输出端点必须在有效范围内");
+    const std::vector<GradientStop> gradient(stops.begin(),stops.end());
+    const auto& a=levels.source;
+    const auto& b=levels.target;
+    const bool adapt=a.valid()&&b.valid()&&a!=b;
+    // Sharpening can legitimately leave float highlights above 1. Map these
+    // before clipping when fitting a bright capture to a dimmer reference.
+    const double range=adapt?std::clamp(a.high/b.high,1.,4.):1.;
+    std::vector<std::array<float,3>> lut(size_t(std::ceil(range*65535))+1);
+    for(size_t i=0;i<lut.size();++i){
+        const double light=adapt?matchTones(double(i)/65535.,a,b):double(i)/65535.;
+        double value=std::clamp((light-levels.black)/(levels.white-levels.black),0.,1.);
+        if(levels.gamma!=1)value=std::pow(value,1./levels.gamma);
+        value=std::lerp(levels.outputBlack,levels.outputWhite,value);
+        const auto rgb=gradientColor(gradient,invert?1-value:value);
+        const auto gray=.2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+        for(int c=0;c<3;++c)lut[i][c]=float(std::clamp(gray+(rgb[c]-gray)*saturation,0.,1.));
+    }
+    return lut;
+}
+static size_t gradientIndex(float v,size_t length){
+    if(!(v>0))return 0;
+    return size_t(std::min(v*65535,float(length-1))+.5);
+}
+std::vector<float> colorize(std::span<const float> luminance,std::span<const GradientStop> stops,bool invert,double saturation,GradientLevels levels){
+    const auto lut=gradientTable(stops,invert,saturation,levels);
+    std::vector<float> output(luminance.size()*3);
+    parallelFor(size_t(0),luminance.size(),[&](size_t i){
+        const auto& color=lut[gradientIndex(luminance[i],lut.size())];
+        std::copy(color.begin(),color.end(),output.begin()+3*i);
+    });
+    return output;
+}
+
+// The final palette of a movie is constant. Quantize the exact same float
+// values as pixelCodes() once, without allocating a full float RGB per frame.
+GradientCodes gradientCodes(std::span<const GradientStop> stops,bool invert,double saturation,GradientLevels levels){
+    const auto lut=gradientTable(stops,invert,saturation,levels);
+    GradientCodes codes(lut.size());
+    for(size_t i=0;i<lut.size();++i)
+        for(int c=0;c<3;++c)codes[i][c]=uint16_t(lut[i][c]*65535+.5);
+    return codes;
+}
+RGB applyGradientCodes(const Image& image,const GradientCodes& codes){
+    if(codes.size()<65536||codes.size()>4*65535+1)throw std::invalid_argument("Invalid movie gradient");
+    RGB out{image.w,image.h,std::vector<uint16_t>(image.p.size()*3)};
+    parallelFor(size_t(0),image.p.size(),[&](size_t i){
+        const auto& color=codes[gradientIndex(image.p[i],codes.size())];
+        std::copy(color.begin(),color.end(),out.p.begin()+3*i);
+    });
+    return out;
 }
 
 static int reflected(int coordinate,int length){

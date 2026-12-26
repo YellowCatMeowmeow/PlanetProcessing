@@ -1,5 +1,6 @@
 #include "catalog.h"
 #include "native_paths.h"
+#include "script_workflow.h"
 #include "core.h"
 #include <QCoreApplication>
 #include <QSize>
@@ -18,6 +19,57 @@
 #include <memory>
 
 static void require(bool ok,const QString& msg){if(!ok)throw std::runtime_error(msg.toStdString());}
+static void checkScriptEffects(){
+    auto recipe=storeSteps({{findTool("menu-gaussian"),{{"sigma",1.75},{"sequence-output","浮点 FITS 序列"}}},
+                            {findTool("rl"),{{"iterations",33}}},
+                            {findTool("menu-median"),{{"radius",2}}}});
+    auto muted=recipe[1].toMap();muted["enabled"]=false;muted["label"]="暂时关闭";recipe[1]=muted;
+    auto allMuted=recipe;
+    for(auto& entry:allMuted){auto row=entry.toMap();row["enabled"]=false;entry=row;}
+    const auto nested=storeSteps({{findTool("script-preprocess"),{}}});
+    require(!validSolarDetailRecipe(nested)&&!validSolarDetailRecipe(storeSteps({{findTool("wj-macro"),{}}})),
+            "nested scripts accepted as post effects");
+    for(const QString id:{"script-as4","script-preprocess","script-derotation"}){
+        const auto* tool=findTool(id);
+        require(tool&&hasScriptPostSteps(*tool),id+" missing post-steps");
+        QVariantMap settings;
+        if(id=="script-derotation")settings={{"green","g.fits"},{"blue","b.fits"}};
+        if(id=="script-as4")settings={{"scale","1.5"},{"selection","全局排名选帧"}};
+        const auto old=workflowStages({tool,settings});
+        settings["post-steps"]=allMuted;
+        const auto bypassed=workflowStages({tool,settings});
+        settings["post-steps"]=recipe;
+        const auto saved=QJsonDocument::fromVariant(storeSteps({{tool,settings}})).toVariant().toList();
+        const auto restored=restoreSteps(saved);
+        require(restored.size()==1&&restored.front().values["post-steps"].toList()[1].toMap()["label"]=="暂时关闭",
+                id+" lost effect label on JSON round trip");
+        const auto stages=workflowStages(restored.front());
+        require(!old.isEmpty()&&old.size()==bypassed.size()&&stages.size()==old.size()+2,id+" incorrect effect count");
+        for(int i=0;i<old.size();++i){
+            for(const auto* stage:{&stages[i],&bypassed[i]}){
+                require(stage->process.tool==old[i].process.tool&&stage->process.values==old[i].process.values&&
+                        stage->forwardReport==old[i].forwardReport,id+" changed pre-existing stages");
+            }
+        }
+        const auto& first=stages[old.size()].process;
+        const auto& last=stages.last().process;
+        require(first.tool->id=="menu-gaussian"&&first.values["sigma"].toDouble()==1.75&&
+                last.tool->id=="menu-median"&&last.values["radius"].toInt()==2,id+" wrong order or parameter snapshot");
+        if(id=="script-preprocess")require(first.values["sequence-output"]=="16 位 SER"&&last.values["sequence-output"]=="16 位 SER",
+                                            "preprocessing lost recording output");
+        if(id=="script-as4")require(old.last().process.tool->id=="drizzle","effects must come after drizzle");
+        if(id=="script-derotation")require(old.last().process.tool->id=="rgb-combine","effects must come after RGB assembly");
+        settings["post-steps"]=nested;require(workflowStages({tool,settings}).isEmpty(),id+" recursive recipe executed");
+    }
+    for(const QString id:{"imppg-original","wj-macro"}){
+        const auto* tool=findTool(id);
+        require(tool&&hasScriptPostSteps(*tool),id+" missing post-steps");
+        const auto before=argumentsFor(*tool,"input","output",{});
+        const auto mutedArgs=argumentsFor(*tool,"input","output",{{"post-steps",allMuted}});
+        require(before==mutedArgs&&!before.contains("post-steps"),id+" altered legacy arguments");
+        require(workflowStages({tool,{{"post-steps",recipe}}}).size()==1,id+" image workflow ran twice");
+    }
+}
 static QByteArray run(const QString& directory,const QString& program,const QStringList& args) {
     QProcess proc;
     proc.start(QDir(directory).filePath(pp::executableName(program)),args);
@@ -78,6 +130,7 @@ static int observedNative(const QStringList& args,const QDir& scratch){
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
     try{
+        checkScriptEffects();
         QTemporaryDir tmp;require(tmp.isValid(),"temporary directory");
         if(app.arguments().value(1)=="--observed-native")return observedNative(app.arguments(),QDir(tmp.path()));
         QDir root(tmp.path());

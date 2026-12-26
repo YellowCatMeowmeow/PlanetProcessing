@@ -2,13 +2,14 @@
 #include "asset_input.h"
 #include "parameter_control.h"
 #include "derotation_timing.h"
+#include "preview_pixels.h"
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
 #include <QtWidgets>
 #include <atomic>
 
 namespace {
-struct Frame {QString path;uint64_t ticks=0;};
+struct Frame {QString path;uint64_t ticks=0;QString basis;};
 struct FrameList {QVector<Frame> rows;QString error;};
 
 FrameList readFrames(const QString& source,const std::shared_ptr<std::atomic_bool>& cancelled){
@@ -20,9 +21,15 @@ FrameList readFrames(const QString& source,const std::shared_ptr<std::atomic_boo
             if(path.empty())break;
             const auto name=QFileInfo(QString::fromStdWString(path.wstring())).absoluteFilePath();
             uint64_t ticks=0;
-            try{ticks=derotationObservation(name,sms::readObservation(path)).ticks;}
+            QString basis;
+            try{
+                auto time=derotationObservation(name,sms::readObservation(path));
+                ticks=time.ticks;basis=QString::fromStdString(time.basis);
+                if(basis=="capture midpoint")basis="采集记录中点";
+                if(ticks&&basis.isEmpty())basis="图像头时间";
+            }
             catch(const std::exception&){}
-            list.rows.push_back({name,ticks});
+            list.rows.push_back({name,ticks,basis});
         }
     }catch(const std::exception& error){list.error=QString::fromUtf8(error.what());}
     return list;
@@ -31,13 +38,13 @@ FrameList readFrames(const QString& source,const std::shared_ptr<std::atomic_boo
 class FrameWeights final : public QAbstractTableModel {
 public:
     using QAbstractTableModel::QAbstractTableModel;
-    enum Columns {Enabled,Name,Utc,Offset,Weight,ColumnCount};
+    enum Columns {Enabled,Name,Utc,Offset,Weight,Source,ColumnCount};
     std::function<void(const QString&)> changed;
     int rowCount(const QModelIndex& parent={}) const override{return parent.isValid()?0:int(rows.size());}
     int columnCount(const QModelIndex& parent={}) const override{return parent.isValid()?0:ColumnCount;}
     QVariant headerData(int column,Qt::Orientation orientation,int role) const override{
         if(orientation!=Qt::Horizontal||role!=Qt::DisplayRole)return {};
-        return QStringList{"启用","文件名","UTC","时差（分钟）","权重"}.value(column);
+        return QStringList{"启用","文件名","UTC","时差（分钟）","权重","时间来源"}.value(column);
     }
     Qt::ItemFlags flags(const QModelIndex& index) const override{
         auto flags=QAbstractTableModel::flags(index);
@@ -49,6 +56,8 @@ public:
         if(!index.isValid())return {};
         const auto& entry=rows[index.row()];
         const auto column=index.column();
+        if(role==Qt::ForegroundRole&&!entry.frame.ticks&&entry.enabled)return QColor("#dd8844");
+        if(role==Qt::DisplayRole&&column==Source)return entry.frame.ticks?entry.frame.basis:QString("待确认");
         if(role==Qt::ToolTipRole&&column==Name)return entry.frame.path;
         if(role==Qt::CheckStateRole&&column==Enabled)return entry.enabled?Qt::Checked:Qt::Unchecked;
         if(role==Qt::EditRole&&column==Weight)return entry.enabled?entry.weight:0.;
@@ -111,6 +120,8 @@ public:
     }
     void setReference(const QString& utc){explicitUtc=utc;updateOffsets();}
     QString pathAt(int row) const{return rows.at(row).frame.path;}
+    double weightAt(int row) const{return rows.at(row).enabled?rows.at(row).weight:0.;}
+    uint64_t referenceTime() const{return reference;}
 private:
     struct Row {Frame frame;double weight;bool enabled;};
     QVector<Row> rows;
@@ -137,9 +148,116 @@ private:
     }
 };
 
+class WeightPlot final : public QWidget {
+public:
+    WeightPlot(FrameWeights* model,QTableView* table):model(model),table(table){
+        setObjectName("derotationWeightPlot");setAccessibleName("各图权重与参考时间");
+        setMinimumWidth(180);setFixedHeight(104);setMouseTracking(true);setCursor(Qt::PointingHandCursor);
+        connect(model,&QAbstractItemModel::modelReset,this,[this]{refresh();});
+        connect(model,&QAbstractItemModel::dataChanged,this,[this]{refresh();});
+        connect(table->selectionModel(),&QItemSelectionModel::currentRowChanged,this,[this]{update();});
+    }
+private:
+    FrameWeights* model;
+    QTableView* table;
+    int active=0;
+    double maximum=0;
+    void refresh(){
+        active=0;maximum=0;
+        for(int i=0;i<model->rowCount();++i){
+            const double weight=model->weightAt(i);
+            if(weight>0)++active;
+            maximum=qMax(maximum,weight);
+        }
+        setProperty("activeCount",active);setProperty("maximumWeight",maximum);
+        update();
+    }
+    int indexAt(double x) const {
+        return qBound(0,int((x-10)*model->rowCount()/qMax(1,width()-20)),model->rowCount()-1);
+    }
+    void mousePressEvent(QMouseEvent* event) override{
+        if(event->button()!=Qt::LeftButton||!model->rowCount())return;
+        const int row=indexAt(event->position().x());
+        table->setCurrentIndex(model->index(row,FrameWeights::Name));
+        if(event->modifiers().testFlag(Qt::ShiftModifier))
+            model->setData(model->index(row,FrameWeights::Enabled),model->weightAt(row)>0?Qt::Unchecked:Qt::Checked,Qt::CheckStateRole);
+    }
+    void mouseMoveEvent(QMouseEvent* event) override{
+        if(!model->rowCount())return;
+        const int i=indexAt(event->position().x());
+        if(event->buttons().testFlag(Qt::LeftButton)){
+            table->setCurrentIndex(model->index(i,FrameWeights::Name));return;
+        }
+        QToolTip::showText(event->globalPosition().toPoint(),QString("第 %1 张 · 权重 %2\n%3\n横向拖动查看，Shift + 单击切换启用状态")
+            .arg(i+1).arg(model->weightAt(i)).arg(QFileInfo(model->pathAt(i)).fileName()),this);
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);p.fillRect(rect(),QColor("#121e2a"));
+        const int n=model->rowCount();
+        if(!n)return;
+        const int row=table->currentIndex().row();
+        const auto reference=model->referenceTime();
+        auto utc=reference?QString::fromStdString(sms::utcString(reference)).mid(11,8)+" UTC":QString("待确认");
+        p.setPen(QColor("#d4e6f5"));
+        const auto heading=QString("启用 %1 / %2 张   ·   参考 %3").arg(active).arg(n).arg(utc);
+        p.drawText(10,18,fontMetrics().elidedText(heading,Qt::ElideRight,width()-20));
+        const double step=double(width()-20)/n;
+        for(int y:{30,54,78}){
+            p.setPen(QColor("#33485c"));p.drawLine(10,y,width()-10,y);
+        }
+        for(int i=0;i<n;++i){
+            const double weight=model->weightAt(i),h=maximum>0?48*weight/maximum:0;
+            const double bar=qBound(1.,.75*step,38.);
+            p.fillRect(QRectF(10+(i+.5)*step-bar/2,78-qMax(2.,h),bar,qMax(2.,h)),
+                       row==i?QColor("#ffbd66"):weight>0?QColor("#56cbbf"):QColor("#6a7a8c"));
+        }
+        p.setPen(QColor("#d4e6f5"));
+        const auto detail=row>=0&&row<n?QString("第 %1 张   ·   权重 %2").arg(row+1).arg(model->weightAt(row)):
+                                        QString("点击柱形查看对应图像");
+        p.drawText(10,96,fontMetrics().elidedText(detail,Qt::ElideRight,width()-20));
+    }
+};
+
+class FrameThumbnail final : public QLabel {
+public:
+    std::function<void()> open;
+    std::function<void(int)> moveRow;
+    FrameThumbnail(){
+        setCursor(Qt::PointingHandCursor);setFocusPolicy(Qt::StrongFocus);
+        setAccessibleName("选中图像，单击查看原图，滚轮切换图像");
+    }
+private:
+    void mouseReleaseEvent(QMouseEvent* event) override{
+        if(event->button()==Qt::LeftButton&&rect().contains(event->pos())&&open)open();
+    }
+    void wheelEvent(QWheelEvent* event) override{
+        if(!moveRow||!event->angleDelta().y()){event->ignore();return;}
+        moveRow(event->angleDelta().y()>0?-1:1);event->accept();
+    }
+    void keyPressEvent(QKeyEvent* event) override{
+        switch(event->key()){
+        case Qt::Key_Left:case Qt::Key_Up:moveRow(-1);break;
+        case Qt::Key_Right:case Qt::Key_Down:moveRow(1);break;
+        case Qt::Key_Space:case Qt::Key_Return:open();break;
+        default:QLabel::keyPressEvent(event);return;
+        }
+        event->accept();
+    }
+};
+
+QImage readThumbnail(const QString& path){
+    try{
+        sms::RasterSize original;
+        const auto im=sms::readImageSampled(path.toStdWString(),nullptr,{272,208},original);
+        return previewPixels(im,{im.w,im.h});
+    }catch(const std::exception&){return {};}
+}
+
 class WeightSpinBox final : public QDoubleSpinBox {
 public:
-    using QDoubleSpinBox::QDoubleSpinBox;
+    explicit WeightSpinBox(QWidget* parent=nullptr):QDoubleSpinBox(parent){
+        setRange(0,1e9);setDecimals(12);setSingleStep(.1);setKeyboardTracking(false);
+    }
 protected:
     QString textFromValue(double value) const override{
         auto text=QDoubleSpinBox::textFromValue(value);
@@ -158,7 +276,6 @@ public:
     using QStyledItemDelegate::QStyledItemDelegate;
     QWidget* createEditor(QWidget* parent,const QStyleOptionViewItem&,const QModelIndex&) const override{
         auto* spin=new WeightSpinBox(parent);spin->setObjectName("derotationWeight");
-        spin->setRange(0,1e9);spin->setDecimals(12);spin->setSingleStep(.1);spin->setKeyboardTracking(false);
         return spin;
     }
 };
@@ -195,6 +312,74 @@ QWidget* createDerotationFrames(AssetInput* input,ParameterControl* weights,Para
     buttons->addWidget(selectAll);buttons->addWidget(selectNone);buttons->addWidget(resetWeights);buttons->addStretch();
     auto* table=new FrameTable;table->setObjectName("derotationFrames");layout->addWidget(table);
     auto* model=new FrameWeights(table);table->setModel(model);
+    auto* chart=new QHBoxLayout;layout->insertLayout(layout->indexOf(table),chart);
+    auto* thumbnail=new FrameThumbnail;thumbnail->setObjectName("derotationFrameThumbnail");
+    thumbnail->setAlignment(Qt::AlignCenter);thumbnail->setFixedSize(136,104);
+    thumbnail->setStyleSheet("background:#121e2a;color:#d4e6f5;");
+    auto* plot=new WeightPlot(model,table);chart->addWidget(thumbnail);chart->addWidget(plot,1);
+    auto* current=new QWidget;layout->insertWidget(layout->indexOf(table),current);
+    auto* controls=new QHBoxLayout(current);controls->setContentsMargins(0,0,0,0);controls->setSpacing(4);
+    auto arrow=[controls](const QString& name,Qt::ArrowType direction,const QString& title){
+        auto* item=new QToolButton;item->setObjectName(name);item->setArrowType(direction);
+        item->setAutoRepeat(true);item->setToolTip(title);item->setAccessibleName(title);controls->addWidget(item);
+        return item;
+    };
+    auto* previous=arrow("derotationPrevious",Qt::LeftArrow,"上一张");
+    auto* next=arrow("derotationNext",Qt::RightArrow,"下一张");
+    auto* enabled=new QCheckBox("启用当前图");enabled->setObjectName("derotationCurrentEnabled");controls->addWidget(enabled);
+    controls->addStretch(1);controls->addWidget(new QLabel("权重"));
+    auto* weight=new WeightSpinBox;weight->setObjectName("derotationCurrentWeight");weight->setAccessibleName("选中图像的权重");
+    weight->setMinimumWidth(84);weight->setMaximumWidth(135);controls->addWidget(weight);
+    weight->setToolTip("输入正数启用当前图，0 表示停用。重新勾选可恢复上次的正权重。");
+    auto move=[table,model](int delta){
+        const int i=table->currentIndex().row()+delta;
+        if(i>=0&&i<model->rowCount())table->setCurrentIndex(model->index(i,FrameWeights::Name));
+    };
+    thumbnail->moveRow=move;
+    thumbnail->open=[table,model,preview]{
+        const auto row=table->currentIndex().row();
+        if(row>=0&&row<model->rowCount()&&preview)preview(model->pathAt(row));
+    };
+    QObject::connect(previous,&QToolButton::clicked,table,[move]{move(-1);});
+    QObject::connect(next,&QToolButton::clicked,table,[move]{move(1);});
+    auto refresh=[=]{
+        const int i=table->currentIndex().row();
+        const bool valid=i>=0&&i<model->rowCount();
+        current->setEnabled(valid);
+        previous->setEnabled(i>0);next->setEnabled(i+1<model->rowCount());
+        const QSignalBlocker blockEnabled(enabled),blockWeight(weight);
+        const auto value=valid?model->weightAt(i):0.;
+        enabled->setChecked(value>0);weight->setValue(value);
+    };
+    QObject::connect(table->selectionModel(),&QItemSelectionModel::currentRowChanged,current,refresh);
+    QObject::connect(model,&QAbstractItemModel::dataChanged,current,refresh);
+    QObject::connect(enabled,&QCheckBox::toggled,model,[table,model](bool on){
+        model->setData(model->index(table->currentIndex().row(),FrameWeights::Enabled),on?Qt::Checked:Qt::Unchecked,Qt::CheckStateRole);
+    });
+    QObject::connect(weight,&QDoubleSpinBox::valueChanged,model,[table,model](double value){
+        model->setData(model->index(table->currentIndex().row(),FrameWeights::Weight),value,Qt::EditRole);
+    });
+    auto* timer=new QTimer(thumbnail);timer->setSingleShot(true);
+    auto* decoder=new QFutureWatcher<QImage>(thumbnail);
+    QObject::connect(table->selectionModel(),&QItemSelectionModel::currentRowChanged,thumbnail,[=](const QModelIndex& index){
+        timer->stop();thumbnail->clear();thumbnail->setProperty("currentFile",{});thumbnail->setToolTip({});
+        if(!index.isValid())return;
+        const auto path=model->pathAt(index.row());
+        thumbnail->setProperty("currentFile",path);thumbnail->setToolTip(QFileInfo(path).fileName()+"\n单击预览原图，滚轮切换图像");
+        thumbnail->setText("读取中…");timer->start(40);
+    });
+    QObject::connect(timer,&QTimer::timeout,thumbnail,[=]{
+        const auto path=thumbnail->property("currentFile").toString();
+        if(path.isEmpty()||decoder->isRunning())return;
+        decoder->setProperty("requestedFile",path);
+        decoder->setFuture(QtConcurrent::run(readThumbnail,path));
+    });
+    QObject::connect(decoder,&QFutureWatcher<QImage>::finished,thumbnail,[=]{
+        if(thumbnail->property("currentFile")!=decoder->property("requestedFile")){timer->start(0);return;}
+        const auto image=decoder->result();
+        if(image.isNull())thumbnail->setText("无法读取");
+        else thumbnail->setPixmap(QPixmap::fromImage(image).scaled(thumbnail->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation));
+    });
     QObject::connect(selectAll,&QToolButton::clicked,model,[model]{model->setAllEnabled(true);});
     QObject::connect(selectNone,&QToolButton::clicked,model,[model]{model->setAllEnabled(false);});
     QObject::connect(resetWeights,&QToolButton::clicked,model,[model]{model->resetWeights();});
@@ -205,6 +390,7 @@ QWidget* createDerotationFrames(AssetInput* input,ParameterControl* weights,Para
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(FrameWeights::Name,QHeaderView::Stretch);
     table->horizontalHeader()->setMinimumSectionSize(54);
+    table->setMinimumHeight(85);
     auto pending=std::make_shared<std::shared_ptr<std::atomic_bool>>();
     auto feedback=std::make_shared<bool>(false);
     auto reflect=[=]{
@@ -224,7 +410,8 @@ QWidget* createDerotationFrames(AssetInput* input,ParameterControl* weights,Para
     });
     auto load=[=](const QString& path){
         if(*pending)(*pending)->store(true);
-        model->setFrames({});table->hide();commands->hide();
+        timer->stop();thumbnail->setProperty("currentFile",{});thumbnail->clear();
+        model->setFrames({});table->hide();commands->hide();thumbnail->hide();plot->hide();current->hide();
         if(path.isEmpty()){panel->hide();return;}
         panel->show();hint->setText("正在读取图像时间…");hint->show();
         auto cancel=*pending=std::make_shared<std::atomic_bool>(false);
@@ -236,7 +423,8 @@ QWidget* createDerotationFrames(AssetInput* input,ParameterControl* weights,Para
                 hint->setText(result.error.isEmpty()?"请选择包含图像的目录或清单。":result.error);
                 return;
             }
-            model->setFrames(result.rows);reflect();table->show();commands->show();
+            model->setFrames(result.rows);reflect();table->show();commands->show();thumbnail->show();plot->show();
+            table->setCurrentIndex(model->index(0,FrameWeights::Name));current->show();refresh();
         });
         watcher->setFuture(QtConcurrent::run(readFrames,path,cancel));
     };

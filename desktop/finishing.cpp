@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "stack_alignment_view.h"
 #include "asset_input.h"
 #include "catalog_consolidation.h"
 #include "image_editor.h"
@@ -423,23 +424,23 @@ private:
 }
 
 QMdiSubWindow* Workspace::openLibraryTool(const Tool& tool,const QString& target){
-    auto* active=area->activeSubWindow();
+    auto* active=currentDesk()->activeSubWindow();
     auto source=target.isEmpty()?selectedAsset():target;
     if(target.isEmpty()&&active&&active->property("finishingWorkspace").toBool())
         source=active->findChild<AssetInput*>("input")->path();
-    if(isImageEditorTool(tool)&&!isSequence(source)){rememberRecent("recentTools",tool.id);return openFinishing(source,{},&tool);}
+    if(isImageEditorTool(tool)&&isImage(source)){rememberRecent("recentTools",tool.id);return openFinishing(source,{},&tool);}
     return openTool(tool,{},source);
 }
 
 QMdiSubWindow* Workspace::openFinishing(const QString& target,const QVariantMap& preset,const Tool* select){
     auto source=target.isEmpty()&&preset.isEmpty()?selectedAsset():target;
     if(target.isEmpty()&&preset.isEmpty()){
-        auto* active=area->activeSubWindow();
+        auto* active=currentDesk()->activeSubWindow();
         if(active&&active->property("finishingWorkspace").toBool())source=active->findChild<AssetInput*>("input")->path();
     }
     source=isImage(source)?QFileInfo(source).absoluteFilePath():QString();
     if(select||preset.isEmpty()||preset.value("reuseEditor").toBool()){
-        for(auto* other:area->subWindowList()){
+        for(auto* other:workspaceWindows()){
             if(!other->property("finishingWorkspace").toBool())continue;
             if(other->findChild<AssetInput*>("input")->path()==source){
                 if(preset.value("reuseEditor").toBool()){
@@ -449,7 +450,7 @@ QMdiSubWindow* Workspace::openFinishing(const QString& target,const QVariantMap&
                         if(auto* panel=dynamic_cast<RecipePanel*>(w))panel->select(*select,false,preset.value("stepParameters").toMap());
                 }
                 revealWindow(other);
-                area->setActiveSubWindow(other);
+                activateDocument(other);
                 return other;
             }
         }
@@ -524,7 +525,7 @@ QMdiSubWindow* Workspace::openFinishing(const QString& target,const QVariantMap&
     split->setSizes({700,410});
     split->setStretchFactor(0,2);
     split->setStretchFactor(1,1);
-    auto* window=openSubWindow(split,"图像精修",area->viewport()->size().boundedTo({1320,840}));
+    auto* window=openSubWindow(split,"图像精修",currentDesk()->viewport()->size().boundedTo({1320,840}));
     window->move(0,0);
     window->setObjectName("finishingWindow");
     window->setProperty("finishingWorkspace",true);
@@ -611,14 +612,14 @@ QMdiSubWindow* Workspace::openFinishing(const QString& target,const QVariantMap&
         if(!path.isEmpty()){
             input->setPath(path,true);
             openAsset(path);
-            area->setActiveSubWindow(window);
+            activateDocument(window);
         }
     });
     run->progress=[=,this](const QString& message){status->setText(message);note(message);};
     run->publish=[=,this](const JobTarget& target,const Tool& step,const QString& output,const QByteArray& bytes,bool copy){
-        addResult(step,output,bytes,target.window,target.path,copy);
+        addResult(step,output,bytes,target.destination(),target.path,copy);
         window->setProperty("exportPath",productPaths(step,output,bytes).value(0));
-        area->setActiveSubWindow(window);
+        activateDocument(window);
     };
     run->finished=[=](int,int failed,bool stopped){
         if(stopped)status->setText("已停止");
@@ -694,7 +695,6 @@ QMdiSubWindow* Workspace::openFinishing(const QString& target,const QVariantMap&
         auto* w=openTool(*findTool(tool),parameters,origin);
         w->findChild<AssetInput*>("input")->setPath(origin,true);
         const auto reference=image.dir().filePath("reference.tif");
-        if(QFileInfo::exists(reference))w->widget()->setProperty("savedApReference",reference);
         auto recipe=controls->settings();recipe["previousStack"]=path;recipe["view"]=view->viewportState();recipe["createCopy"]=true;w->widget()->setProperty("returnRecipe",recipe);
         if(recorded.isArray()){
             QVector<QRect> boxes;
@@ -703,7 +703,11 @@ QMdiSubWindow* Workspace::openFinishing(const QString& target,const QVariantMap&
                 const auto error=storeAlignmentPoints(file,&boxes);if(!error.isEmpty()){status->setText(error);return;}
             }
         }else if(parameters.value("aps").toString().isEmpty())note("旧叠加记录未保存 AP 坐标，将按该次设置重新估计。");
-        if(auto* b=w->findChild<QPushButton*>("previewAutomaticAp"))b->click();
+        if(auto* stages=w->findChild<QListWidget*>("stackWorkflowSteps")){
+            stages->setCurrentRow(2);
+            if(auto* ap=dynamic_cast<StackAlignmentView*>(w->findChild<QWidget*>("stackAlignmentView")))
+                ap->useStackReference(reference);
+        }else if(auto* b=w->findChild<QPushButton*>("previewAutomaticAp"))b->click();
     });
     connect(batch,&QAction::triggered,panel,[=,this]{
         auto data=controls->settings();data["images"]=QVariantList{QVariantMap{{"path",input->path()}}};openContainer(*findTool("image-container"),data,{});

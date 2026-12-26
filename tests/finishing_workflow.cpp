@@ -163,32 +163,29 @@ void checkImageFinishing(Workspace& host,const QDir& dir,const QString& source){
           "Channel detection discarded the saved monochrome export");
 }
 
-void checkStackToFinishing(Workspace& host){
-    auto* area=host.findChild<QMdiArea*>();
-    const auto windows=area->subWindowList(QMdiArea::CreationOrder);
-    for(auto it=windows.crbegin();it!=windows.crend();++it){
-        auto* window=*it;
-        if(!window->property("stackWorkspace").toBool())continue;
-        auto* handoff=control<QPushButton>(*window,"finishStackResult");
-        auto* result=control<QPushButton>(*window,"stackResultView");
-        const auto output=result->property("path").toString();
-        check(isImage(output)&&handoff->isVisibleTo(window)&&handoff->isEnabled(),
-              "Completed Bayer stack has no handoff to image finishing");
-        // Activate a different image so a lost handoff cannot pass via the global selection.
-        for(const auto& path:host.assets())if(isImage(path)&&path!=output){
-            host.openAsset(path);
-            break;
-        }
-        check(host.selectedAsset()!=output,"Handoff test requires a second stack result");
-        handoff->click();
-        auto* editor=control<QMdiSubWindow>(host,"finishingWindow");
-        check(control<AssetInput>(*editor,"input")->path()==output,"Finishing opened the wrong stack result");
-        auto* revisit=control<QAction>(*editor,"revisitAlignment");check(revisit->isEnabled(),"Missing stack source action");
-        revisit->trigger();auto* origin=area->activeSubWindow();
-        check(origin!=window&&origin->property("stackWorkspace").toBool()&&control<AssetInput>(*origin,"input")->path()==control<AssetInput>(*window,"input")->path(),
-              "AP revisit lost the original script and science sequence");
-        check(QFileInfo::exists(origin->widget()->property("savedApReference").toString()),"Missing original AP reference");
-        return;
+void checkStackToFinishing(Workspace& host,QMdiSubWindow* window){
+    auto* area=window->mdiArea();
+    check(window->property("stackWorkspace").toBool(),"Bayer stacking workspace is missing");
+    auto* handoff=control<QPushButton>(*window,"finishStackResult");
+    auto* result=control<QPushButton>(*window,"stackResultView");
+    const auto output=result->property("path").toString();
+    check(isImage(output)&&handoff->isVisibleTo(window)&&handoff->isEnabled(),
+          "Completed Bayer stack has no handoff to image finishing");
+    // Activate a different image so a lost handoff cannot pass via the global selection.
+    for(const auto& path:host.assets())if(isImage(path)&&path!=output){
+        host.openAsset(path);
+        break;
     }
-    throw std::runtime_error("Bayer stacking workspace is missing");
+    check(host.selectedAsset()!=output,"Handoff test requires a second stack result");
+    handoff->click();
+    auto* editor=control<QMdiSubWindow>(host,"finishingWindow");
+    check(control<AssetInput>(*editor,"input")->path()==output,"Finishing opened the wrong stack result");
+    auto* revisit=control<QAction>(*editor,"revisitAlignment");check(revisit->isEnabled(),"Missing stack source action");
+    revisit->trigger();auto* origin=area->activeSubWindow();
+    check(origin!=window&&origin->property("stackWorkspace").toBool()&&control<AssetInput>(*origin,"input")->path()==control<AssetInput>(*window,"input")->path(),
+          "AP revisit lost the original script and science sequence");
+    auto* ap=control<QWidget>(*origin,"stackAlignmentView");
+    const auto reference=QFileInfo(output).dir().filePath("reference.tif");
+    check(QTest::qWaitFor([&]{return ap->property("loaded").toBool();},10000)&&
+          QFileInfo(ap->property("apReference").toString())==QFileInfo(reference),"Missing original AP reference");
 }

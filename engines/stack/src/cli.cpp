@@ -1,6 +1,7 @@
 #include "core.h"
 #include "work_progress.h"
 #include "sequence.h"
+#include "frame_time_lookup.h"
 #include "session.h"
 #include "workflow.h"
 #include "media.h"
@@ -27,7 +28,7 @@ static void help(){std::cout<<"SunMoonStack "<<version<<R"( - C++20 astronomical
 Usage:
   sms_cli inspect <input.ser>
   sms_cli describe-stack <input> [stack options]
-  sms_cli locate-time <input.ser> <ISO-8601 UTC> [nearest|before|after]
+  sms_cli locate-time <SER|FITS directory|.smslist> <ISO-8601 UTC> [nearest|before|after]
   sms_cli analyze <input.ser> --output <new-folder> [options]
   sms_cli stack <input.ser> --output <new-folder> [options]
   sms_cli batch <root-folder> --output <new-folder> [options]
@@ -92,34 +93,16 @@ All frame indexes are zero-based. Outputs never replace existing files.
 Speckle is an experimental tiled Knox-Thompson estimator without calibrated STF.
 )";}
 static int locateTime(const fs::path& path,const std::string& utc,const std::string& mode){
-    const auto target=parseUtc(utc);
-    if(!validUtcTicks(target))throw std::runtime_error("请输入有效的 UTC，例如 2026-12-01T22:15:06.1234567Z");
-    if(mode!="nearest"&&mode!="before"&&mode!="after")throw std::runtime_error("未知的 UTC 查找方式");
-    if(!hasExtension(path,".ser"))throw std::runtime_error("按 UTC 查找需要原始 SER 录像");
-    SerReader reader(path);
-    if(!reader.info.hasTimestamps)throw std::runtime_error("原录像没有逐帧 UTC");
-    uint64_t bestDistance=UINT64_MAX,bestTime=0,first=UINT64_MAX,last=0,matches=0,valid=0;
-    uint32_t found=0;
-    // Visit only the timestamp trailer. Clock reversals and duplicated stamps occur in actual captures.
-    for(uint64_t n=0;n<reader.info.frames;++n){
-        const auto time=reader.timestamp(uint32_t(n));if(!validUtcTicks(time))continue;
-        ++valid;first=std::min(first,time);last=std::max(last,time);
-        if((mode=="before"&&time>target)||(mode=="after"&&time<target))continue;
-        const auto distance=time>=target?time-target:target-time;
-        if(distance<bestDistance){bestDistance=distance;found=uint32_t(n);bestTime=time;matches=1;}
-        else if(distance==bestDistance)++matches;
-    }
-    if(!valid)throw std::runtime_error("原录像没有有效的逐帧 UTC");
-    if(matches==0)throw std::runtime_error(("所选方向没有匹配帧，录像时间范围为 "+utcString(first)+" 至 "+utcString(last)).c_str());
-    std::cout<<"{\"frame_zero_based\":"<<found<<",\"utc\":\""<<utcString(bestTime)<<"\",\"delta_ticks\":"<<(int64_t(bestTime)-int64_t(target))
-        <<",\"equally_close\":"<<matches<<",\"valid\":"<<valid<<",\"frames\":"<<reader.info.frames<<",\"outside_range\":"<<(target<first||target>last?"true":"false")<<"}\n";
+    const auto match=FrameTimeLookup(path).find(utc,mode);
+    std::cout<<"{\"frame_zero_based\":"<<match.frame<<",\"utc\":\""<<utcString(match.ticks)<<"\",\"delta_ticks\":"<<match.delta
+        <<",\"equally_close\":"<<match.ties<<",\"valid\":"<<match.valid<<",\"frames\":"<<match.frames<<",\"outside_range\":"<<(match.outside?"true":"false")<<"}\n";
     return 0;
 }
 static int run(int argc,wchar_t** argv){
     try{
         if(argc<3){help();return argc==2?0:2;}std::string command=utf8(argv[1]);fs::path source=argv[2];Options o;
         if(command=="locate-time"){
-            if(argc<4||argc>5)throw std::runtime_error("Use: sms_cli locate-time input.ser UTC [nearest|before|after]");
+            if(argc<4||argc>5)throw std::runtime_error("Use: sms_cli locate-time input UTC [nearest|before|after]");
             return locateTime(source,utf8(argv[3]),argc==5?utf8(argv[4]):"nearest");
         }
         std::unique_ptr<SerReader> opened;

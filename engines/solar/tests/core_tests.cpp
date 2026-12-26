@@ -1,5 +1,11 @@
 #include "solar.hpp"
 #include <QCoreApplication>
+#include "registration.hpp"
+#include "temporal_flat.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <bit>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -26,17 +32,324 @@ int main(int argc,char** argv){
     int passed=0,failed=0;
     auto test=[&](const char* name,auto body){try{body();++passed;std::cout<<"PASS "<<name<<'\n';}catch(const std::exception& e){++failed;std::cout<<"FAIL "<<name<<": "<<e.what()<<'\n';}};
     Image ref=synthetic();
+    test("multi-format export selection is order independent and resets extras",[&]{
+        ExportOptions out;
+        require(out.selectFormats("png,gif,mp4")==ExportFormat::Mp4&&out.png&&out.gif&&!out.tiff,"missing MP4 companions");
+        require(out.selectFormats("tiff,gif,png")==ExportFormat::Gif&&out.png&&out.tiff&&!out.gif,"incorrect GIF companions");
+        require(out.selectFormats("png")==ExportFormat::Png&&!out.png&&!out.tiff&&!out.gif,"leaked extra formats");
+        for(auto invalid:{"","gif,","png,bad","fits,gif"}){
+            bool rejected=false;
+            try{out.selectFormats(invalid);}catch(const std::runtime_error&){rejected=true;}
+            require(rejected,"accepted malformed export selection");
+        }
+    });
     test("disk centre and radius",[&]{auto d=detectDisk(ref);std::cout<<"disk "<<d.x<<' '<<d.y<<' '<<d.r<<'\n';require(d.valid&&std::abs(d.x-205)<3&&std::abs(d.y-170)<3&&std::abs(d.r-130)<4,"disk fit inaccurate");});
     test("local closeup is not a full disk",[&]{Image full(240,200);for(int y=0;y<full.h;++y)for(int x=0;x<full.w;++x)full.at(x,y)=float(.4+.05*std::sin(x*.07)*std::cos(y*.1));require(!detectDisk(full).valid,"closeup misidentified as disk");});
     test("disk translation and scale",[&]{Transform motion;motion.a=motion.d=.94;motion.tx=17;motion.ty=-11;Image source=warp(ref,ref.w,ref.h,motion);auto t=diskTransform(source,ref,detectDisk(source),detectDisk(ref));require(mae(ref,warp(source,ref.w,ref.h,t))<.015,"alignment error");});
     test("FFT subpixel translation",[&]{Transform motion;motion.tx=5.25;motion.ty=-3.5;auto source=warp(ref,ref.w,ref.h,motion);auto s=phaseShift(ref,source);std::cout<<"phase "<<s.x<<' '<<s.y<<' '<<s.confidence<<'\n';require(std::abs(s.x-5.25)<.8&&std::abs(s.y+3.5)<.8&&s.confidence>.15,"phase shift inaccurate");});
     test("temporal filter retains smooth motion",[&]{std::vector<double> p(81);for(size_t i=0;i<p.size();++i)p[i]=i*.08+(i%2?1.5:-1.5);auto c=jitterCorrections(p,40,15);double before=0,after=0;for(size_t i=10;i+10<p.size();++i){before+=std::abs(p[i+1]-2*p[i]+p[i-1]);after+=std::abs(p[i+1]+c[i+1]-2*(p[i]+c[i])+p[i-1]+c[i-1]);}require(after<before*.25&&std::abs(c[40])<1e-8,"jitter filter failed");require(std::abs((p[65]+c[65]-p[15]-c[15])-4)<.4,"smooth drift lost");});
+    test("transit silhouettes, limb overlap and prominence do not move the disk",[&]{
+        Image base(912,864);
+        for(int y=0;y<base.h;++y)for(int x=0;x<base.w;++x){
+            const double r=std::hypot(x-454.3,y-434.7);
+            if(r<380)base.at(x,y)=float(.51-.16*r/380);
+        }
+        const auto anchor=detectDisk(blur(base,1.6));
+        require(anchor.valid&&std::hypot(anchor.x-454.3,anchor.y-434.7)<.3,"subpixel limb");
+        for(int cx:{90,135,340,563,805,830}){
+            auto transit=base;
+            for(int y=0;y<base.h;++y)for(int x=0;x<base.w;++x){
+                if(std::hypot(x-454,y-57)<27)transit.at(x,y)=.37f;
+                if(std::hypot(x-cx,(y-389)*2)<90||std::hypot(x-650,y-510)<35)transit.at(x,y)=0;
+            }
+            const auto disk=detectDisk(blur(transit,1.6));
+            require(disk.valid&&std::hypot(disk.x-anchor.x,disk.y-anchor.y)<.3&&std::abs(disk.r-anchor.r)<.3,"transit moved disk");
+        }
+    });
+    test("meridian flip retains a reliable anchor across blank exposures",[&]{
+        const Disk disk{205,170,130,true};
+        MeridianTracker tracker;
+        require(!tracker.observe(ref,disk).transition,"first frame switched");
+        auto dark=ref;for(float& v:dark.p)v*=.35f;
+        require(!tracker.observe(dark,disk).transition,"brightness change mistaken for a flip");
+        auto reversed=ref;std::reverse(reversed.p.begin(),reversed.p.end());
+        require(!tracker.observe(Image(420,360),disk).transition,"cloud caused a flip");
+        auto match=tracker.observe(reversed,{214,189,130,true});
+        require(match.transition&&match.rotated&&match.opposite>.95,"missed flip after cloud");
+        require(tracker.observe(ref,{}).rotated,"missing disk reset orientation");
+        require(!tracker.observe(ref,disk).rotated,"return flip missed");
+        MeridianTracker uniform;
+        Image quiet(420,360);for(auto& v:quiet.p)v=.5f;
+        uniform.observe(quiet,disk);
+        require(!uniform.observe(quiet,disk).transition,"uniform disk falsely switched");
+    });
+    test("meridian fine roll rejects drift, re-anchors and survives a second flip",[&]{
+        Image solarDisk(740,720);
+        const Disk disk{365,350,310,true};
+        std::mt19937 rng(414);
+        for(int y=0;y<solarDisk.h;++y)for(int x=0;x<solarDisk.w;++x)
+            if(std::hypot(x-disk.x,y-disk.y)<disk.r)solarDisk.at(x,y)=.25f+.6f*float(rng()%1000)/1000;
+        solarDisk=blur(solarDisk,1.9);
+        auto rotate=[&](double degrees){return warp(solarDisk,740,720,northTransform(disk,-degrees,false));};
+        auto flipped=rotate(180.83);
+        auto drifted=warp(flipped,740,720,{1,0,0,1,4.,-2.5});
+        for(auto& v:drifted.p)v*=.65f;
+        auto roll=meridianRoll(solarDisk,disk,drifted,disk);
+        require(roll.pairs>=10&&std::abs(roll.degrees+.83)<.05,"translation or brightness biased roll");
+        auto other=meridianRoll(solarDisk,disk,rotate(179.31),disk);
+        require(other.pairs>=10&&std::abs(other.degrees-.69)<.05,"wrong sign of additional correction");
+        require(!meridianRoll(solarDisk,disk,Image(740,720),disk).pairs,"blank frame gave a roll");
+        auto dir=root/L"meridian-fine";fs::create_directory(dir);
+        writeGray16(dir/L"1.tif",solarDisk);writeGray16(dir/L"2.tif",flipped);
+        writeGray16(dir/L"3.tif",flipped);writeGray16(dir/L"4.tif",solarDisk);
+        auto seq=loadSequence(dir);
+        Settings cfg;cfg.mode=AlignMode::Hybrid;cfg.meridianFlip=true;cfg.linear=true;
+        for(size_t index:{0u,2u}){
+            seq.reference=index;analyze(seq,cfg);
+            require(seq.frames[1].meridianPairs>=10&&seq.frames[3].meridianPairs>=10,"missed roll evidence");
+            for(size_t j=0;j<seq.frames.size();++j){
+                auto& f=seq.frames[j];
+                const double expected=(index==2?.83:0.)-(j==1||j==2?.83:0.);
+                require(std::abs(f.meridianExtra-expected)<.05,"inconsistent segment rotation");
+                const auto aligned=warp(readFrame(seq,j),seq.w,seq.h,f.transform);
+                require(mae(aligned,index==2?flipped:solarDisk)<.005,"residual angle after re-anchoring");
+            }
+        }
+    });
+    test("meridian correction composes once with limb registration and re-anchors",[&]{
+        auto dir=root/L"meridian";fs::create_directory(dir);
+        auto turned=ref;std::reverse(turned.p.begin(),turned.p.end());
+        for(int j=0;j<6;++j)writeGray16(dir/(std::to_wstring(j)+L".tif"),j>=2&&j<=4?turned:ref);
+        auto seq=loadSequence(dir);
+        Settings cfg;cfg.meridianFlip=true;cfg.linear=true;cfg.flat.strength=1;
+        for(auto mode:{AlignMode::Disk,AlignMode::Hybrid}){
+            cfg.mode=mode;
+            for(size_t index:{0u,3u}){
+                seq.reference=index;
+                analyze(seq,cfg);
+                for(size_t j=0;j<seq.frames.size();++j){
+                    auto& f=seq.frames[j];
+                    require(f.halfTurn==((j>=2&&j<=4)!=(index==3)),"wrong orientation relative to reference");
+                    require(f.meridianTransition==(j==2||j==5),"spurious meridian boundary");
+                    auto aligned=warp(readFrame(seq,j),seq.w,seq.h,f.transform);
+                    require(mae(aligned,index==3?turned:ref)<.002,"unstable flipped geometry");
+                }
+            }
+        }
+        for(double strength:{0.,1.}){
+            cfg.flat.strength=strength;
+            auto path=dir/L"meridian.sunproj";saveProject(path,seq,cfg);
+            Sequence loaded;Settings restored;loadProject(path,loaded,restored);
+            require(restored.meridianFlip&&restored.flat.strength==strength,"meridian setting not restored");
+        }
+        auto oldSignature=analysisSignature(seq,cfg);
+        cfg.meridianFlip=false;
+        require(analysisSignature(seq,cfg)!=oldSignature,"stale flip decision");
+        analyze(seq,cfg);
+        for(auto& f:seq.frames)require(!f.halfTurn&&!f.meridianTransition&&f.transform.a>0,"disabled correction still active");
+    });
+    test("adjacent texture rejects occlusions and preserves drift and arbitrary anchor",[&]{
+        std::mt19937 rng(13);Image texture(320,320);
+        for(auto& v:texture.p)v=float(rng()%1000)/1000;
+        texture=blur(texture,1.35);
+        constexpr int count=31,anchor=14;
+        AdjacentDiskTracker tracker(145);
+        for(int i=0;i<count;++i){
+            Transform t;t.tx=.15*(i-anchor)+(i%2?.22:0.);
+            auto frame=warp(texture,320,320,t);
+            if(i==16)for(int y=62;y<132;++y)for(int x=56;x<129;++x)frame.at(x,y)=0;
+            tracker.observe(i,frame,{160,160,145,true});
+        }
+        auto offsets=tracker.corrections(count,anchor,15);
+        require(offsets[anchor].x==0&&offsets[anchor].y==0,"anchor moved");
+        double error=0;
+        for(int i=2;i<count-2;++i)error+=std::abs(offsets[i].x+(i%2?.22:0.))+std::abs(offsets[i].y);
+        require(error/(count-4)<.065,"neighbor correction failed or lost linear drift");
+        require(std::abs(offsets.front().x-offsets.back().x)<.2,"endpoint drift");
+        AdjacentDiskTracker blank(145);
+        for(int i=0;i<5;++i)blank.observe(i,Image(320,320),{160,160,145,true});
+        for(auto d:blank.corrections(5,0,21))require(!d.x&&!d.y,"empty texture shifted disk");
+        Transform move;move.tx=8.45;move.ty=-5.25;
+        auto shift=textureShift(texture,warp(texture,320,320,move));
+        require(shift.confidence>.45&&std::hypot(shift.x-move.tx,shift.y-move.ty)<.25,"texture subpixel shift");
+    });
+    test("local temporal flat removes transparency without averaging a transient",[&]{
+        Image quiet(160,160);Disk disk{80,80,72,true};
+        for(int y=0;y<160;++y)for(int x=0;x<160;++x)if(std::hypot(x-80,y-80)<72)quiet.at(x,y)=.48f;
+        Image cloudy=quiet;
+        for(int y=0;y<160;++y)for(int x=0;x<160;++x)cloudy.at(x,y)*=float(.8+.18*std::sin((x-80)*.031));
+        for(int y=74;y<=78;++y)for(int x=48;x<=52;++x)cloudy.at(x,y)*=1.65f;
+        Settings s;s.flat.strength=1;s.flat.scale=.13;s.linear=true;
+        auto field=estimateFlat(cloudy,{&quiet,&quiet,&quiet,&cloudy},nullptr,disk,s.flat);
+        require(!field.review&&field.peak<=s.flat.limit&&field.neighbors==4,"unreliable flat");
+        auto narrowRange=s.flat;
+        narrowRange.limit=field.peak-.00001;
+        auto saturated=estimateFlat(cloudy,{&quiet,&quiet,&quiet,&cloudy},nullptr,disk,narrowRange);
+        require(saturated.review&&saturated.limited>0&&std::string(saturated.issue)=="limit"&&
+                std::abs(saturated.peak-narrowRange.limit)<1e-6,"small saturated patch not flagged");
+        cloudy.rgb.resize(3*cloudy.p.size());
+        for(size_t i=0;i<cloudy.p.size();++i)for(int c=0;c<3;++c)cloudy.rgb[3*i+c]=cloudy.p[i]*(1+c*.1f);
+        auto out=processLinear(cloudy,quiet,{},s,{},1,&field.gain);
+        double before=0,after=0;
+        for(int x=30;x<=130;++x){
+            before+=std::abs(cloudy.at(x,90)-.384);
+            after+=std::abs(out.at(x,90)-.384);
+        }
+        double ratio=out.at(50,76)/out.at(50,82);
+        std::cout<<"flat residual "<<before/101<<" -> "<<after/101<<" event ratio "<<ratio<<std::endl;
+        require(after<before*.5&&std::abs(ratio/1.65-1)<.05,"local variation or event peak");
+        require(out.at(0,0)==0&&out.at(8,80)==cloudy.at(8,80)&&std::abs(out.rgb[(76*160+50)*3+2]/out.at(50,76)-1.2)<1e-5,"limb or color changed");
+        auto custom=s.flat;custom.meter={.48,.44,.1,.1};custom.protect={.25,.42,.1,.1};
+        auto limited=estimateFlat(cloudy,{&quiet,&quiet,&quiet},nullptr,disk,custom);
+        require(limited.meterSamples>100&&limited.gain.at(50,76)==1,"protected event or quiet region");
+        custom.meter={.01,.01,.03,.03};
+        require(estimateFlat(cloudy,{&quiet,&quiet},nullptr,disk,custom).review,"meter off disk");
+        auto missing=estimateFlat(cloudy,{&quiet},nullptr,disk,s.flat);
+        require(missing.gain.empty()&&missing.review,"single neighbor accepted");
+        auto persistent=estimateFlat(cloudy,{&cloudy,&cloudy},nullptr,disk,s.flat);
+        require(persistent.peak<1.0001,"unstable at steady state");
+        s.flat.anchor=1;
+        auto anchored=estimateFlat(cloudy,{&cloudy,&cloudy},&quiet,disk,s.flat);
+        require(anchored.peak>1.1,"anchor failed to correct persistent gradient");
+        Image black(160,160);
+        require(estimateFlat(black,{&quiet,&quiet},nullptr,disk,s.flat).gain.empty(),"black frame amplified");
+    });
+    if(const auto file=qEnvironmentVariable("PP_SOLAR_INJECTION").toStdWString();!file.empty())test("measured solar proxy cloud and event injection",[&]{
+        auto original=thumbnail(readImage(file),192);
+        auto disk=detectDisk(original);require(disk.valid,"real solar disk");
+        Image cloudy=original;
+        for(int y=0;y<original.h;++y)for(int x=0;x<original.w;++x){
+            double k=.78-.15*std::sin((x-disk.x)*2/disk.r);
+            if(std::hypot(x-disk.x-.25*disk.r,y-disk.y)<4)k*=1.55;
+            cloudy.at(x,y)*=float(k);
+        }
+        Settings s;s.flat.strength=.8;s.flat.radius=3;s.linear=true;
+        auto field=estimateFlat(cloudy,{&original,&original,&original,&original},nullptr,disk,s.flat);
+        auto out=processLinear(cloudy,original,profile(original),s,{},1,&field.gain);
+        double after=0,before=0,count=0,event=0,samples=0;
+        for(int y=0;y<original.h;++y)for(int x=0;x<original.w;++x){
+            if(std::hypot(x-disk.x,y-disk.y)>.7*disk.r||original.at(x,y)<.02)continue;
+            const double ratio=out.at(x,y)/original.at(x,y)/.78;
+            if(std::hypot(x-disk.x-.25*disk.r,y-disk.y)<4){event+=ratio;++samples;continue;}
+            before+=std::abs(cloudy.at(x,y)/original.at(x,y)/.78-1);after+=std::abs(ratio-1);++count;
+        }
+        std::cout<<"injected real proxy error "<<before/count<<" -> "<<after/count<<" peak "<<event/samples<<" vs 1.55"<<std::endl;
+        require(after<before*.5&&std::abs(event/samples/1.55-1)<.05,"real injection exceeded tolerance");
+    });
     test("cloud gradient reduction",[&]{Image cloudy=ref;for(int y=0;y<ref.h;++y)for(int x=0;x<ref.w;++x)cloudy.at(x,y)*=float(.58+.42*x/(ref.w-1));auto corrected=correctCloud(cloudy,ref,profile(ref),1,.16);auto spread=[&](const Image& in){Image low=blur(in,18),base=blur(ref,18);double sum=0,sq=0,n=0;for(int y=0;y<ref.h;++y)for(int x=0;x<ref.w;++x)if(std::hypot(x-205,y-170)<85){double v=std::log(std::max(low.at(x,y),1e-6f)/std::max(base.at(x,y),1e-6f));sum+=v;sq+=v*v;++n;}return std::sqrt(sq/n-sum*sum/(n*n));};double before=spread(cloudy),after=spread(corrected);std::cout<<"cloud "<<before<<" -> "<<after<<'\n';require(after<before*.55,"cloud gradient not reduced");});
     test("16-bit TIFF unicode roundtrip",[&]{fs::path path=root/L"精度 测试.tif";writeGray16(path,ref);auto read=readImage(path);require(read.w==ref.w&&read.h==ref.h&&mae(read,ref)<1./65535,"16-bit precision lost");});
     test("48-bit TIFF and PNG roundtrip",[&]{Settings s;s.palette=Palette::Mono;s.sharpen=0;s.match=0;auto rgb=process(ref,ref,profile(ref),s,{},1);writeRGB(root/L"彩色16.tif",rgb,true);writeRGB(root/L"preview.png",rgb,false);auto read=readImage(root/L"彩色16.tif");require(read.w==ref.w&&std::abs(read.p[50000]-rgb.p[150000]/65535.)<2./65535,"RGB16 precision lost");require(readImage(root/L"preview.png").w==ref.w,"PNG read failed");});
     test("gain matching retains black sky",[&]{Image dark=ref;for(float& p:dark.p)p*=.6f;Settings s;s.sharpen=0;s.palette=Palette::Mono;s.match=1;auto p=profile(ref);auto output=process(dark,ref,p,s,{},p.mid/profile(dark).mid),base=process(ref,ref,p,s,{},1);double diff=0;for(size_t i=0;i<output.p.size();++i)diff+=std::abs(int(output.p[i])-int(base.p[i]));require(diff/output.p.size()<2,"brightness matching inconsistent");require(output.p[0]==0,"black background raised");});
     fs::path source=root/L"source";fs::create_directory(source);writeGray16(source/L"frame_10.tif",ref);writeGray16(source/L"frame_2.tif",ref);writeGray16(source/L"frame_1.tif",ref);
     test("natural file order",[&]{auto s=loadSequence(source);require(s.frames[1].path.filename()==L"frame_2.tif","natural sorting failed");});
+    test("stored photometry sample matches re-decoding a mono TIFF",[&]{
+        auto s=loadSequence(source);Settings cfg;
+        cfg.mode=AlignMode::Disk;cfg.linear=true;cfg.flat.strength=.8;
+        analyze(s,cfg);
+        for(size_t i=0;i<s.frames.size();++i)s.frames[i].flatSample=sampleFlatSource(readFrame(s,i));
+        auto uncached=s;
+        for(auto& frame:uncached.frames)frame.flatSample.reset();
+        const std::vector<size_t> indices{0,1,2};
+        TemporalFlat reused(s,cfg,indices),direct(uncached,cfg,indices);
+        for(size_t i:indices){
+            const auto a=reused.estimate(i),b=direct.estimate(i);
+            require(!a.gain.empty()&&a.gain.p==b.gain.p&&a.coverage==b.coverage&&a.rms==b.rms,
+                    "sample reuse changed temporal gain");
+        }
+    });
+    test("read ahead keeps decode errors on their original frame",[&]{
+        const auto folder=root/L"read-ahead";fs::create_directory(folder);
+        for(int i=0;i<9;++i){
+            auto path=folder/(std::to_wstring(i)+L".tif");
+            if(i==3)std::ofstream(path,std::ios::binary)<<"invalid";
+            else writeGray16(path,ref);
+        }
+        auto seq=loadSequence(folder);seq.reference=6;
+        screenSequence(seq,root/L"read-ahead-keep",0,false);
+        for(size_t i=0;i<seq.frames.size();++i)require(seq.frames[i].readable==(i!=3),"screening shifted a frame");
+        Settings cfg;cfg.mode=AlignMode::Disk;analyze(seq,cfg);
+        for(size_t i=0;i<seq.frames.size();++i)require(seq.frames[i].readable==(i!=3),"alignment shifted a frame");
+    });
+    test("brightness screening is two-sided, stable and optional",[&]{
+        std::vector<double> levels{1.,.95,.90,.85,.80,.5,.49,.48,.47,.46,.45};
+        for(size_t i=0;i<levels.size();++i)
+            require(brightnessJumpPercent(levels,i)==0,"monotonic fade or exposure step rejected");
+        levels={1,1,-1,.6,-1,1,1};
+        require(std::abs(brightnessJumpPercent(levels,3)+40)<1.e-8,"invalid neighbor affected the baseline");
+        levels[0]=-1;
+        require(brightnessJumpPercent(levels,3)==0,"not enough evidence on one side");
+        const auto folder=root/L"transient-light";fs::create_directory(folder);
+        for(int i=0;i<19;++i){
+            auto im=ref;
+            const float light=i>=5&&i<=7?.78f:i==13?1.24f:1.f;
+            for(auto& v:im.p)v*=light;
+            if(i==10)for(int y=150;y<162;++y)for(int x=208;x<220;++x)im.at(x,y)=.95f;
+            writeGray16(folder/(std::to_wstring(100+i)+L".tif"),im);
+        }
+        auto seq=loadSequence(folder);seq.reference=6;
+        const auto list=screenSequence(seq,root/L"transient-screen",0,true,{},true,12);
+        for(int i=0;i<19;++i)
+            require(seq.frames[i].enabled==((i<5||i>7)&&i!=13),"wrong transient or flare rejection");
+        require(seq.frames[5].metrics.reason.find("brightness dip")!=std::string::npos&&
+                seq.frames[13].metrics.reason.find("brightness spike")!=std::string::npos,"no rejection reason");
+        const auto kept=loadSequence(list);
+        require(kept.frames.size()==15&&kept.frames[kept.reference].recordingIndex==4&&
+                kept.frames[5].recordingIndex==8,"reference selection or source indices lost");
+        auto original=loadSequence(folder);
+        require(loadSequence(screenSequence(original,root/L"off",0,true)).frames.size()==19,"old preset changed");
+        require(loadSequence(screenSequence(original,root/L"manual",100,true,{},false,12)).frames.size()==19,
+                "manual selection overridden");
+        Settings cfg;cfg.flat.strength=1;cfg.flat.recoverDisk=true;cfg.linear=true;
+        saveProject(root/L"flat-recovery.sunproj",original,cfg);
+        Sequence restored;Settings settings;
+        loadProject(root/L"flat-recovery.sunproj",restored,settings);
+        require(settings.flat.recoverDisk&&settings.flat.strength==1,"lost flat recovery setting");
+    });
+    test("full disk flat remeters a cloud dip without replacing local events",[&]{
+        auto cloudy=ref;
+        for(auto& v:cloudy.p)v*=.8f;
+        for(int y=120;y<125;++y)for(int x=188;x<194;++x)cloudy.at(x,y)=.72f;
+        Settings cfg;cfg.linear=true;cfg.match=1;cfg.flat.strength=1;cfg.flat.recoverDisk=true;
+        const auto p=profile(ref);
+        auto field=estimateFlat(cloudy,{&ref,&ref,&ref},nullptr,p.disk,cfg.flat);
+        require(!field.gain.empty(),"cannot estimate recovery field");
+        double gain=0;
+        auto out=processLinear(cloudy,ref,p,cfg,{},1.20,&field.gain,&gain);
+        require(std::abs(gain-1.25)<.003&&mae(out,ref)<.002&&out.at(190,122)>.86f,"residual dip or lost event");
+        cfg.match=0;
+        processLinear(cloudy,ref,p,cfg,{},1.20,&field.gain,&gain);
+        require(gain==1,"matching disabled but remeter changed exposure");
+        cfg.match=1;cfg.flat.recoverDisk=false;
+        processLinear(cloudy,ref,p,cfg,{},1.20,&field.gain,&gain);
+        require(std::abs(gain-1.2)<1.e-5,"old flat setting no longer respected");
+    });
+    test("local cloud rejection preserves exposure changes, small spots and bright events",[&]{
+        std::vector<Frame> f(11);
+        auto baseline=measure(ref);
+        for(auto& frame:f)frame.metrics=baseline;
+        auto change=[&](auto fn){
+            Image modified=ref;
+            for(int y=0;y<ref.h;++y)for(int x=0;x<ref.w;++x)fn(x,y,modified.at(x,y));
+            f[5].metrics.tiles=diskTiles(modified,baseline.disk);
+            scoreQuality(f);
+        };
+        change([](int,int,float& v){v*=.58f;});
+        require(f[5].metrics.score>=60,"uniform exposure mistaken for cloud");
+        change([](int x,int y,float& v){if(x>237)v*=1.5f;if(std::hypot(x-158,y-152)<7)v*=.1f;});
+        require(f[5].metrics.score>=60,"small spot or bright region mistaken for cloud");
+        change([](int x,int,float& v){if(x>255)v*=.55f;});
+        require(f[5].metrics.score<55&&f[5].metrics.reason.find("local shadow")!=std::string::npos,"dark band survived screening");
+        require(f[4].metrics.score>=60&&f[6].metrics.score>=60,"shadow contaminated neighboring scores");
+        ShadowCells cells;
+        const DiskTiles* nearby[]={&f[4].metrics.tiles,&f[6].metrics.tiles};
+        auto dark=localizedShadow(f[5].metrics.tiles,nearby,&cells);
+        require(dark>=shadowThreshold&&cells.count()>=3&&!cells[40],"cloud marker on wrong tiles");
+        require(localizedShadow(f[4].metrics.tiles,nearby,&cells)==0&&cells.none(),"stale tile markers");
+        auto offcenter=baseline.disk;
+        offcenter.x=offcenter.r*.68;
+        auto cropped=diskTiles(ref,offcenter);
+        require(!cropped[36],"out-of-bounds tile was flagged as dark");
+    });
     test("quality structural hard rejection",[&]{std::vector<Frame> f(9);for(auto& frame:f){frame.metrics=measure(ref);frame.metrics.sharpness=.1;frame.metrics.seam=2;}f.back().metrics.w=700;f.back().metrics.h=600;f.back().metrics.seam=9;scoreQuality(f);require(f.back().metrics.score<35,"bad structure escaped hard cap");});
     test("project identity and frame selection",[&]{auto s=loadSequence(source);Settings settings;settings.mode=AlignMode::Disk;s.frames[1].enabled=false;saveProject(root/L"项目.sunproj",s,settings);Sequence restored;Settings restoredSettings;loadProject(root/L"项目.sunproj",restored,restoredSettings);require(restored.frames.size()==3&&!restored.frames[1].enabled&&!restored.analyzed,"project state mismatch");std::ofstream altered(source/L"frame_2.tif",std::ios::app);altered<<'x';altered.close();bool refused=false;try{loadProject(root/L"项目.sunproj",restored,restoredSettings);}catch(...){refused=true;}require(refused,"changed source accepted");writeGray16(source/L"frame_2.tif",ref);});
     test("safe export, disabled frames, stale analysis",[&]{auto s=loadSequence(source);Settings settings;settings.mode=AlignMode::Disk;s.frames[1].enabled=false;analyze(s,settings);bool refused=false;try{exportSequence(s,settings,source,true);}catch(...){refused=true;}require(refused,"source output allowed");auto output=exportSequence(s,settings,root/L"out",true);int count=0;for(auto& e:fs::directory_iterator(output))if(e.path().extension()==L".tif")++count;require(count==2,"disabled frame exported");std::ifstream manifest(output/L"manifest.json");std::string text((std::istreambuf_iterator<char>(manifest)),{});require(text.find("\"complete\": true")!=std::string::npos,"export not marked complete");s.frames[1].enabled=true;refused=false;try{exportSequence(s,settings,root/L"out",true);}catch(...){refused=true;}require(refused,"stale transform exported");});
@@ -46,12 +359,48 @@ int main(int argc,char** argv){
     test("reference gain stays one after temporal smoothing",[&]{Image dark=ref;for(auto& v:dark.p)v*=.6f;writeGray16(source/L"frame_2.tif",dark);auto s=loadSequence(source);Settings settings;settings.mode=AlignMode::Disk;analyze(s,settings);require(std::abs(s.frames[s.reference].gain-1)<1e-7,"reference brightness drifted");writeGray16(source/L"frame_2.tif",ref);});
     test("cancelled export keeps an incomplete manifest",[&]{auto s=loadSequence(source);Settings settings;settings.mode=AlignMode::Disk;analyze(s,settings);std::atomic_bool cancel=false;bool stopped=false;try{exportSequence(s,settings,root/L"cancel_out",false,0,[&](size_t,size_t,const std::wstring&){cancel=true;},&cancel);}catch(const Cancelled&){stopped=true;}require(stopped,"export cancellation ignored");auto run=fs::directory_iterator(root/L"cancel_out")->path();std::ifstream file(run/L"manifest.json");std::string text((std::istreambuf_iterator<char>(file)),{});require(text.find("\"complete\": false")!=std::string::npos&&text.find("\"written_frames\": 1")!=std::string::npos,"partial output mislabeled");});
     test("FITS unsigned 16-bit scale and row direction",[&]{fs::path path=root/L"测试.fits";std::ofstream f(path,std::ios::binary);auto card=[&](std::string v){v.resize(80,' ');f<<v;};card("SIMPLE  =                    T");card("BITPIX  =                   16");card("NAXIS   =                    2");card("NAXIS1  =                    2");card("NAXIS2  =                    2");card("BZERO   =                32768");card("BSCALE  =                    1");card("END");std::string padding(2880-8*80,' ');f<<padding;unsigned char pixels[]={0x80,0x00,0xff,0xff,0x00,0x00,0x7f,0xff};f.write(reinterpret_cast<char*>(pixels),8);f.close();auto image=readImage(path);require(image.w==2&&image.h==2&&std::abs(image.at(0,0)-32768./65535)<1e-6&&image.at(1,0)==1&&image.at(0,1)==0,"FITS scaling/orientation failed");});
+    test("floating FITS blocks, RGB plane order and incomplete rows",[&]{
+        const auto path=root/L"float-planes.fits";
+        constexpr int w=517,h=509;
+        for(bool topDown:{true,false}){
+            std::ofstream out(path,std::ios::binary);
+            auto card=[&](std::string line){line.resize(80,' ');out<<line;};
+            card("SIMPLE  = T");card("BITPIX  = -32");card("NAXIS   = 3");
+            card("NAXIS1  = 517");card("NAXIS2  = 509");card("NAXIS3  = 3");
+            card(topDown?"ROWORDER= 'TOP-DOWN'":"ROWORDER= 'BOTTOM-UP'");card("END");
+            out<<std::string(2880-8*80,' ');
+            for(int c=0;c<3;++c)for(int y=0;y<h;++y){
+                const unsigned char sample[]={static_cast<unsigned char>(0x3f+c),0,static_cast<unsigned char>(y>>8),static_cast<unsigned char>(y)};
+                const unsigned char invalid[]={0x7f,0x80,0,0};
+                for(int x=0;x<w;++x)out.write(reinterpret_cast<const char*>(x?sample:invalid),4);
+            }
+            out.close();
+            const auto im=readImage(path);
+            require(im.color()&&im.w==w&&im.h==h,"wrong floating FITS size");
+            for(int y=0;y<h;++y)for(int c=0;c<3;++c){
+                const size_t row=size_t(y)*w*3;
+                const auto bits=(uint32_t(0x3f+c)<<24)|uint32_t(topDown?y:h-1-y);
+                require(im.rgb[row+c]==0&&im.rgb[row+3*(w-1)+c]==std::bit_cast<float>(bits),"float FITS plane or row changed");
+            }
+        }
+        fs::resize_file(path,fs::file_size(path)-1);
+        bool rejected=false;try{readImage(path);}catch(const std::exception&){rejected=true;}
+        require(rejected,"truncated floating FITS accepted");
+    });
     test("gradient nodes and Photoshop-style midpoint",[&]{
         std::vector<GradientStop> stops={{0,{0,0,0},.25},{1,{1,.8,.4},.5}};
         auto mid=gradientColor(stops,.25),end=gradientColor(stops,1);
         require(std::abs(mid[0]-.5)<1e-9&&std::abs(mid[1]-.4)<1e-9&&end[2]==.4,"gradient midpoint incorrect");
         stops.insert(stops.begin()+1,{.6,{.2,.7,.4},.5});
         require(gradientColor(stops,.6)==stops[1].color,"gradient control point not exact");
+        Image ramp(256,256);
+        for(size_t i=0;i<ramp.p.size();++i)ramp.p[i]=float(i)/65535;
+        for(bool invert:{false,true}){
+            auto colors=ramp;
+            colors.rgb=colorize(ramp.p,stops,invert,1.45);
+            const auto coded=applyGradientCodes(ramp,gradientCodes(stops,invert,1.45));
+            require(coded.p==pixelCodes(colors).p,"movie palette changed a 16-bit sample");
+        }
     });
     test("custom gradient reaches exported RGB16 channels",[&]{
         Image ramp(512,2);for(int y=0;y<2;++y)for(int x=0;x<512;++x)ramp.at(x,y)=float(x)/511;
@@ -250,6 +599,105 @@ int main(int argc,char** argv){
     RGB colorFixture{48,32,std::vector<uint16_t>(48*32*3)};
     for(int y=0;y<32;++y)for(int x=0;x<48;++x){size_t i=(size_t(y)*48+x)*3;colorFixture.p[i]=uint16_t(5000+x*900);colorFixture.p[i+1]=uint16_t(3000+y*1100);colorFixture.p[i+2]=uint16_t(1500+(x+y)*300);}
     auto neutral=[](){Settings s;s.palette=Palette::Original;s.match=0;s.sharpenMode=SharpenMode::Legacy;s.sharpen=0;return s;};
+    test("linear export and passthrough retain the upstream pixel range and color",[&]{
+        const auto path=root/L"linear-source.tif";writeRGB(path,colorFixture,true);
+        auto image=readImage(path);
+        auto s=neutral();s.linear=true;s.match=.5;
+        Profile clipped;clipped.low=.5;clipped.high=.6;
+        const auto scaled=processLinear(image,image,clipped,s,{},1.2);
+        require(scaled.color()&&std::abs(scaled.rgb[0]-image.rgb[0]*1.1)<1e-6,"linear brightness was stretched or lost color");
+        s.linear=false;s.passthrough=true;s.invert=true;s.palette=Palette::Gold;
+        require(process(image,image,clipped,s,{},1.9).p==colorFixture.p,"passthrough altered RGB");
+        auto seq=loadSequence(source);s=neutral();s.mode=AlignMode::None;s.linear=true;s.flatOutput=true;
+        analyze(seq,s,{});
+        const auto folder=exportSequence(seq,s,root/L"linear-flat",ExportFormat::Tiff16,0,15,{});
+        require(fs::exists(folder/L"sequence.smslist"),"missing flat TIFF list");
+        const auto exported=loadSequence(folder/L"sequence.smslist");
+        const auto enabled=std::count_if(seq.frames.begin(),seq.frames.end(),[](const auto& f){return f.enabled&&f.readable;});
+        require(exported.frames.size()==size_t(enabled),"flat export dropped enabled frames");
+        auto evaluated=seq;
+        const auto kept=screenSequence(evaluated,root/L"screen-flat",0,false);
+        require(loadSequence(kept).frames[0].path==seq.frames[0].path&&fs::exists(kept.parent_path()/L"quality.csv"),"screening re-encoded static input or omitted report");
+    });
+    test("shared gradient JSON and lookup preserve asymmetric midpoints",[&]{
+        const auto stops=parseGradient(R"([{"pos":0,"color":"#000000","mid":0.25},{"pos":1,"color":[1,0.5,0],"mid":0.5}])");
+        const std::array<float,3> pixels{0,.25f,1};
+        const auto rgb=colorize(pixels,stops,false,1);
+        require(std::abs(rgb[3]-.5f)<.0001f&&rgb[6]==1,"gradient midpoint did not reach the halfway color");
+        const auto inverted=colorize(pixels,parseGradient(gradientJson(stops)),true,0);
+        require(inverted[0]==inverted[1]&&inverted[1]==inverted[2]&&inverted[6]==0,"inversion or saturation changed");
+    });
+    test("Four-stop H-alpha disk, limb and highlights",[&]{
+        const auto stops=haFourPointGradient();
+        require(stops.size()==4&&gradientJson(parseGradient(gradientJson(stops)))==gradientJson(stops),"four-stop round trip");
+        const auto disk=gradientColor(stops,.38),limb=gradientColor(stops,.23);
+        require(disk[0]>.85&&disk[1]>.48&&disk[1]<.58&&disk[2]<.1&&limb[1]<.16,"orange disk and deep limb");
+        const auto codes=gradientCodes(stops,false,1.);
+        require(codes.front()==GradientCodes::value_type{}&&codes.back()[2]==206*257,"sky and flare endpoints");
+        for(size_t i=1;i<codes.size();++i)for(int c=0;c<3;++c)
+            require(codes[i][c]>=codes[i-1][c],"solar gradient reversal");
+        const auto pixels=colorize(std::array<float,3>{0,.38f,1},stops,false,1.);
+        for(int c=0;c<3;++c)
+            require(codes[std::lround(.38*65535)][c]==uint16_t(pixels[3+c]*65535+.5),"disk preview/movie mismatch");
+    });
+    test("disk color reference ignores sky, a compact flare and exposure changes",[&]{
+        Image sun(384,368);
+        for(int y=0;y<sun.h;++y)for(int x=0;x<sun.w;++x){
+            if(std::hypot(x-176,y-191)<146)
+                sun.at(x,y)=float(.30+.03*std::sin(x*.17)+.012*std::cos(y*.21));
+        }
+        auto measure=[](const Image& a){return diskTones(a.p,a.w,a.h);};
+        auto base=measure(sun);
+        require(base.valid()&&std::abs(base.mid-.30)<.005,"wrong quiet disk");
+        Image bright=sun;
+        for(float& v:bright.p)v=v>0?2*v:.034f;
+        for(int y=148;y<164;++y)for(int x=231;x<247;++x)bright.at(x,y)=.994f;
+        auto sample=measure(bright);
+        require(sample.valid()&&std::abs(sample.mid-2*base.mid)<.003&&
+                std::abs(sample.high-2*base.high)<.004,"flare or sky biased reference");
+        const auto palette=haCrimsonGradient();
+        GradientLevels fixed{0,1,1.29,0,1},adaptive=fixed;
+        adaptive.target=base;adaptive.source=base;
+        require(colorize(sun.p,palette,false,1,adaptive)==colorize(sun.p,palette,false,1,fixed),"reference changed");
+        adaptive.source=sample;
+        auto expected=colorize(std::array<float,3>{float(base.low),float(base.mid),float(base.high)},palette,false,1,fixed);
+        auto mapped=colorize(std::array<float,3>{float(sample.low),float(sample.mid),float(sample.high)},palette,false,1,adaptive);
+        for(int i=0;i<9;++i)require(std::abs(expected[i]-mapped[i])<.0003,"anchor drift");
+        Image ramp(1024,1);
+        for(int i=0;i<1024;++i)ramp.p[i]=float(i)/512;
+        const auto still=colorize(ramp.p,palette,false,1,adaptive);
+        const auto movie=applyGradientCodes(ramp,gradientCodes(palette,false,1,adaptive));
+        for(size_t i=0;i<still.size();++i){
+            require(movie.p[i]==uint16_t(still[i]*65535+.5),"still/movie mismatch");
+            if(i>=3)require(movie.p[i]>=movie.p[i-3],"tone reversal");
+        }
+        require(still[3*600+2]>still[3*512+2],"float highlights clipped before the transfer");
+        Image close(128,96);std::fill(close.p.begin(),close.p.end(),.9f);
+        adaptive.source=measure(close);
+        require(!adaptive.source.valid()&&colorize(close.p,palette,false,1,adaptive)==colorize(close.p,palette,false,1,fixed),
+                "no disk must retain the original palette");
+    });
+    test("Xihe gradient and levels match the movie LUT",[&]{
+        const auto stops=xiheGradient();
+        require(gradientJson(parseGradient(gradientJson(stops)))==gradientJson(stops),"gradient round trip");
+        const auto shadow=gradientColor(stops,.2),disk=gradientColor(stops,.4),plage=gradientColor(stops,.64);
+        require(shadow[0]>.5&&shadow[1]<.04&&disk[1]>.24&&disk[1]<.30&&plage[2]>.75,"Xihe color anchors");
+        const auto mono=paletteGradient(Palette::Mono);
+        const GradientLevels levels{.2,.8,2,.1,.9};
+        const auto values=colorize(std::array<float,3>{0,.35f,1},mono,false,1,levels);
+        require(std::abs(values[0]-.1)<1e-6&&std::abs(values[3]-.5)<.0001&&std::abs(values[6]-.9)<1e-6,"input, gamma or output levels missing");
+        const auto reversed=colorize(std::array<float,2>{0,1},mono,false,1,{0,1,1,.8,.3});
+        require(std::abs(reversed[0]-.8)<1e-6&&std::abs(reversed[3]-.3)<1e-6,"inverted output levels");
+        bool refused=false;
+        try{gradientCodes(stops,false,1,{.4,.4,1,0,1});}catch(const std::invalid_argument&){refused=true;}
+        require(refused,"zero input interval accepted");
+        const auto codes=gradientCodes(stops,true,.92,levels);
+        std::vector<float> samples(65536);
+        for(int i=0;i<65536;++i)samples[i]=float(i)/65535;
+        const auto pixels=colorize(samples,stops,true,.92,levels);
+        for(int i=0;i<65536;++i)for(int c=0;c<3;++c)
+            require(codes[i][c]==uint16_t(pixels[3*i+c]*65535+.5),"16-bit movie and still colors differ");
+    });
     test("RGB TIFF16 and PNG8 preserve independent channels",[&]{
         for(bool tiff:{true,false}){auto path=root/(tiff?L"rgb.tif":L"rgb.png");writeRGB(path,colorFixture,tiff);auto image=readImage(path);require(image.color(),"RGB was converted to monochrome");
             double error=0;for(size_t i=0;i<image.rgb.size();++i)error=std::max(error,std::abs(image.rgb[i]-colorFixture.p[i]/65535.));require(error<(tiff?1e-7:1./255),"channel order or source depth changed");}

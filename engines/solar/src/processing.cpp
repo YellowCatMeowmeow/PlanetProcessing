@@ -28,6 +28,75 @@ Image blur(const Image& in,double sigma){
 static double percentile(std::vector<float> values,double p){
     if(values.empty())return 0;size_t i=size_t(std::clamp(p/100.,0.,1.)*(values.size()-1));std::nth_element(values.begin(),values.begin()+i,values.end());return values[i];
 }
+namespace {
+using EdgePoint=std::array<double,2>;
+
+// Only the silhouette constrains the disk. A transit can also cut into
+// the limb, so reject outlying arcs after the initial circle fit.
+Disk fitLimb(std::vector<EdgePoint> points){
+    const size_t minimum=std::max<size_t>(12,points.size()*3/5);
+    for(int pass=0;pass<5;++pass){
+        if(points.size()<minimum)return {};
+        double mx=0,my=0;
+        for(auto p:points){mx+=p[0];my+=p[1];}
+        mx/=points.size();my/=points.size();
+        double xx=0,xy=0,yy=0,xz=0,yz=0,zz=0;
+        for(auto p:points){
+            const double x=p[0]-mx,y=p[1]-my,z=x*x+y*y;
+            xx+=x*x;xy+=x*y;yy+=y*y;xz+=x*z;yz+=y*z;zz+=z;
+        }
+        const double det=xx*yy-xy*xy;
+        if(det<1)return {};
+        const double a=(xz*yy-yz*xy)/(2*det),b=(yz*xx-xz*xy)/(2*det);
+        const Disk d{mx+a,my+b,std::sqrt(zz/points.size()+a*a+b*b),true};
+        auto residual=[&](EdgePoint p){return std::abs(std::hypot(p[0]-d.x,p[1]-d.y)-d.r);};
+        std::vector<float> distances;distances.reserve(points.size());
+        for(auto p:points)distances.push_back(float(residual(p)));
+        const double median=percentile(std::move(distances),50);
+        const double limit=std::max(.8,3.5*median);
+        if(pass==4||!std::erase_if(points,[&](EdgePoint p){return residual(p)>limit;}))
+            return median<=std::max(.8,d.r*.065)?d:Disk{};
+    }
+    return {};
+}
+
+Disk refineLimb(const Image& in,Disk seed,double contrast){
+    // Sample at the original resolution. Local half-height suppresses
+    // radius changes from limb darkening, exposure and threshold rounding.
+    const int n=std::clamp(int(seed.r*2),96,512);
+    const int span=std::clamp(int(std::ceil(seed.r*.025)),5,64);
+    std::vector<EdgePoint> points;points.reserve(n);
+    for(int i=0;i<n;++i){
+        const double angle=i*2*std::numbers::pi/n,dx=std::cos(angle),dy=std::sin(angle);
+        auto inside=[&](double r){
+            const double x=seed.x+dx*r,y=seed.y+dy*r;
+            return x>=0&&x<=in.w-1&&y>=0&&y<=in.h-1;
+        };
+        if(!inside(seed.r+span))continue;
+        auto value=[&](double r){return sample(in,seed.x+dx*r,seed.y+dy*r);};
+        const double low=seed.r-span,high=seed.r+span;
+        const double inner=(value(low)+value(low+1)+value(low+2))/3.;
+        const double outer=(value(high)+value(high-1)+value(high-2))/3.;
+        if(inner-outer<contrast*.12)continue;
+        const double cut=(inner+outer)*.5;
+        double prev=value(high);
+        for(double r=high-1;r>=low;r-=1){
+            const double cur=value(r);
+            if(cur>cut&&prev<=cut){
+                const double radius=r+(cur-cut)/(cur-prev);
+                points.push_back({seed.x+dx*radius,seed.y+dy*radius});
+                break;
+            }
+            prev=cur;
+        }
+    }
+    if(points.size()<size_t(n*2/3))return seed;
+    const Disk fit=fitLimb(std::move(points));
+    if(!fit.valid||std::hypot(fit.x-seed.x,fit.y-seed.y)>span||std::abs(fit.r-seed.r)>span)return seed;
+    return fit;
+}
+}
+
 Disk detectDisk(const Image& in,bool smallDisk){
     if(in.empty())return {};Image work=blur(thumbnail(in,512),1.5);double sx=double(in.w)/work.w,sy=double(in.h)/work.h;
     double lo=percentile(work.p,.5),hi=percentile(work.p,smallDisk?99.95:99.5);if(hi-lo<1e-8)return {};
@@ -44,19 +113,20 @@ Disk detectDisk(const Image& in,bool smallDisk){
         if(component.size()>largest.size())largest=component;
     }
     if(largest.size()<std::max(24.,work.p.size()*(smallDisk?.00035:.03))||largest.size()>work.p.size()*.90)return {};
-    std::fill(mask.begin(),mask.end(),uint8_t(0));for(int p:largest)mask[p]=1;
+    std::vector<int> left(work.h,work.w),right(work.h,-1),top(work.w,work.h),bottom(work.w,-1);
+    for(int p:largest){
+        const int x=p%work.w,y=p/work.w;
+        left[y]=std::min(left[y],x);right[y]=std::max(right[y],x);
+        top[x]=std::min(top[x],y);bottom[x]=std::max(bottom[x],y);
+    }
     std::vector<std::array<double,2>> edge;int border=0;
     for(int p:largest){int x=p%work.w,y=p/work.w;if(x==0||y==0||x==work.w-1||y==work.h-1){++border;continue;}
-        if(!mask[p-1]||!mask[p+1]||!mask[p-work.w]||!mask[p+work.w])edge.push_back({double(x),double(y)});}
+        if(x==left[y]||x==right[y]||y==top[x]||y==bottom[x])edge.push_back({double(x),double(y)});}
     if(edge.size()<(smallDisk?14:30)||border>edge.size()*.12)return {};
-    // Algebraic least-squares circle fit in centred coordinates.
-    double mx=0,my=0;for(auto p:edge){mx+=p[0];my+=p[1];}mx/=edge.size();my/=edge.size();
-    double xx=0,xy=0,yy=0,xz=0,yz=0,zz=0;
-    for(auto p:edge){double x=p[0]-mx,y=p[1]-my,z=x*x+y*y;xx+=x*x;xy+=x*y;yy+=y*y;xz+=x*z;yz+=y*z;zz+=z;}
-    double det=xx*yy-xy*xy;if(det<1)return {};double a=(xz*yy-yz*xy)/(2*det),b=(yz*xx-xz*xy)/(2*det),r=std::sqrt(zz/edge.size()+a*a+b*b),cx=mx+a,cy=my+b;
-    double error=0;for(auto p:edge)error+=std::abs(std::hypot(p[0]-cx,p[1]-cy)-r);error/=edge.size();
-    if(error/r>.10||r<(smallDisk?4:10)||std::min({cx,cy,work.w-1-cx,work.h-1-cy})<r*.90)return {};
-    return {cx*sx,cy*sy,r*(sx+sy)/2,true};
+    const auto d=fitLimb(std::move(edge));
+    if(!d.valid||d.r<(smallDisk?4:10)||std::min({d.x,d.y,work.w-1-d.x,work.h-1-d.y})<d.r*.90)return {};
+    const Disk seed{(d.x+.5)*sx-.5,(d.y+.5)*sy-.5,d.r*(sx+sy)/2,true};
+    return seed.r>=20?refineLimb(in,seed,hi-lo):seed;
 }
 Profile profile(const Image& in,double black,double white){
     return profile(in,black,white,nullptr);
@@ -92,12 +162,31 @@ Shift phaseShift(const Image& reference,const Image& source){
     for(int y=0;y<hh;++y)for(int x=0;x<ww;++x){float window=float((.5-.5*std::cos(2*std::numbers::pi*x/(ww-1)))*(.5-.5*std::cos(2*std::numbers::pi*y/(hh-1))));
         float av=(a.at(x,y)-alow.at(x,y))*window,bv=(b.at(x,y)-blow.at(x,y))*window;fa[size_t(y)*w+x]=av;fb[size_t(y)*w+x]=bv;energy+=std::abs(av)+std::abs(bv);}
     if(energy<1e-6)return {};fft2(fa,w,h,false);fft2(fb,w,h,false);
-    for(size_t i=0;i<fa.size();++i){Complex v=std::conj(fa[i])*fb[i];float magnitude=std::abs(v);fa[i]=magnitude>1e-10f?v/magnitude:Complex{};}
+    // Partial whitening keeps weak noise and stationary Bayer structure
+    // from outvoting the surface. Downweight the highest frequencies.
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        const size_t i=size_t(y)*w+x;
+        const float fx=float(std::min(x,w-x))/w,fy=float(std::min(y,h-y))/h;
+        const Complex v=std::conj(fa[i])*fb[i];
+        const float magnitude=std::abs(v);
+        fa[i]=magnitude>1e-10f?v*(std::exp(-40.f*(fx*fx+fy*fy))/std::pow(magnitude,.82f)):Complex{};
+    }
     fft2(fa,w,h,true);size_t peak=0;for(size_t i=1;i<fa.size();++i)if(fa[i].real()>fa[peak].real())peak=i;
-    int px=int(peak%w),py=int(peak/w);double sum=0,cx=0,cy=0;
-    for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){double v=std::max(0.f,fa[size_t((py+dy+h)%h)*w+(px+dx+w)%w].real());sum+=v;cx+=dx*v;cy+=dy*v;}
-    double dx=(px>w/2?px-w:px)+(sum>1e-8?cx/sum:0),dy=(py>h/2?py-h:py)+(sum>1e-8?cy/sum:0);
-    return {dx*width/ww,dy*height/hh,std::clamp(sum,0.,1.)};
+    const int px=int(peak%w),py=int(peak/w);
+    const double heightPeak=fa[peak].real();
+    double power=0,runnerUp=0;
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        const double v=fa[size_t(y)*w+x].real();
+        power+=v*v;
+        const int dx=std::abs(x-px),dy=std::abs(y-py);
+        if(std::min(dx,w-dx)>5||std::min(dy,h-dy)>5)runnerUp=std::max(runnerUp,v);
+    }
+    if(heightPeak<=0||heightPeak<5*std::sqrt(power/fa.size()))return {};
+    auto at=[&](int x,int y){return fa[size_t((py+y+h)%h)*w+(px+x+w)%w].real();};
+    auto sub=[&](double l,double r){return .5*(r-l)/std::max(1e-12,2*heightPeak-l-r);};
+    const double dx=(px>w/2?px-w:px)+sub(at(-1,0),at(1,0));
+    const double dy=(py>h/2?py-h:py)+sub(at(0,-1),at(0,1));
+    return {dx*width/ww,dy*height/hh,1-runnerUp/heightPeak};
 }
 std::vector<double> smooth(const std::vector<double>& values,int window){
     if(values.empty())return {};window=std::clamp(window,1,501);if(window%2==0)++window;int r=window/2;std::vector<double> median(values.size()),out(values.size());
@@ -124,7 +213,68 @@ Image correctCloud(const Image& in,const Image& ref,const Profile& p,double amou
         if(out.color())for(int c=0;c<3;++c)out.rgb[(size_t(y)*out.w+x)*3+c]*=gain;
     }});return out;
 }
+// Measure the same quiet pixels in both aligned disks. The local flat is centered
+// on unity, so it cannot by itself remove a whole-frame change in transmission.
+static double recoveredDiskGain(const Image& work,const Image& reference,Disk disk,const FlatSettings& cfg,double fallback){
+    const int step=std::max(1,std::max(work.w,work.h)/192);
+    std::vector<float> current,target;
+    for(int y=0;y<work.h;y+=step)for(int x=0;x<work.w;x+=step){
+        const double u=(x+.5)/work.w,v=(y+.5)/work.h;
+        if(std::hypot(x-disk.x,y-disk.y)>.82*disk.r||cfg.protect.contains(u,v)||
+           (cfg.meter.enabled()&&!cfg.meter.contains(u,v)))continue;
+        const float a=work.at(x,y),b=reference.at(x,y);
+        if(!(a>1.e-6f&&a<.9995f&&b>1.e-6f&&b<.9995f))continue;
+        current.push_back(a);target.push_back(b);
+    }
+    if(current.size()<32)return fallback;
+    const auto ratio=percentile(std::move(target),50)/percentile(std::move(current),50);
+    return std::clamp(ratio,fallback/cfg.limit,fallback*cfg.limit);
+}
+
+Image processLinear(const Image& in,const Image& reference,const Profile& p,const Settings& settings,const Transform& transform,double gain,
+                    const Image* localGain,double* appliedGain){
+    const bool identity=transform.a==1&&transform.d==1&&transform.b==0&&transform.c==0&&transform.tx==0&&transform.ty==0;
+    Image work=identity&&in.w==reference.w&&in.h==reference.h?in:warp(in,reference.w,reference.h,transform);
+    if(localGain&&!localGain->empty()){
+        // One scalar per pixel keeps RGB ratios intact. Do not lift the black floor.
+        parallelFor(0,work.h,[&](int y){
+            const double sy=std::clamp((y+.5)*localGain->h/work.h-.5,0.,double(localGain->h-1));
+            for(int x=0;x<work.w;++x){
+                size_t i=size_t(y)*work.w+x;
+                const double sx=std::clamp((x+.5)*localGain->w/work.w-.5,0.,double(localGain->w-1));
+                float k=1+(sample(*localGain,sx,sy)-1)*std::clamp(work.p[i]/float(std::max(.00001,p.mid*.15)),0.f,1.f);
+                work.p[i]*=k;
+                if(work.color())for(int c=0;c<3;++c)work.rgb[i*3+c]*=k;
+            }
+        });
+        if(settings.flat.recoverDisk&&settings.match>0&&p.disk.valid)
+            gain=recoveredDiskGain(work,reference,p.disk,settings.flat,gain);
+    }else if(!settings.flat.strength&&settings.cloud>.001)work=correctCloud(work,reference,p,settings.cloud,settings.cloudScale);
+    const auto multiplier=float(1-settings.match+std::clamp(gain,.35,2.85)*settings.match);
+    if(appliedGain)*appliedGain=multiplier;
+    if(multiplier!=1){
+        parallelFor(size_t(0),work.p.size(),[&](size_t i){work.p[i]*=multiplier;});
+        parallelFor(size_t(0),work.rgb.size(),[&](size_t i){work.rgb[i]*=multiplier;});
+    }
+    if(settings.northUp){
+        const Disk center=p.disk.valid?p.disk:Disk{(work.w-1)/2.,(work.h-1)/2.,0,true};
+        work=warp(work,work.w,work.h,northTransform(center,settings.northAngle,settings.solarMirror));
+    }
+    return work;
+}
+
+RGB pixelCodes(const Image& image){
+    RGB output{image.w,image.h,std::vector<uint16_t>(image.p.size()*3)};
+    const bool color=image.color();
+    parallelFor(size_t(0),output.p.size(),[&](size_t i){
+        output.p[i]=uint16_t(std::clamp(color?image.rgb[i]:image.p[i/3],0.f,1.f)*65535+.5);
+    });
+    return output;
+}
+
 RGB process(const Image& in,const Image& reference,const Profile& p,const Settings& settings,const Transform& transform,double gain){
+    if(settings.passthrough)return pixelCodes(in);
+    if(settings.linear)return pixelCodes(processLinear(in,reference,p,settings,transform,gain));
     Image work=warp(in,reference.w,reference.h,transform),chroma;
     if(settings.palette==Palette::Original&&work.color()){chroma.w=work.w;chroma.h=work.h;chroma.p=work.p;chroma.rgb=std::move(work.rgb);}else work.rgb.clear();
     work=correctCloud(work,reference,p,settings.cloud,settings.cloudScale);

@@ -1,15 +1,20 @@
 #include "catalog.h"
+#include "solar_layer_plan.h"
 #include "catalog_fields.h"
+#include "script_workflow.h"
 #include "catalog_consolidation.h"
+#include "solar_programs.h"
 #include "framewise_operations.h"
 #include "channel_names.h"
 #include "frame_exclusions.h"
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonDocument>
 
 using namespace catalog_fields;
 static const QString measurementGroup="行星测量与自转", observingGroup="观测与天体图鉴";
 static const QString serOutput="16 位 SER", floatingOutput="浮点 FITS 序列";
+static Field postStepsField(){return Field{"post-steps","后处理步骤",QVariantList{}};}
 
 static QString experimentalName(QString name) {
     name.append(experimentalProgramSuffix);
@@ -119,11 +124,12 @@ const QVector<Tool>& catalog() {
             choice("kernel","插值核",{"Mitchell","Lanczos 3","B-Spline","Bell","最近邻（复制像素）"})});
         image("panel-levels","分通道直方图黑白点与伽马",detail,"黑白",{
             choice("channel","处理通道",{"全部","R","G","B"}),n("black","输入黑点",0,0,1,5),
-            n("white","输入白点",1,0,1,5),n("gamma","显示伽马（1 为线性）",1,.05,10,3)});
+            n("white","输入白点",1,0,1,5),n("gamma","显示伽马（1 为线性）",1,.05,10,3),
+            n("out-black","输出黑场",0,0,1,4),n("out-white","输出白场",1,0,1,4)});
         image("panel-resample","重采样滤镜缩放",geometryGroup,"RS",{choice("kernel","插值核",{"Mitchell","Lanczos 3","B-Spline","Bell"}),n("scale","倍率（%）",100,1,400,1)});
         image("panel-spectrum","傅里叶功率谱","图像分析与测量","FFT",{});
         image("panel-notch","傅里叶周期噪声抑制",detail,"±ƒ",{n("fx","水平频率（周期/px）",.125,-.5,.5,5),
-            n("fy","垂直频率（向下为正）",0,-.5,.5,5),n("band","陷波宽度 σ（周期/px）",.01,.0001,.25,5),n("strength","抑制比例",1,0,1,3)});
+            n("fy","垂直频率（向下为正）",0,-.5,.5,5),n("band","陷波宽度 σ（周期/px）",.01,.0001,.25,5),n("strength","抑制比例",1,0,1,3),Field{"notches","已固定的峰",QString()}});
         QVector<Field> weights;
         for(int y=0;y<5;++y)for(int x=0;x<5;++x)weights<<n(QString("k%1%2").arg(y).arg(x),QString("第 %1 行 · 第 %2 列").arg(y+1).arg(x+1),x==2&&y==2?1:0,-999,999,2);
         image("panel-kernel","自定义 5×5 滤波核",detail,"5×5",weights+QVector<Field>{n("divisor","系数除数",1,.001,99999,3),n("offset","输出偏置（0–1 单位）",0,-1,1,3)});
@@ -234,8 +240,10 @@ const QVector<Tool>& catalog() {
             choice("check-disk","检查盘面",{"启用","关闭"}),n("diameter","目标最小直径（px）",10,1,64000),
             n("margin","边缘保留（px）",1,0,1000),n("threshold","目标亮度阈值（0–1）",.18,0,1,3),
             n("saturation","过曝阈值（0–1）",.99,.01,1,3),n("max-saturated","允许过曝像素数（−1 关闭）",20,-1,1000000000)}});
-        items.push_back({"limb-stabilize","完整日轮边缘稳像",time,"日",Input::Sequence,Engine::Image,"limb-stabilize",{
-            n("reference-frame","参考帧（从 1 开始）",1,1,1000000000),choice("missing","日轮拟合失败",{"遇到无效帧停止","跳过无效帧"})}});
+        items.push_back({"limb-stabilize","整盘与局部稳像",time,"日",Input::Sequence,Engine::Image,"limb-stabilize",{
+            choice("align-mode","配准方式",{"disk","hybrid","texture"},{"整盘轮廓","整盘 + 邻帧互相关","局部相位相关"}),
+            n("jitter-radius","互相关平滑半径（帧）",10,1,50),
+            n("reference-frame","参考帧（从 1 开始）",1,1,1000000000),choice("missing","配准失败",{"遇到无效帧停止","跳过无效帧"})}});
         auto recipe=[&](QString key,QString title,QString filter,bool required=false){auto f=file(key,title,required);f.fileFilter=filter;return f;};
         auto original=[&](QString id,QString name,QString mark,Input in,QVector<Field> fields){
             items.push_back({id,name,detail,mark,in,Engine::Image,id,fields});};
@@ -311,7 +319,8 @@ const QVector<Tool>& catalog() {
         original("imppg-usm","自适应 USM","USM",Input::Image,{n("sigma","高斯 σ（px）",1.5,.2,8,2),n("min","暗区增益",1,0,5,2),n("max","亮区增益",1.5,0,5,2),n("threshold","亮度过渡中心",.25,0,1,3),n("width","过渡宽度",.1,.001,1,3)});
         original("imppg-fixed-usm","定增益 USM","U",Input::Image,{n("sigma","高斯 σ（px）",1.5,.2,8,2),n("amount","全图增益（1 为原图）",1.5,0,5,3)});
         original("imppg-curve","色调曲线","曲",Input::Image,{n("x","控制点输入",.5,.001,.999,3),n("y","控制点输出",.55,0,1,3)});
-        original("imppg-points","多控制点曲线","∿",Input::Image,{Field{"curve-points","输入 → 输出","[[0,0],[0.5,0.55],[1,1]]"}});
+        auto smoothCurve=choice("smooth","平滑曲线",{"0","1"},{"关闭","启用"});smoothCurve.switchFlag=true;
+        original("imppg-points","多控制点曲线","∿",Input::Image,{Field{"curve-points","输入 → 输出","[[0,0],[0.5,0.55],[1,1]]"},smoothCurve});
         original("wj-original","测量与去自转","WJ",Input::Sequence,{
             choice("module","原版操作",{"根据输入自动选择","图像测量","图像去自转","RGB 去自转","视频去自转","执行宏"}),
             recipe("preset","测量 / 配方 / 宏（可选）","测量、配方或宏 (*.ims *.icm *.ics *.drs *.wjm)"),
@@ -366,8 +375,10 @@ const QVector<Tool>& catalog() {
         items.push_back({"temporal","序列统计合成",time,"μ",Input::Folder,Engine::Solar,"stack",{
             choice("stack","合成方式",{"mean","median","min","max","sigma","dark-trail","light-trail"}),
             choice("stack-align","几何配准",{"none","disk","current"}),n("stack-step","帧步长",1,1,100000)}});
-        items.push_back({"animate","导出延时动画",time,"▷",Input::Sequence,Engine::Solar,"export",{
-            choice("format","动画格式",{"mp4","gif"}),n("fps","帧率",15,.01,100,2),choice("mode","配准方式",{"none","texture","disk","hybrid"})}});
+        items.push_back({"animate","导出延时动画",time,"▷",Input::Sequence,Engine::Solar,"export",animationOutputFields()+QVector<Field>{
+            choice("mode","配准方式",{"none","texture","disk","hybrid"},{"无","局部相位相关","整盘轮廓","整盘 + 邻帧互相关"}),
+            n("match","帧间亮度匹配",.85,0,1,2),toggle("passthrough","直通编码")}});
+        items.append(solarPrograms());
         const QString rotation=measurementGroup;
         QVector<Field> pairFields{file("second","较晚拍摄的图像",true),choice("projection","输入类型",{"经纬等距地图","原始盘面"}),
             choice("target","测量天体",{"木星","土星","火星","其他"}),choice("system","经度系统",{"III","II","I","自定义"}),
@@ -459,6 +470,9 @@ const QVector<Tool>& catalog() {
         combineFields<<calibration<<Field{"reference-utc","参考 UTC（留空取加权中点）",QString()}
             <<Field{"weights","逐图权重（输入顺序，逗号分隔）",QString()}
             <<n("limb-darkening","临边昏暗 LD（1 关闭）",.9,.01,1,3)
+            <<choice("contribution","导出几何贡献图",{"0","1"},{"关闭","启用"})
+            <<n("satellite-radius","卫星保护半径（原参考图 px，0 关闭）",0,0,10000,1)
+            <<n("satellite-x","卫星中心 X",0,0,99999,2)<<n("satellite-y","卫星中心 Y",0,0,99999,2)
             <<choice("output-orientation","输出方向",{"original","north"},{"保留相机方向","北朝上"});
         items.push_back({"derotate-combine","多图去自转合成单张主图",rotation,"Σ",Input::Sequence,Engine::Image,
             "derotate-combine",combineFields});
@@ -487,7 +501,7 @@ const QVector<Tool>& catalog() {
                 const QString id=t.id;t.originalModule.clear();
                 if(id=="wj-macro"){
                     t.engine=Engine::Image;t.command="wj-macro";t.input=Input::Image;t.group="脚本";t.name="执行图像处理流程";
-                    t.fields={recipe("preset","处理流程文件","工作台单图流程 (*.json)",true)};
+                    t.fields={recipe("preset","处理流程文件","工作台单图流程 (*.json)",true),postStepsField()};
                 }else{
                     const auto source=*std::find_if(items.cbegin(),items.cend(),[&](const Tool& o){return o.id==native[id];});
                     t=source;t.id=id;
@@ -497,7 +511,7 @@ const QVector<Tool>& catalog() {
             const bool imppg=t.id.startsWith("imppg-");
             if(astro||imppg||t.id.startsWith("registax-")){
                 t.engine=Engine::Image;t.group=detail;t.name.remove("原版");
-                if(t.id=="imppg-original")t.group="脚本";
+                if(t.id=="imppg-original"){t.group="脚本";t.fields<<postStepsField();}
                 if(t.input==Input::Folder)t.group=stacking;
                 if(t.id=="registax-wavelets")t.command="rwv-wavelets";
                 if(t.id=="astro-original"){
@@ -517,7 +531,7 @@ const QVector<Tool>& catalog() {
             }
             if(t.input==Input::Image&&supportsFramewiseProcessing(t.command)){
                 auto format=choice("sequence-output","序列输出格式",{serOutput,floatingOutput});
-                if(QStringList{"panel-arithmetic","panel-kernel","difference","menu-bin","menu-gamma","imppg-exposure"}.contains(t.id))
+                if(QStringList{"panel-arithmetic","panel-kernel","difference","menu-bin","menu-gamma","imppg-exposure","solar-colorize"}.contains(t.id))
                     format.initial=floatingOutput;
                 t.fields<<format;
             }
@@ -602,13 +616,17 @@ const QVector<Tool>& scriptTools(){
         }
         auto fusion=findTool("derotate-combine")->fields;
         fusion<<file("green","可选 G 通道主图")<<file("blue","可选 B 通道主图")<<file("luma","可选 L 通道主图");
-        return QVector<Tool>{{"script-as4","序列对齐与叠加","分析与叠加","Σ",Input::Sequence,Engine::Script,"script-as4",fields},
+        fields<<postStepsField();fusion<<postStepsField();
+        auto preprocess=planetaryPreprocessFields();preprocess<<postStepsField();
+        return QVector<Tool>{{"script-as4","序列分析与叠加","脚本","Σ",Input::Sequence,Engine::Script,"script-as4",fields},
             {"script-derotation","多图定标与去自转合成","脚本","↻",Input::Sequence,Engine::Script,"script-derotation",fusion},
-            {"script-preprocess","行星序列预处理","脚本","⇥",Input::Sequence,Engine::Script,"script-preprocess",planetaryPreprocessFields()}};
+            {"script-preprocess","行星序列预处理","脚本","⇥",Input::Sequence,Engine::Script,"script-preprocess",preprocess},
+            {"script-solar-timelapse","太阳序列后期与延时","脚本","☀",Input::Sequence,Engine::Script,"script-solar-timelapse",solarScriptFields()}};
     }();
     return scripts;
 }
 const Tool* findTool(const QString& id) {
+    if(id=="layer-recipe")return &recipeTool();
     if(id==ephemerisTool().id)return &ephemerisTool();
     for(const auto& tool:observingTools())if(id==tool.id)return &tool;
     if(id==ephemerisTableTool().id)return &ephemerisTableTool();
@@ -782,6 +800,10 @@ bool acceptsFile(const Field& field,const QString& path){
 }
 bool accepts(const Tool& t,const QString& path) {
     if(t.id=="script-as4")return accepts(*findTool("stack"),path);
+    if(QStringList{"script-solar-timelapse","solar-preview-sample","solar-screen","solar-photometry","solar-north","animate","solar-stream-movie"}.contains(t.id)){
+        const QFileInfo file(path);
+        return file.isDir()||(file.isFile()&&QStringList{"ser","smslist"}.contains(file.suffix().toLower()));
+    }
     if(acceptsStillAndSequence(t)&&isImage(path))return true;
     if(t.id.startsWith("pipp-"))return isSequence(path);
     if(t.id=="disk-atlas"||t.id=="derotate-windows"||t.id=="animate"||t.id=="derotate-combine"||
@@ -797,7 +819,7 @@ QString engineName(Engine engine) {
     return engine==Engine::Stack?"sms_cli":"solar_cli";
 }
 QString outputPath(const Tool& t,const QString& dir,const QString& input,const QVariantMap& params,bool copy) {
-    QString name=t.id;
+    QString name=t.id=="solar-stream-movie"?QString("animate"):t.id;
     const auto stem=input.isEmpty()?QString():QFileInfo(QDir::cleanPath(input)).completeBaseName();
     if(!input.isEmpty()){
         if(t.id=="extract-channel"){
@@ -831,6 +853,16 @@ QString outputPath(const Tool& t,const QString& dir,const QString& input,const Q
     }
     return QDir(dir).filePath(name);
 }
+QByteArray solarFrameExclusionRecord(const QVariantMap& params,const QString& input){
+    const auto mode=params.value("screen-mode").toString();
+    if(mode!="manual"&&mode!="both")return {};
+    const auto selection=params.value("screen-selection").toMap();
+    const auto excluded=selection.value("excluded").toString();
+    if(excluded.isEmpty())return {};
+    const auto chosen=QFileInfo(selection.value("source").toString()).canonicalFilePath();
+    if(chosen.isEmpty()||chosen.compare(QFileInfo(input).canonicalFilePath(),Qt::CaseInsensitive)!=0)return {};
+    return QByteArray::number(selection.value("count").toInt())+'\n'+excluded.toUtf8()+'\n';
+}
 QStringList argumentsFor(const Tool& t,const QString& input,const QString& output,const QVariantMap& params) {
     if(t.id.startsWith("as4-"))return stackModeArguments(t,input,output,params);
     QStringList args;
@@ -841,9 +873,54 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
     }
     else if(t.engine==Engine::Stack) args={t.command,input,"--output",output};
     else args={"--input",input,"--export",output,"--hf-strength","0","--lf-strength","0"};
+    if(t.id=="solar-screen"){
+        args<<"--screen-only";
+        if(params.value("screen-mode")=="manual")args<<"--manual-only";
+        if(!solarFrameExclusionRecord(params,input).isEmpty())
+            args<<"--exclude-frames-file"<<QFileInfo(output).dir().filePath(solarFrameExclusionFile);
+        if(params.contains("preview-frames"))args<<"--preview-frames"<<params.value("preview-frames").toString();
+    }
+    if(t.id=="solar-photometry")
+        args<<"--flat-output"<<"--format"<<params.value("solar-format","tiff").toString();
+    if(t.id=="solar-north"){
+        args<<"--linear"<<"--flat-output"<<"--format"<<"fits"<<"--mode"<<"none"<<"--match"<<"0";
+        const QString mode=params.value("north-mode","manual").toString();
+        if(mode!="none"){
+            args<<"--north-up";
+            if(mode=="manual")args<<"--north-angle"<<params.value("north-angle",0).toString();
+            if(mode=="gong")args<<"--gong-utc"<<params.value("gong-utc").toString();
+        }else if(params.value("mirror").toString()=="1")args<<"--north-up"<<"--north-angle"<<"0";
+    }
+    if(t.id=="animate"&&!params.value("format","mp4").toString().contains("mp4")&&!params.value("format","mp4").toString().contains("gif"))args<<"--flat-output";
     const bool nativeStack=t.id=="stack"&&params.value("drizzle",1).toDouble()==1;
     for(const auto& f:t.fields) {
         if(f.key=="sequence-output"||f.key=="preview-range")continue;
+        if(f.key=="post-steps"){
+            if(t.engine==Engine::Image){
+                const auto effects=scriptPostEffects(params.value(f.key));
+                if(!effects.isEmpty()){
+                    const auto file=QFileInfo(output).dir().filePath(scriptPostFile);
+                    if(QFileInfo(file).isFile())args<<"post-steps-file"<<file;
+                    else args<<f.key<<QString::fromUtf8(QJsonDocument::fromVariant(effects).toJson(QJsonDocument::Compact));
+                }
+            }
+            continue;
+        }
+        if(t.id=="solar-photometry"){
+            if(f.key=="jitter-radius"&&params.value("mode")!="hybrid")continue;
+            if(f.key=="meridian-flip"&&params.value("mode")!="hybrid"&&params.value("mode")!="disk")continue;
+            const bool temporal=params.value("temporal-flat").toDouble()>0;
+            if(!temporal&&(f.key=="temporal-flat"||f.key.startsWith("flat-")))continue;
+            if(temporal&&f.key=="linear"){args<<"--linear";continue;}
+            if(temporal&&f.key.startsWith("cloud"))continue;
+        }
+        if(t.id=="solar-screen"&&(f.key=="screen-mode"||f.key=="screen-selection"||
+           (f.key=="brightness-jump"&&!params.value(f.key).toDouble())||
+           (params.value("screen-mode")=="manual"&&(f.key=="threshold"||f.key=="require-disk"||f.key=="brightness-jump"))))continue;
+        if(t.id=="solar-north"&&QStringList{"north-mode","north-angle","gong-utc","north-timezone"}.contains(f.key))continue;
+        if(t.engine==Engine::Solar&&f.key=="reference"&&params.value("manifest-reference").toBool())continue;
+        if(t.id=="animate"&&f.key=="mode"&&params.value("passthrough")=="启用")continue;
+        if(t.id=="animate"&&f.key.startsWith("gif-")&&!params.value("format").toString().contains("gif"))continue;
         if(nativeStack&&(f.key.startsWith("drizzle")||f.key=="pixfrac"))continue;
         const auto v=f.key=="drizzle-kernel"&&params.contains("pixfrac")&&!params.contains(f.key)?
             QString("square"):fieldValue(f,params).toString();
@@ -873,6 +950,7 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
         }
         if(!v.isEmpty()||f.multiple) args << (t.engine==Engine::Image?f.key:"--"+f.key) << v;
     }
+    if(t.id=="panel-notch"&&params.value("show-removed")=="1")args<<"show-removed"<<"1";
     if(t.id=="cfa-drizzle")args<<"--raw-cfa-drizzle";
     if((t.id=="ranked-export"||t.id=="stack"||t.id=="drizzle")&&!params.value("excluded").toList().isEmpty()){
         args<<(t.engine==Engine::Image?"exclude-file":"--exclude-file")

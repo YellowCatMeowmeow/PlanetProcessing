@@ -81,7 +81,7 @@ struct SerInfo {
 };
 class SequenceSource;
 // Format-only readers inspect the recorded pixel layout without decoding a video.
-enum class SequenceMetadata { Full, Preview, FormatOnly };
+enum class SequenceMetadata { Full, Preview, FormatOnly, VideoPlayback };
 class SerReader {
     struct Mapping;
     std::unique_ptr<Mapping> mapping;
@@ -297,6 +297,8 @@ Image readFits(const fs::path&,Observation*);
 Image readFitsSampled(const fs::path&,Observation*,RasterSize limit,RasterSize& original);
 void writeTiff(const fs::path&,const Image&,TiffCompression=TiffCompression::None);
 void writePng(const fs::path&,const Image&);
+void writeFitsRows(const fs::path&,int w,int h,int channels,const Observation&,
+                   const std::function<void(int channel,int y,float* pixels)>&);
 void writeFits(const fs::path&,const Image&);
 void writeFits(const fs::path&,const Image&,const std::string& observationUtc);
 void writeFits(const fs::path&,const Image&,const Observation&);

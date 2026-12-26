@@ -1,6 +1,7 @@
 #include "preview_playback.h"
 #include "image_statistics.h"
 #include "preview_pixels.h"
+#include "sequence.h"
 #include <QCache>
 #include <QFileInfo>
 #include <QImageReader>
@@ -20,9 +21,11 @@ struct Frame {
 
 struct PreviewPlayback::Session {
     QString path;
+    bool exportedMovie=false;
     std::shared_ptr<QTemporaryDir> lease;
     std::atomic_bool cancelled=false;
     std::unique_ptr<sms::SerReader> recording;
+    std::vector<sms::fs::path> images;
     std::unique_ptr<QImageReader> gif;
     QImage gifFrame;
     int gifIndex=-1;
@@ -36,7 +39,13 @@ struct PreviewPlayback::Session {
             if(count<=0)throw std::runtime_error("Cannot read GIF frames");
             return count;
         }
-        recording=std::make_unique<sms::SerReader>(path.toStdWString(),&cancelled,sms::SequenceMetadata::Preview);
+        const QFileInfo input(path);
+        if(input.isDir()||input.suffix().compare("smslist",Qt::CaseInsensitive)==0){
+            images=sms::imageSequencePaths(path.toStdWString());
+            return int(images.size());
+        }
+        recording=std::make_unique<sms::SerReader>(path.toStdWString(),&cancelled,
+            exportedMovie?sms::SequenceMetadata::VideoPlayback:sms::SequenceMetadata::Preview);
         if(recording->info.frames>INT_MAX)throw std::runtime_error("素材帧数超出播放器范围");
         return int(recording->info.frames);
     }
@@ -67,13 +76,24 @@ struct PreviewPlayback::Session {
             frame.pixels=(!request.native&&(gifFrame.width()>1400||gifFrame.height()>1000))?
                 gifFrame.scaled(1400,1000,Qt::KeepAspectRatio,Qt::FastTransformation):gifFrame;
             frame.duration=qMax(1,gif->nextImageDelay());
+        }else if(!images.empty()){
+            sms::RasterSize original;
+            const auto limit=request.native||request.inspect?sms::RasterSize{}:sms::RasterSize{1400,1000};
+            const auto image=sms::readImageSampled(images.at(index),nullptr,limit,original);
+            frame.original={original.w,original.h};
+            const auto size=original.fit(request.native?sms::RasterSize{}:sms::RasterSize{1400,1000});
+            frame.pixels=previewPixels(image,{size.w,size.h},{},&cancelled);
+            if(request.inspect){
+                const auto region=request.region.intersected(QRect(QPoint(),frame.original));
+                frame.statistics=imageStatistics(image,{region.x(),region.y(),region.width(),region.height()});
+            }
         }else{
             const auto& info=recording->info;
             frame.original={info.w,info.h};
             frame.duration=duration(uint32_t(index));
             const auto size=sms::RasterSize{info.w,info.h}.fit(request.native?sms::RasterSize{}:sms::RasterSize{1400,1000});
-            const auto file=recording->imagePath(index);
             sms::Image image;
+            const auto file=recording->imagePath(index);
             const bool renderColor=request.color&&(request.color.value()>=0||sms::isMosaicColor(info.color));
             if(!file.empty()&&!request.inspect&&!renderColor){
                 sms::RasterSize original;
@@ -113,7 +133,11 @@ PreviewPlayback::PreviewPlayback(QWidget* parent):row(new QWidget(parent)),decod
     connect(slider,&QSlider::sliderReleased,this,&PreviewPlayback::decode);
     connect(number,&QSpinBox::valueChanged,this,[this](int frame){seek(frame-1);});
     tick.setSingleShot(true);tick.setTimerType(Qt::PreciseTimer);
-    connect(&tick,&QTimer::timeout,this,[this]{updatePosition(desired+1);decode();});
+    connect(&tick,&QTimer::timeout,this,[this]{
+        frameClock.start();
+        updatePosition(animationFps>0&&desired==count-1?0:desired+1);
+        decode();
+    });
     decoderWorker->moveToThread(&decoderThread);
     connect(&decoderThread,&QThread::finished,decoderWorker,&QObject::deleteLater);
     decoderThread.start();
@@ -125,8 +149,12 @@ PreviewPlayback::~PreviewPlayback(){
 }
 void PreviewPlayback::close(){
     pause();++generation;count=0;presented.reset();busy=false;row->hide();
-    const QSignalBlocker block(slider);
+    const QSignalBlocker block(slider),blockNumber(number);
     slider->setSliderDown(false);
+    // Do not expose Qt's default range or the previous movie's length while
+    // the decoder is opening the next clip on the background thread.
+    slider->setRange(0,0);number->setRange(0,0);number->setSpecialValueText("—");
+    refreshControls();
     if(auto old=std::exchange(session,{})){
         old->cancelled=true;
         QMetaObject::invokeMethod(decoderWorker,[old]{
@@ -137,11 +165,11 @@ void PreviewPlayback::close(){
 bool PreviewPlayback::matches(const QString& path) const{
     return session&&session->path==path;
 }
-void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease,std::optional<int> previewColor){
+void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<QTemporaryDir> lease,double fps,bool exportedMovie,std::optional<int> previewColor){
     close();
-    color=previewColor;
-    session=std::make_shared<Session>();session->path=path;session->lease=std::move(lease);
-    desired=qMax(0,initialFrame);busy=true;row->show();total->setText({});refreshControls();
+    animationFps=fps;color=previewColor;
+    session=std::make_shared<Session>();session->path=path;session->lease=std::move(lease);session->exportedMovie=exportedMovie;
+    desired=qMax(0,initialFrame);busy=true;row->show();total->setText("读取帧数…");refreshControls();
     const auto id=generation;
     QMetaObject::invokeMethod(decoderWorker,[this,state=session,id]{
         if(state->cancelled.load())return;
@@ -159,10 +187,11 @@ void PreviewPlayback::open(const QString& path,int initialFrame,std::shared_ptr<
             count=frames;
             {
                 const QSignalBlocker blockSlider(slider),blockNumber(number);
-                slider->setRange(1,count);number->setRange(1,count);
+                slider->setRange(1,count);number->setSpecialValueText({});number->setRange(1,count);
             }
             total->setText(QString("/ %1 帧").arg(count));
-            updatePosition(desired);decode();
+            playing=animationFps>0&&count>1;
+            frameClock.start();updatePosition(desired);decode();
         },Qt::QueuedConnection);
     },Qt::QueuedConnection);
 }
@@ -198,12 +227,15 @@ void PreviewPlayback::togglePlay(){
     if(playing){seek(presented?presented->index:desired);return;}
     playing=true;
     if(desired==count-1)updatePosition(0);
-    refreshControls();decode();
+    frameClock.start();refreshControls();decode();
 }
 void PreviewPlayback::scheduleNext(){
     if(!playing)return;
-    if(desired>=count-1){pause();return;}
-    if(!tick.isActive())tick.start(delayMs);
+    if(animationFps<=0&&desired>=count-1){pause();return;}
+    if(!tick.isActive()){
+        const int interval=animationFps>0?qMax<qint64>(0,qRound(1000./animationFps)-frameClock.elapsed()):delayMs;
+        tick.start(interval);
+    }
 }
 void PreviewPlayback::decode(){
     if(!session||!count||busy)return;

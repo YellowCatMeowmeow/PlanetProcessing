@@ -12,7 +12,7 @@ struct DecodedVideo {
     ~DecodedVideo();
 };
 SerInfo inspectVideoFormat(const fs::path&,std::atomic<bool>* cancel,bool grayAviPalette);
-std::unique_ptr<DecodedVideo> decodeVideo(const fs::path&,std::atomic<bool>* cancel,bool grayAviPalette);
+std::unique_ptr<DecodedVideo> decodeVideo(const fs::path&,std::atomic<bool>* cancel,bool grayAviPalette,bool displayOnly);
 void openWithApplication(const fs::path& executable,const fs::path& image);
 uint32_t launchDeTeCt(const fs::path& executable,const fs::path& recording);
 }

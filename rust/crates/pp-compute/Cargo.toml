@@ -1,0 +1,16 @@
+[package]
+name = "pp-compute"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = "1"
+pollster = "0.4"
+pp-core.workspace = true
+rayon = "1"
+wgpu = { version = "25.0.2", default-features = false, features = ["dx12", "vulkan", "wgsl"] }
+rustfft = "6.4.1"
+
+[dev-dependencies]
+tempfile.workspace = true

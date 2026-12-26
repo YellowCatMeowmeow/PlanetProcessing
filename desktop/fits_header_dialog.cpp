@@ -80,7 +80,7 @@ void Workspace::showFitsHeader(const QString& path,int frame){
             applyFilter();
             win->setProperty("loaded",true);
         });
-    connect(pane,&QObject::destroyed,this,[this,reqId]{if(previewClient)previewClient->cancel(reqId);});
+    connect(pane,&QObject::destroyed,previewClient,[client=previewClient,reqId]{client->cancel(reqId);});
 }
 QDockWidget* createProcessingQueueDock(QMainWindow* parent){
     auto* dock=new QDockWidget("计算队列",parent);dock->setObjectName("processingQueueDock");

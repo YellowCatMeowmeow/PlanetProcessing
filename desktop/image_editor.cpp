@@ -39,7 +39,7 @@ KernelView::KernelView(PreviewClient* service):service(service){
     connect(delay,&QTimer::timeout,this,&KernelView::render);
     hide();
 }
-KernelView::~KernelView(){service->cancel(requestId);}
+KernelView::~KernelView(){if(service)service->cancel(requestId);}
 void KernelView::request(const QString& source,const Tool* tool,const QVariantMap& values,bool bypassed){
     QVariantMap params;
     if(tool&&(tool->id=="rl"||tool->id=="local-enhance"||tool->id=="panel-psf"||tool->id=="panel-psf-apply")){

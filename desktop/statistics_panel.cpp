@@ -12,9 +12,9 @@ public:
     HistogramPlot(){setMinimumHeight(68);setMaximumHeight(112);setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);}
 protected:
     void paintEvent(QPaintEvent*) override {
-        QPainter painter(this);painter.fillRect(rect(),QColor("#0b1118"));
+        QPainter painter(this);painter.fillRect(rect(),palette().color(QPalette::Base));
         const QRect graph=rect().adjusted(8,5,-8,-17);
-        painter.setPen(QColor("#344453"));painter.drawRect(graph);
+        painter.setPen(palette().color(QPalette::Mid));painter.drawRect(graph);
         for(int division=1;division<4;++division){
             const int x=graph.left()+graph.width()*division/4;painter.drawLine(x,graph.top(),x,graph.bottom());
         }
@@ -40,7 +40,7 @@ protected:
                 painter.drawPath(path);
             }
         }
-        painter.setPen(QColor("#c7d4de"));
+        painter.setPen(palette().color(QPalette::Text));
         painter.drawText(graph.left(),height()-3,"0");painter.drawText(graph.right()-8,height()-3,"1");
     }
 };

@@ -11,7 +11,7 @@
 QJsonObject Workspace::calibrationFor(const QString& path) const{
     if(!isImage(path))return {};
     QStringList records;
-    for(auto* w:area->subWindowList()){
+    for(auto* w:workspaceWindows()){
         const auto name=w->property("measurementPath").toString();
         if(name.endsWith(".geometry.json"))records<<name;
     }
@@ -70,10 +70,10 @@ void Workspace::useCalibrationProduct(const QString& product){
     connect(science,&QComboBox::currentIndexChanged,dialog,verify);
     connect(use,&QPushButton::clicked,dialog,[=,this]{
         const auto path=science->currentData().toString(),id=dest->currentData().toString();
-        for(auto* w:area->subWindowList()){
+        for(auto* w:workspaceWindows()){
             auto* in=w->findChild<AssetInput*>("input");auto* aux=w->findChild<FileParameter*>("file_"+role);
             bool matches=false;for(auto* child:w->children())if(auto* form=dynamic_cast<FormState*>(child))matches=form->id==id;
-            if(matches&&in&&in->path()==path&&aux){in->setPath(path,true);aux->setPath(product);revealWindow(w);area->setActiveSubWindow(w);dialog->accept();return;}
+            if(matches&&in&&in->path()==path&&aux){in->setPath(path,true);aux->setPath(product);revealWindow(w);activateDocument(w);dialog->accept();return;}
         }
         auto* w=openTool(*findTool(id),{{role,product}},path);w->findChild<AssetInput*>("input")->setPath(path,true);dialog->accept();
     });

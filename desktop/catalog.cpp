@@ -154,7 +154,7 @@ const QVector<Tool>& catalog() {
         sequence("stabilize","序列稳像",stacking,"◎","export-frames",{target,first,last});
         sequence("stack","多点择优叠加",stacking,"Σ","stack",{target,percent,ap,first,last,stride,transparency,dark,flat,mask});
         sequence("drizzle","Drizzle 叠加",stacking,"▧","stack",{target,percent,ap,scale,kernel,dropSize,drizzleSigma,
-            drizzleQuality,drizzleFlux,first,last,stride,dark,flat,mask});
+            drizzleQuality,drizzleFlux,cfaRgbAlignment,first,last,stride,dark,flat,mask});
         sequence("cfa-drizzle","原始 Bayer Drizzle 叠加",stacking,"CFA","stack",{target,percent,ap,scale,kernel,dropSize,drizzleSigma,
             drizzleQuality,drizzleFlux,cfaRgbAlignment,first,last,stride,dark,flat,mask});
         sequence("sigma-stack","Sigma 异常值剔除叠加",stacking,"σ","stack",{target,percent,ap,n("sigma-clip","剔除阈值（σ，至少叠加 4 帧）",2.5,1.5,10,2),transparency,first,last,stride,dark,flat,mask});
@@ -533,7 +533,7 @@ const QVector<Tool>& catalog() {
                     "first","last","step","transparency-recovery","dark","flat","defect-map",
                     "ap-brightness","ap-contrast","ap-center-brightness","edge-aps","expand","aps",
                     "preview-range","quality","noise","reference","reference-auto","reference-center","normalize",
-                    "drizzle-quality-weights","drizzle-flux-normalize"};
+                    "drizzle-quality-weights","drizzle-flux-normalize","cfa-rgb-align"};
                 for(auto& f:t.fields)if(advancedStack.contains(f.key))f.advanced=true;
             }
             if(t.id=="drift-pair"){
@@ -589,7 +589,7 @@ const QVector<Tool>& scriptTools(){
         for(const auto& field:drizzle->fields){
             if(field.key=="drizzle"){
                 auto scale=field;scale.key="scale";scale.label="叠加倍率";scale.choices.prepend("1");scale.initial=QString("1");fields<<scale;
-            }else if(field.key.startsWith("drizzle-")||field.key=="pixfrac")fields<<field;
+            }else if(field.key.startsWith("drizzle-")||field.key=="pixfrac"||field.key=="cfa-rgb-align")fields<<field;
         }
         fields<<choice("preview-range","预览计算范围",{"自动抽样","完整帧范围"});
         for(auto& f:fields)f.advanced=false;

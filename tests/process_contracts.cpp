@@ -56,7 +56,22 @@ static void checkScriptEffects(){
                 last.tool->id=="menu-median"&&last.values["radius"].toInt()==2,id+" wrong order or parameter snapshot");
         if(id=="script-preprocess")require(first.values["sequence-output"]=="16 位 SER"&&last.values["sequence-output"]=="16 位 SER",
                                             "preprocessing lost recording output");
-        if(id=="script-as4")require(old.last().process.tool->id=="drizzle","effects must come after drizzle");
+        if(id=="script-as4"){
+            const auto& projection=old.last().process;
+            require(projection.tool->id=="drizzle","effects must come after drizzle");
+            const auto plain=argumentsFor(*projection.tool,"in.ser","out",projection.values);
+            require(!plain.contains("--cfa-rgb-align"),"Raw Bayer RGB correction must be opt-in");
+            const auto& fields=tool->fields;
+            require(std::any_of(fields.begin(),fields.end(),[](const auto& f){return f.key=="cfa-rgb-align";}),
+                    "Missing Bayer RGB correction in the stack script");
+            auto flags=[&](const QString& scale){
+                const QVariantMap bayer{{"selection","全局排名选帧"},{"scale",scale},{"cfa-rgb-align","启用"}};
+                const auto step=workflowStages({tool,bayer}).last().process;
+                return argumentsFor(*step.tool,"in.ser","out",step.values);
+            };
+            require(flags("2").contains("--cfa-rgb-align")&&!flags("1").contains("--cfa-rgb-align"),
+                    "Bayer RGB correction should reach only Drizzle projection");
+        }
         if(id=="script-derotation")require(old.last().process.tool->id=="rgb-combine","effects must come after RGB assembly");
         settings["post-steps"]=nested;require(workflowStages({tool,settings}).isEmpty(),id+" recursive recipe executed");
     }

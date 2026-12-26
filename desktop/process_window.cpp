@@ -488,9 +488,11 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     if(auto* kernel=fieldControls.value("drizzle-kernel")){
         auto* scale=fieldControls.value("scale");
         kernel->setToolTip("根据入选帧的亚像素位移自动估计核宽，或手动设定。原始 Bayer 优先按感光像素分别投影 R、G、B。");
+        if(auto* cfa=fieldControls.value("cfa-rgb-align"))
+            cfa->setToolTip("仅适用于直接投影原始 Bayer 采样点的 Drizzle。使用绿色作为参考，校正红蓝通道的平移和微小倍率差。");
         auto updateKernel=[=]{
             const bool drizzle=!scale||scale->value()!="1";
-            for(const auto* key:{"drizzle-kernel","drizzle-quality-weights","drizzle-flux-normalize"})
+            for(const auto* key:{"drizzle-kernel","drizzle-quality-weights","drizzle-flux-normalize","cfa-rgb-align"})
                 setFieldVisible(key,drizzle);
             setFieldVisible("pixfrac",drizzle&&kernel->value()=="square");
             setFieldVisible("drizzle-sigma",drizzle&&kernel->value()=="gaussian");

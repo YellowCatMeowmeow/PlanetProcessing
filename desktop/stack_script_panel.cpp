@@ -1,6 +1,11 @@
 #include "stack_script_panel.h"
+#include "catalog.h"
+#include "tool_icon_registry.h"
+#include "quality_review.h"
+#include "quality_ranking.h"
+#include "script_picture.h"
 
-StackScriptPanel::StackScriptPanel(QWidget* parent):QWidget(parent){
+StackScriptPanel::StackScriptPanel(QWidget* parent,ToolIconRegistry* icons,PreviewClient* client):QWidget(parent){
     auto* layout=new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);
     auto* row=new QHBoxLayout;layout->addLayout(row);
     auto* presets=new QToolButton;presets->setText("载入预设");presets->setPopupMode(QToolButton::InstantPopup);
@@ -13,7 +18,7 @@ StackScriptPanel::StackScriptPanel(QWidget* parent):QWidget(parent){
                     {"stack-output","浮点 FITS（含可用 UTC）"},{"top",0},{"aps",QString()},{"ranking",QString()},
                     {"edge-aps","启用"},{"expand","关闭"},{"quality","gradient"},{"noise",4},{"preview-range","自动抽样"}});
     });
-    analyze=new QPushButton("仅分析帧质量");analyze->setObjectName("scriptAnalyze");row->addWidget(analyze);
+    analyze=new QPushButton("分析帧质量");analyze->setObjectName("scriptAnalyze");row->addWidget(analyze);
     auto preset=[this,menu](QString title,QString target,QString selection,int percent,int ap,QString scale){
         menu->addAction(title,this,[=,this]{
             loadPreset({{"target",target},{"selection",selection},{"percent",percent},{"ap-size",ap},{"scale",scale},
@@ -25,14 +30,76 @@ StackScriptPanel::StackScriptPanel(QWidget* parent):QWidget(parent){
     preset("行星 · 全局择优","planet","全局排名选帧",30,48,"1");
     preset("月面／日面 · 局部择优","surface","对齐点局部择优",40,64,"1");
     preset("行星 · 1.5× Drizzle","planet","全局排名选帧",25,48,"1.5");
-    auto* tabs=new QTabWidget;tabs->setObjectName("scriptStages");layout->addWidget(tabs);
-    auto tab=[tabs](const QString& title){
-        auto* page=new QWidget;auto* form=new QFormLayout(page);tabs->addTab(page,title);return form;
+    auto* body=new QHBoxLayout;layout->addLayout(body,1);
+    stages=new QListWidget;stages->setObjectName("stackWorkflowSteps");stages->setFixedWidth(147);
+    stages->setSpacing(2);stages->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);body->addWidget(stages);
+    auto* tabs=new QTabWidget;tabs->setObjectName("scriptStages");tabs->tabBar()->hide();body->addWidget(tabs,1);
+    auto page=[this,tabs](const QString& title){
+        auto* entry=new QListWidgetItem(QString::number(stages->count()+1)+". "+title,stages);
+        entry->setToolTip(title);entry->setSizeHint(QSize(130,qMax(31,fontMetrics().height()+11)));
+        auto* content=new QWidget;tabs->addTab(content,title);
+        auto* column=new QVBoxLayout(content);column->setContentsMargins(7,6,7,6);
+        auto* label=new QLabel(title);auto f=label->font();f.setBold(true);label->setFont(f);column->addWidget(label);
+        return column;
     };
-    source=tab("素材与帧范围");quality=tab("帧质量与择优");stack=tab("对齐与叠加");
+    auto tab=[&](const QString& title,QVBoxLayout** extra=nullptr){
+        auto* column=page(title);
+        auto* fields=new QWidget;auto* form=new QFormLayout(fields);form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        form->setContentsMargins(2,3,4,3);
+        auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(fields);
+        if(extra){
+            auto* split=new QSplitter;split->setChildrenCollapsible(false);split->addWidget(scroll);
+            auto* viewer=new QWidget;*extra=new QVBoxLayout(viewer);(*extra)->setContentsMargins(3,0,0,0);
+            split->addWidget(viewer);split->setSizes({407,435});column->addWidget(split,1);
+        }else column->addWidget(scroll,1);
+        return form;
+    };
+    QVBoxLayout* right=nullptr;
+    source=tab("素材与标定");quality=tab("质量与参考帧",&right);
+    picture=new ScriptPicture(client,false);picture->setObjectName("stackQualityFrame");
+    review=new QualityReview({},nullptr,true);review->setObjectName("stackQualityReview");
+    right->addWidget(picture,1);right->addWidget(review);
+    review->frameChanged=[this](int index){if(review->matchesSource(currentSource))selectFrame(index);};
+    review->choosePercent=[this](int pct){
+        if(loadPreset&&review->matchesSource(currentSource))loadPreset({{"top",0},{"percent",pct}});
+    };
+    stack=tab("对齐与叠加",&alignmentLayout);corrections=tab("高级与校正");
+    effectsLayout=page("追加处理");
+    connect(stages,&QListWidget::currentRowChanged,tabs,&QTabWidget::setCurrentIndex);
+    connect(tabs,&QTabWidget::currentChanged,stages,[this](int i){stages->setCurrentRow(i);});
+    auto refresh=[icons,tabs,this]{
+        int i=0;
+        for(const auto* id:{"calibrate","analyze","stack","rgbalign","process-container"}){
+            if(const auto* t=findTool(id)){
+                const auto icon=icons->render(*t);
+                tabs->setTabIcon(i,icon);stages->item(i)->setIcon(icon);
+            }
+            ++i;
+        }
+    };
+    connect(icons,&ToolIconRegistry::iconsChanged,tabs,refresh);refresh();
+    stages->setCurrentRow(0);
+}
+void StackScriptPanel::showQuality(){stages->setCurrentRow(1);}
+void StackScriptPanel::selectFrame(int index){picture->setFrame(currentSource,index);}
+void StackScriptPanel::clearReport(){
+    review->clear();report.clear();selectFrame(0);
+}
+void StackScriptPanel::setQualitySource(const QString& path){
+    if(currentSource==path)return;
+    currentSource=path;clearReport();
+}
+void StackScriptPanel::setReport(const QString& path){
+    if(path.isEmpty()){clearReport();return;}
+    report=path;review->load(path);
 }
 QFormLayout* StackScriptPanel::section(const QString& key) const{
-    if(QStringList{"target","first","last","step","preview-range"}.contains(key))return source;
-    if(QStringList{"selection","quality","noise","ranking","percent","top","reference","reference-auto","reference-center"}.contains(key))return quality;
+    if(QStringList{"target","first","last","step","preview-range","dark","flat","defect-map"}.contains(key))return source;
+    if(QStringList{"selection","quality","noise","ranking","percent","top","reference","reference-auto","reference-center",
+                   "double-reference","blur-x","blur-y","pre-gain"}.contains(key))return quality;
+    if(QStringList{"field-rotation","rotation-endpoints","reverse-field-rotation","sigma-clip","sigma-passes",
+                   "row-noise","column-noise","background-percentile","background-adu","extra-percentages","also-count",
+                   "sharpen","sharp-raw-blend","normalize","normalize-rgb","rgb-align","transparency-recovery"}.contains(key))return corrections;
     return stack;
 }

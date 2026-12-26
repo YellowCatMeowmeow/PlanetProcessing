@@ -1,5 +1,6 @@
 #include "imppg_recipe.h"
 #include "native_filters.h"
+#include "preview_service.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -98,6 +99,9 @@ sms::Image script(const sms::Image& input,const QString& path,const QString& sou
     for(const auto& lib:std::array<std::pair<const char*,lua_CFunction>,5>{{{"_G",luaopen_base},{"math",luaopen_math},{"table",luaopen_table},{"string",luaopen_string},{"utf8",luaopen_utf8}}}){
         luaL_requiref(L,lib.first,lib.second,1);lua_pop(L,1);
     }
+    if(previewCancelFlag)lua_sethook(L,[](lua_State* state,lua_Debug*){
+        if(previewCancelled())luaL_error(state,"Preview cancelled");
+    },LUA_MASKCOUNT,4096);
     luaL_newmetatable(L,imageTag);
     lua_pushliteral(L,"ImPPG image");lua_setfield(L,-2,"__metatable");
     lua_pushcfunction(L,[](lua_State* L){std::destroy_at(&argImage(L,1));return 0;});lua_setfield(L,-2,"__gc");

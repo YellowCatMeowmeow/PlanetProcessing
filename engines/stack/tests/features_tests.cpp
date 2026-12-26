@@ -1,9 +1,14 @@
 #include "core.h"
+#include "frame_time_lookup.h"
 #include <fstream>
 #include <iostream>
 #include <cstring>
 #include <chrono>
 #include <random>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <objbase.h>
 using namespace sms;
 static int checks=0;
 static void expect(bool ok,const char* label){++checks;if(!ok)throw std::runtime_error(label);}
@@ -12,6 +17,20 @@ static double error(const Image& a,const Image& b,int border=20){double sum=0;in
 static void writeSer(const fs::path& path,const std::vector<Image>& frames,int color=0){std::vector<uint8_t> header(178);std::memcpy(header.data(),"LUCAM-RECORDER",14);auto put=[&](int offset,uint32_t value){for(int i=0;i<4;++i)header[offset+i]=uint8_t(value>>(8*i));};put(18,color);put(26,frames[0].w);put(30,frames[0].h);put(34,16);put(38,uint32_t(frames.size()));std::ofstream f(path,std::ios::binary);f.write(reinterpret_cast<const char*>(header.data()),header.size());for(auto& a:frames)for(float v:a.p){uint16_t raw=uint16_t(std::round(std::clamp(v,0.f,1.f)*65535));f.put(char(raw));f.put(char(raw>>8));}}
 int main(){try{
     fs::path dir=fs::path("test-output")/("features-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));fs::create_directories(dir);
+    {
+        ULONG_PTR context=0;
+        const auto before=CoGetContextToken(&context);
+        const auto folder=dir/"mixed-frames";
+        fs::create_directories(folder);
+        writeTiff(folder/"1.tif",Image(32,32,1,.4f));
+        writeTiff(folder/"2.tif",Image(40,36,1,.3f));
+        SerReader reader(folder);
+        std::string message;
+        try{reader.frame(1);}catch(const std::runtime_error& error){message=error.what();}
+        expect(message.find("40 × 36")!=std::string::npos&&message.find("32 × 32")!=std::string::npos,
+               "Mixed-size sequence must identify the current and expected dimensions");
+        expect(CoGetContextToken(&context)==before,"WIC operations must restore the caller's COM initialization state");
+    }
     Image truth=texture();Image rotated=warpRigid(truth,{},-2.f);RigidRegistration automatic(truth,true,3);auto r=automatic.match(rotated);std::cout<<"auto rotation="<<r.angle<<" shift="<<r.shift.x<<","<<r.shift.y<<"\n";
     {auto identity=GlobalRegistration(truth).match(truth);expect(std::hypot(identity.x,identity.y)<1e-5,"Exact frame self-match introduces no interpolation blur");}
     expect(std::abs(r.angle-2)<.2f,"Automatic field rotation recovers a known angle");expect(error(truth,warpRigid(rotated,r.shift,r.angle))<error(truth,rotated)*.15,"Rigid registration improves rotated image");
@@ -106,6 +125,33 @@ int main(){try{
         SerReader exported(dir/"ranked-bayer.ser");
         expect(exported.info.color==8&&exported.info.hasTimestamps&&exported.timestamp(1)==utc+170000,
                "Global ranking export preserves both the raw pattern and FITS UTC");
+        const auto exact=utcString(utc+170000),midpoint=utcString(utc+85000);
+        for(const auto& source:{folder,dir/"ranked-bayer.ser"}){
+            FrameTimeLookup lookup(source);
+            expect(lookup.find(exact,"nearest").frame==1,"FITS and SER lookup must use the same UTC");
+            auto nearest=lookup.find(midpoint,"nearest");
+            expect(nearest.frame==0&&nearest.delta==-85000&&nearest.ties==2,"Ties must preserve source order");
+            expect(lookup.find(midpoint,"before").frame==0&&lookup.find(midpoint,"after").frame==1,
+                   "Directional UTC selection");
+            expect(lookup.find(utcString(utc+170001),"nearest").outside,"Missing UTC range warning");
+        }
+        const auto list=dir/"mixed.smslist";
+        std::ofstream(list)<<"raw-fits/frame2.fits\nmissing.fits\nraw-fits/frame1.fits\nraw-fits/frame2.fits\n";
+        FrameTimeLookup lookup(list);
+        const auto tie=lookup.find(midpoint,"nearest");
+        expect(tie.valid==3&&tie.frames==4&&tie.ties==3&&tie.frame==0&&tie.delta==85000,
+               "An unreadable FITS header must not shift ordered frame numbers");
+        expect(lookup.find(midpoint,"before").frame==2,"Reverse UTC selection with a missing member");
+        writeFits(dir/"missing.fits",mosaic,referenceObservation({},utc+85000,{}));
+        expect(lookup.find(midpoint,"nearest").valid==3,"Lookup failed to reuse the open list's UTC cache");
+        expect(lookup.find(midpoint,"nearest",true).frame==1,"Explicit refresh missed an updated FITS timestamp");
+        const auto modified=fs::last_write_time(list);
+        std::ofstream(list)<<"raw-fits/frame1.fits\nraw-fits/frame2.fits\n";
+        fs::last_write_time(list,modified+std::chrono::seconds(2));
+        expect(lookup.find(exact,"nearest").frame==1,"A changed list reused its old frame ordering");
+        bool rejected=false;
+        try{lookup.find(utcString(utc-1),"before");}catch(const std::runtime_error&){rejected=true;}
+        expect(rejected,"Directional UTC lookup must not silently switch to the other direction");
         Analysis a;a.reference=exported.frame(0);a.frames={{0,1},{1,1}};
         Options options;options.threads=2;options.drizzle=2;options.drizzleKernel=DrizzleKernel::AutoGaussian;
         auto result=Pipeline(exported,options).stack(a,2);

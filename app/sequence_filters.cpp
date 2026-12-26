@@ -106,6 +106,16 @@ QJsonObject processSequence(const QString& input,const QString& output,const Par
     std::unique_ptr<sms::GlobalRegistration> registration;sms::Shift shift;
     return writeProcessedSer(reader,output,[&](uint32_t i)->sms::Image{
         auto frame=reader.frame(i);
+        if(op=="pipp-center"){
+            const auto gray=sms::gray(frame);
+            const auto extremes=std::minmax_element(gray.p.begin(),gray.p.end());
+            if(*extremes.first==*extremes.second)return {};
+            // centroidShift with a single bright origin returns coordinates in the moving frame.
+            sms::Image origin(2,2);origin.at(0,0)=1;
+            const auto center=sms::centroidShift(origin,gray,.25f);
+            return trackedCrop(frame,int(std::lround(center.x-.5*(frame.w-1))),
+                int(std::lround(center.y-.5*(frame.h-1))),frame.w,frame.h);
+        }
         if(tracking){
             const int aw=int(number(p,"width",128,1,frame.w)),ah=int(number(p,"height",128,1,frame.h));
             const int ax=int(number(p,"x",150,1,frame.w))-1,ay=int(number(p,"y",150,1,frame.h))-1;

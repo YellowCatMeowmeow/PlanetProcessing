@@ -1,6 +1,10 @@
 #include "panel_filters.h"
+#include "rust_post.h"
 #include "fourier.hpp"
 #include <QPolygonF>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QTransform>
 #include <bit>
 #include <numeric>
@@ -53,10 +57,10 @@ std::vector<std::vector<Tap>> taps(int src,int dst,Kernel k){
     }
     return result;
 }
-sms::Image resample(const sms::Image& im,const Params& p,bool dimensions){
+sms::Image resample(const sms::Image& im,const Params& p,bool dimensions,bool unified=false){
     const QMap<QString,Kernel> modes{{"Mitchell",Kernel::Mitchell},{"Lanczos 3",Kernel::Lanczos},{"B-Spline",Kernel::Spline},{"Bell",Kernel::Bell}};
     const QString name=p.value("kernel","Mitchell");
-    const double factor=number(p,"scale",100,1,400)/100.;
+    const double factor=number(p,"scale",100,1,unified?800:400)/100.;
     int w=std::max(1,int(std::lround(im.w*factor))),h=std::max(1,int(std::lround(im.h*factor)));
     if(dimensions){
         w=int(number(p,"width",0,0,32768));if(!w)w=im.w;
@@ -67,7 +71,8 @@ sms::Image resample(const sms::Image& im,const Params& p,bool dimensions){
             h=std::max(1,int(std::lround(scaled)));
         }
     }
-    if(dimensions&&name=="最近邻（复制像素）"){
+    if(unified&&name=="双线性")return sms::resize(im,w,h);
+    if((dimensions||unified)&&name=="最近邻（复制像素）"){
         sms::Image out(w,h,im.c);
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){
             const int sx=int((2LL*x+1)*im.w/(2LL*w)),sy=int((2LL*y+1)*im.h/(2LL*h));
@@ -95,10 +100,24 @@ sms::Image levels(sms::Image im,const Params& p){
     const QString channel=p.value("channel","全部");
     const int index=QStringList{"R","G","B"}.indexOf(channel);
     if(channel!="全部"&&(index<0||im.c!=3))throw std::runtime_error("分通道处理需要 RGB 图像和有效的通道名称");
+#ifdef PP_RUST_SHARPEN
+    PpStretch stretch{};
+    stretch.mode=PP_STRETCH_LEVELS;
+    stretch.black=black;stretch.white=white;
+    stretch.gamma=1/inverseGamma;stretch.channel=index;
+    im=pp::rust::stretch(std::move(im),stretch);
+#else
     const int step=index<0?1:im.c;
     for(size_t i=std::max(0,index);i<im.p.size();i+=step){
         const double v=std::clamp((im.p[i]-black)/(white-black),0.,1.);
         im.p[i]=float(inverseGamma==1?v:std::pow(v,inverseGamma));
+    }
+#endif
+    const double low=number(p,"out-black",0,0,1),high=number(p,"out-white",1,0,1);
+    if(low!=0||high!=1){
+        const int stride=index<0?1:im.c;
+        for(size_t i=std::max(0,index);i<im.p.size();i+=stride)
+            im.p[i]=float(std::lerp(low,high,double(im.p[i])));
     }
     return im;
 }
@@ -217,19 +236,65 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
     if(spectrum)im=sms::gray(std::move(im));
     const double fx=number(p,"fx",.125,-.5,.5),fy=number(p,"fy",0,-.5,.5);
     const double sigma=number(p,"band",.01,.0001,.25),strength=number(p,"strength",1,0,1);
-    if(!spectrum&&!strength)return im;
-    if(!spectrum&&fx==0&&fy==0)throw std::runtime_error("请选择直流中心以外的噪声频率");
+    struct Peak {double fx,fy,sigma,amount;};
+    std::vector<Peak> peaks;
+    auto add=[&](double x,double y,double width,double amount){
+        if(!amount)return;
+        if(x==0&&y==0)throw std::runtime_error("请选择直流中心以外的噪声频率");
+        for(const auto& a:peaks)for(double sign:{-1.,1.})
+            if(std::hypot(std::remainder(x-sign*a.fx,1.),std::remainder(y-sign*a.fy,1.))<1e-7)return;
+        peaks.push_back({x,y,width,amount});
+    };
+    if(!spectrum){
+        const auto text=p.value("notches");
+        if(!text.isEmpty()){
+            const auto doc=QJsonDocument::fromJson(text.toUtf8());
+            if(!doc.isArray())throw std::runtime_error("请重新选择频谱中的噪声峰");
+            for(auto element:doc.array()){
+                auto item=element.toObject();
+                if(!item.value("on").toBool(true))continue;
+                double x=item.value("fx").toDouble(2),y=item.value("fy").toDouble(2);
+                double width=item.value("band").toDouble(),amt=item.value("strength").toDouble(-1);
+                if(std::abs(x)>.5||std::abs(y)>.5||width<.0001||width>.25||amt<0||amt>1)
+                    throw std::runtime_error("噪声峰参数超出范围，请重新选择");
+                add(x,y,width,amt);
+            }
+        }
+        add(fx,fy,sigma,strength);
+        if(peaks.empty()){
+            if(p.value("show-removed")=="1")std::fill(im.p.begin(),im.p.end(),.5f);
+            return im;
+        }
+    }
     const int w=fftSize(im.w),h=fftSize(im.h);
     std::vector<solar::Complex> bins(size_t(w)*h);
     std::vector<float> gain;
     if(!spectrum){
         gain.resize(bins.size());
-        auto wrap=[](double x){return std::remainder(x,1.);};
+        // Squared wrapped distances are separable. Compute them once per
+        // row/column instead of four remainder calls per peak and pixel.
+        auto axis=[](int count,double frequency){
+            std::vector<std::array<double,2>> distances(count);
+            for(int i=0;i<count;++i){
+                const double a=std::remainder(double(i)/count-frequency,1.);
+                const double b=std::remainder(double(i)/count+frequency,1.);
+                distances[i]={a*a,b*b};
+            }
+            return distances;
+        };
+        struct Kernel {std::vector<std::array<double,2>> x,y;double scale,amount;};
+        std::vector<Kernel> kernels;
+        for(const auto& peak:peaks)
+            kernels.push_back({axis(w,peak.fx),axis(h,peak.fy),2*peak.sigma*peak.sigma,peak.amount});
         #pragma omp parallel for if(w*h>350000)
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){
-            const double u=double(x)/w,v=double(y)/h;
-            auto dist=[&](double sign){const double dx=wrap(u-sign*fx),dy=wrap(v-sign*fy);return dx*dx+dy*dy;};
-            gain[size_t(y)*w+x]=float(1-strength*std::exp(-std::min(dist(1),dist(-1))/(2*sigma*sigma)));
+            double k=1;
+            for(const auto& kernel:kernels){
+                const auto& dx=kernel.x[x];const auto& dy=kernel.y[y];
+                const double d=std::min(dx[0]+dy[0],dx[1]+dy[1]);
+                if(d<40*kernel.scale)k*=1-kernel.amount*std::exp(-d/kernel.scale);
+            }
+            gain[size_t(y)*w+x]=float(k);
         }
         gain[0]=1;
     }
@@ -243,9 +308,10 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
             if(peak>0)for(auto& v:out.p)v/=peak;
             return out;
         }
-        for(size_t i=0;i<bins.size();++i)bins[i]*=gain[i];
+        bool residual=p.value("show-removed")=="1";
+        for(size_t i=0;i<bins.size();++i)bins[i]*=residual?1-gain[i]:gain[i];
         solar::fft2(bins,w,h,true);
-        for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x)im.at(x,y,c)=bins[size_t(y)*w+x].real();
+        for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x)im.at(x,y,c)=residual?.5f+bins[size_t(y)*w+x].real()*4:bins[size_t(y)*w+x].real();
     }
     return im;
 }
@@ -284,6 +350,11 @@ sms::Image convolve(const sms::Image& src,const QString& path){
 }
 }
 sms::Image panelFilter(sms::Image image,const QString& op,const Params& p){
+    if(op=="resize"){
+        const auto mode=p.value("resize-mode","scale");
+        if(mode!="scale"&&mode!="dimensions")throw std::runtime_error("未知缩放尺寸方式");
+        return resample(image,p,mode=="dimensions",true);
+    }
     if(op=="panel-perspective")return perspective(image,p);
     if(op=="panel-resample"||op=="panel-dimensions")return resample(image,p,op=="panel-dimensions");
     if(op=="panel-levels")return levels(std::move(image),p);
@@ -329,7 +400,15 @@ sms::Image panelFilter(sms::Image image,const QString& op,const Params& p){
     if(op=="panel-kernel"){
         sms::SharpenKernel k;const double divisor=number(p,"divisor",1,.001,99999);k.offset=float(number(p,"offset",0,-1,1));
         for(int y=0;y<5;++y)for(int x=0;x<5;++x)k.weights[y*5+x]=float(number(p,QString("k%1%2").arg(y).arg(x),x==2&&y==2?1:0,-999,999)/divisor);
+#ifdef PP_RUST_SHARPEN
+        PpSpatial settings{};
+        settings.mode=PP_SPATIAL_KERNEL;
+        settings.offset=k.offset;
+        std::copy_n(std::begin(k.weights),25,settings.weights);
+        return pp::rust::spatial(std::move(image),settings);
+#else
         sms::sharpen(image,k);return image;
+#endif
     }
     throw std::runtime_error("未知的滤镜");
 }

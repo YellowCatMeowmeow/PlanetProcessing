@@ -1,4 +1,5 @@
 #include "core.h"
+#include "wic_input.h"
 #include "observation.h"
 #include "capture_metadata.h"
 #include <windows.h>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <bit>
 #include <cwctype>
+#include <cerrno>
 namespace sms {
 using Microsoft::WRL::ComPtr;
 static void check(HRESULT hr,const char* what){if(FAILED(hr)){std::ostringstream s;s<<what<<" (0x"<<std::hex<<uint32_t(hr)<<")";throw std::runtime_error(s.str());}}
@@ -22,14 +24,18 @@ struct ComScope{
     }
     ~ComScope(){if(SUCCEEDED(hr))CoUninitialize();}
 };
-static IWICImagingFactory* imageCodec(){
-    struct Codec {
-        ComScope scope;ComPtr<IWICImagingFactory> factory;
-        Codec(){check(scope.hr,"COM initialization");
-            check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),"Create WIC factory");}
-    };
-    thread_local Codec codec;return codec.factory.Get();
-}
+// Keep decoders, encoders and their factory within a single operation. A
+// thread_local factory can otherwise outlive WindowsCodecs during process exit.
+struct ImageCodec {
+    ComScope scope;
+    ComPtr<IWICImagingFactory> factory;
+    ImageCodec(){
+        check(scope.hr,"COM initialization");
+        check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),"Create WIC factory");
+    }
+    ImageCodec(const ImageCodec&)=delete;
+    ImageCodec& operator=(const ImageCodec&)=delete;
+};
 std::string utf8(const std::wstring& w){if(w.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);std::string s(n,0);WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),s.data(),n,nullptr,nullptr);return s;}
 std::wstring wide(const std::string& s){if(s.empty())return {};int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);std::wstring w(n,0);MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),n);return w;}
 std::string jsonEscape(const std::string& s){std::string b;for(unsigned char c:s){if(c=='"'||c=='\\'){b+='\\';b+=c;}else if(c=='\n')b+="\\n";else if(c=='\r')b+="\\r";else if(c=='\t')b+="\\t";else if(c<32){const char* h="0123456789abcdef";b+="\\u00";b+=h[c>>4];b+=h[c&15];}else b+=c;}return b;}
@@ -48,9 +54,9 @@ struct WicFrame {
     ComPtr<IWICBitmapFrameDecode> frame;
     UINT w,h;int channels,storageChannels;bool floating;
 };
-static WicFrame openWic(const fs::path& path){
+static WicFrame openWic(IWICImagingFactory* factory,const fs::path& path,std::vector<BYTE>* staging=nullptr){
     ComPtr<IWICBitmapDecoder> decoder;
-    check(imageCodec()->CreateDecoderFromFilename(path.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&decoder),"Open image");
+    check(openWicInput(factory,path,&decoder,staging),"Open image");
     ComPtr<IWICBitmapFrameDecode> frame;check(decoder->GetFrame(0,&frame),"Read image frame");
     UINT w=0,h=0;check(frame->GetSize(&w,&h),"Image dimensions");
     WICPixelFormatGUID native;check(frame->GetPixelFormat(&native),"Image pixel format");
@@ -64,12 +70,16 @@ static WicFrame openWic(const fs::path& path){
 }
 RasterInfo inspectRaster(const fs::path& path){
     if(isFitsPath(path))return inspectFits(path);
-    const auto header=openWic(path);return {int(header.w),int(header.h),header.channels};
+    ImageCodec codec;
+    const auto header=openWic(codec.factory.Get(),path);return {int(header.w),int(header.h),header.channels};
 }
 Image readImageSampled(const fs::path& path,Observation* observation,RasterSize limit,RasterSize& original){
     if(isFitsPath(path))return readFitsSampled(path,observation,limit,original);
     if(observation)*observation={};
-    const auto [frame,w,h,channels,storageChannels,floating]=openWic(path);
+    ImageCodec codec;
+    std::vector<BYTE> staging;
+    const auto [frame,w,h,channels,storageChannels,floating]=openWic(codec.factory.Get(),path,
+        limit.w>0&&limit.h>0&&limit.w<=512&&limit.h<=512?&staging:nullptr);
     original={int(w),int(h)};const auto size=original.fit(limit);Image image(size.w,size.h,channels);
     const uint64_t stride64=uint64_t(w)*storageChannels*(floating?sizeof(float):sizeof(uint16_t));
     if(stride64>UINT_MAX)throw std::runtime_error("Image row exceeds WIC size limit");
@@ -110,7 +120,7 @@ Image readImageSampled(const fs::path& path,Observation* observation,RasterSize 
     };
     if(floating)collect.operator()<float>(frame.Get(),[](float v){return v;});
     else{
-        ComPtr<IWICFormatConverter> converter;check(imageCodec()->CreateFormatConverter(&converter),"Image converter");
+        ComPtr<IWICFormatConverter> converter;check(codec.factory->CreateFormatConverter(&converter),"Image converter");
         const auto format=channels==1?GUID_WICPixelFormat16bppGray:GUID_WICPixelFormat48bppRGB;
         check(converter->Initialize(frame.Get(),format,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom),"Convert image pixels");
         collect.operator()<uint16_t>(converter.Get(),[](uint16_t v){return v/65535.f;});
@@ -119,7 +129,8 @@ Image readImageSampled(const fs::path& path,Observation* observation,RasterSize 
 }
 static void writeWic(const fs::path& path,const Image& im,bool png,TiffCompression compression=TiffCompression::None){
     if(im.empty())throw std::runtime_error("Cannot save empty image");if(!path.parent_path().empty())fs::create_directories(path.parent_path());
-    auto* factory=imageCodec();
+    ImageCodec codec;
+    auto* factory=codec.factory.Get();
     // CREATE_NEW: never silently replace a prior stack, reference or external file.
     HANDLE guard=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(guard==INVALID_HANDLE_VALUE)throw std::runtime_error("Output exists or cannot create: "+utf8(path.wstring()));CloseHandle(guard);
@@ -152,19 +163,46 @@ void writeFits(const fs::path& path,const Image& im,const std::string& observati
     writeFits(path,im,referenceObservation({},time.ticks,"UTC"));
 }
 void writeFits(const fs::path& path,const Image& im,const Observation& observation){
-    if(fs::exists(path))throw std::runtime_error("FITS output already exists");std::ofstream f(path,std::ios::binary);if(!f)throw std::runtime_error("Cannot write FITS");
+    writeFitsRows(path,im.w,im.h,im.c,observation,[&](int c,int y,float* line){
+        for(int x=0;x<im.w;++x)line[x]=im.at(x,y,c);
+    });
+}
+void writeFitsRows(const fs::path& path,int w,int h,int channels,const Observation& observation,
+                   const std::function<void(int,int,float*)>& fill){
+    if(w<=0||h<=0||(channels!=1&&channels!=3))throw std::runtime_error("Invalid FITS dimensions");
+    if(fs::exists(path))throw std::runtime_error("FITS output already exists");
+    std::ofstream f(path,std::ios::binary);
+    if(!f)throw std::runtime_error("无法创建 FITS 文件，请检查输出目录是否可写："+utf8(path.wstring()));
+    auto checkWrite=[&]{
+        if(f)return;
+        const auto failure=errno;
+        if(f.is_open())f.close();
+        std::error_code ignored;
+        fs::remove(path,ignored);
+        const auto space=fs::space(path.parent_path().empty()?fs::path(L"."):path.parent_path(),ignored);
+        if(failure==ENOSPC||(!ignored&&space.available==0))throw std::runtime_error("磁盘空间不足，无法写完 FITS 文件："+utf8(path.wstring()));
+        throw std::runtime_error("无法写完 FITS 文件，请检查磁盘和输出目录："+utf8(path.wstring()));
+    };
     std::string header;auto card=[&](std::string key,std::string value){key.resize(8,' ');std::string s=key+"= "+value;s.resize(80,' ');header+=s;};
-    card("SIMPLE","                   T");card("BITPIX","                 -32");card("NAXIS",im.c==1?"                   2":"                   3");
-    card("NAXIS1",std::string(20-std::to_string(im.w).size(),' ')+std::to_string(im.w));card("NAXIS2",std::string(20-std::to_string(im.h).size(),' ')+std::to_string(im.h));if(im.c==3)card("NAXIS3","                   3");
+    card("SIMPLE","                   T");card("BITPIX","                 -32");card("NAXIS",channels==1?"                   2":"                   3");
+    card("NAXIS1",std::string(20-std::to_string(w).size(),' ')+std::to_string(w));card("NAXIS2",std::string(20-std::to_string(h).size(),' ')+std::to_string(h));if(channels==3)card("NAXIS3","                   3");
     for(const auto& item:observation.cards)header+=item;
-    std::string end="END";end.resize(80,' ');header+=end;header.resize(((header.size()+2879)/2880)*2880,' ');f.write(header.data(),header.size());
-    std::vector<char> row(size_t(im.w)*4);
-    for(int c=0;c<im.c;++c)for(int y=im.h-1;y>=0;--y){
-        for(int x=0;x<im.w;++x){float v=im.at(x,y,c);uint32_t u;std::memcpy(&u,&v,4);auto* b=row.data()+size_t(x)*4;
-            b[0]=char(u>>24);b[1]=char(u>>16);b[2]=char(u>>8);b[3]=char(u);}
-        f.write(row.data(),std::streamsize(row.size()));
+    std::string end="END";end.resize(80,' ');header+=end;header.resize(((header.size()+2879)/2880)*2880,' ');f.write(header.data(),header.size());checkWrite();
+    std::vector<float> line(w);
+    const int rows=std::min(h,std::max(1,262144/w));
+    std::vector<uint32_t> block(size_t(w)*rows);
+    size_t used=0;
+    for(int c=0;c<channels;++c)for(int y=h-1;y>=0;--y){
+        fill(c,y,line.data());
+        for(int x=0;x<w;++x)block[used+x]=_byteswap_ulong(std::bit_cast<uint32_t>(line[x]));
+        used+=w;
+        if(used==block.size()||y==0){
+            f.write(reinterpret_cast<const char*>(block.data()),std::streamsize(used*4));
+            checkWrite();used=0;
+        }
     }
-    size_t bytes=im.p.size()*4,pad=(2880-bytes%2880)%2880;std::string zeros(pad,'\0');f.write(zeros.data(),zeros.size());if(!f)throw std::runtime_error("FITS write failed");
+    size_t bytes=size_t(w)*h*channels*4,pad=(2880-bytes%2880)%2880;std::string zeros(pad,'\0');f.write(zeros.data(),zeros.size());
+    f.close();checkWrite();
 }
 static void writeRanking(const fs::path& report,const Analysis& a,const SerInfo& s){
     auto dest=report;dest.replace_extension(".pprank");

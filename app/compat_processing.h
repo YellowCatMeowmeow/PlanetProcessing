@@ -4,6 +4,12 @@
 #include <functional>
 
 solar::Image presetWavelets(const solar::Image&, const Params&);
+struct WaveletPreset {
+    struct Layer { double sigma, gain, denoise; };
+    std::array<Layer,6> layers{};
+    bool linked=false;
+};
+WaveletPreset readWaveletPreset(const Params&);
 QVector<Params> registaxSettings(const QString& path);
 sms::Image localEnhancement(sms::Image, const Params&);
 QJsonObject screenPlanetFrames(const QString& input,const QString& output,const Params&);

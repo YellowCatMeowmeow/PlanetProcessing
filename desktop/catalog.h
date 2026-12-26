@@ -1,7 +1,10 @@
 #pragma once
 #include <QStringList>
+#include <QStringView>
 #include <QVector>
 #include <QVariantMap>
+
+inline constexpr QStringView experimentalProgramSuffix = u"（实验）";
 
 enum class Input { Image, Sequence, Folder };
 enum class Engine { Image, Stack, Solar, Script };
@@ -19,6 +22,7 @@ struct Field {
     bool multiple=false;
     QString selectionSeparator=",";
     bool sequenceFile=false;
+    bool advanced=false;
 };
 struct Tool {
     QString id, name, group, mark;
@@ -27,12 +31,16 @@ struct Tool {
     QString command;
     QVector<Field> fields;
     QString originalModule;
+    bool experimental=false;
 };
 struct ProcessStep {
     const Tool* tool;
     QVariantMap values;
     bool copy=true;
 };
+QVariantList storeSteps(const QVector<ProcessStep>&);
+QVector<ProcessStep> restoreSteps(const QVariantList&);
+QVector<ProcessStep> activeSteps(const QVariantList&);
 const QVector<Tool>& catalog();
 const QVector<Tool>& containerTools();
 const QVector<Tool>& scriptTools();
@@ -47,7 +55,9 @@ struct ToolModes {QString title, group;QStringList ids;};
 const ToolModes* modesFor(const QString& id);
 QStringList stackModeArguments(const Tool&,const QString&,const QString&,QVariantMap);
 QStringList argumentsFor(const Tool&,const QString& input,const QString& output,const QVariantMap&);
-QString outputPath(const Tool&,const QString& dir,const QString& input={},const QVariantMap& params={});
+inline constexpr auto solarFrameExclusionFile="excluded-frames.txt";
+QByteArray solarFrameExclusionRecord(const QVariantMap& params,const QString& input);
+QString outputPath(const Tool&,const QString& dir,const QString& input={},const QVariantMap& params={},bool copy=true);
 bool acceptsStillAndSequence(const Tool&);
 QString engineName(Engine);
 bool accepts(const Tool&,const QString& path);

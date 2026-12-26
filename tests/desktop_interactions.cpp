@@ -1,16 +1,26 @@
 #include "appearance.h"
+#include "appearance_checks.h"
+#include "display_font.h"
 #include "image_view.h"
 #include "process_drag.h"
+#include "process_job.h"
 #include "workspace.h"
 #include "workspace_state.h"
+#include "workspace_support.h"
+#include "catalog_consolidation.h"
+#include "gradient_map_control.h"
+#include "script_workflow.h"
+#include "processing_queue.h"
 #include "asset_input.h"
 #include "core.h"
 #include "segment_plan.h"
 #include "job_progress.h"
 #include <QtWidgets>
+#include <QtTest/QTest>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QTimeZone>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -110,6 +120,47 @@ static bool drop(const QMimeData* request,QMdiSubWindow* window){
     return dropAt(request,window->findChild<QWidget*>("picture"));
 }
 
+static std::unique_ptr<QMimeData> mediaRows(QListWidget* list,std::initializer_list<int> rows){
+    QModelIndexList indexes;
+    for(int row:rows)indexes<<list->model()->index(row,0);
+    return std::unique_ptr<QMimeData>(list->model()->mimeData(indexes));
+}
+
+static void checkContainerHandoff(Workspace& host,const QString& a,const QString& b,const QString& manifest){
+    QVariantList entries;
+    for(const auto& path:QStringList{b,manifest,a,a+".missing.png"})entries<<QVariantMap{{"path",path}};
+    auto* source=host.openTool(*findTool("image-container"),{{"results",entries},{"showResults",true}});
+    auto* results=source->findChild<QListWidget*>("containerResults");
+    auto* inputs=source->findChild<QListWidget*>("containerList");
+    auto* tabs=source->findChild<QTabWidget*>("imageContainerTabs");
+    require(results->count()==4&&inputs->count()==0&&tabs->currentIndex()==1,"result fixture");
+    auto pair=mediaRows(results,{2,0});
+    require(pair&&pair->hasFormat(assetDragMime)&&pair->urls()==QList<QUrl>{QUrl::fromLocalFile(b),QUrl::fromLocalFile(a)},
+            "multi-selection drag did not preserve visible order");
+    tabs->setCurrentIndex(0);
+    require(!dropAt(pair.get(),inputs->viewport())&&!inputs->count(),"results returned to their own input list");
+    tabs->setCurrentIndex(1);
+    auto* receiver=host.openTool(*findTool("image-container"))->findChild<QListWidget*>("containerList");
+    require(dropAt(pair.get(),receiver->viewport())&&dropAt(pair.get(),receiver->viewport())&&receiver->count()==2&&
+            receiver->item(0)->data(Qt::UserRole)==b&&receiver->item(1)->data(Qt::UserRole)==a,"container handoff or deduplication");
+    require(dropAt(mediaRows(results,{1}).get(),receiver->viewport())&&receiver->count()==3&&
+            receiver->item(2)->data(Qt::UserRole)==manifest,"workbench sequence expanded during handoff");
+    require(!dropAt(mediaRows(results,{3}).get(),receiver->viewport())&&receiver->count()==3,"missing result accepted");
+    auto* input=host.openTool(*findTool("stretch"))->findChild<AssetInput*>("input");
+    auto one=mediaRows(results,{2});
+    QDragEnterEvent move(input->rect().center(),Qt::MoveAction,one.get(),Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(input,&move);
+    require(!move.isAccepted()&&!dropAt(pair.get(),input)&&dropAt(one.get(),input)&&input->path()==a&&input->hasHeldPath(),
+            "single-file input must only accept a reference to one result");
+    auto* sequence=results->findChild<QAction*>("openSelectedSequence");
+    require(sequence,"selected sequence action missing");
+    results->item(2)->setSelected(true);results->item(0)->setSelected(true);sequence->trigger();
+    QFile exported(host.selectedAsset());
+    require(exported.open(QIODevice::ReadOnly)&&exported.readAll()==b.toUtf8()+'\n'+a.toUtf8()+'\n',"selected sequence order");
+    results->item(3)->setSelected(true);sequence->trigger();
+    require(host.selectedAsset()==exported.fileName()&&results->count()==4&&!inputs->count(),"partial sequence or modified source");
+}
+
 static std::unique_ptr<ApplyDrop> dragPayload(QMdiSubWindow* tool,const char* name="processDrag") {
     auto* handle=dynamic_cast<ProcessHandle*>(tool->findChild<QToolButton*>(name));
     require(handle && handle->isEnabled(),"drag handle missing or disabled");
@@ -184,7 +235,11 @@ static void checkParameterControls(Workspace& host){
     forms<<findTool("disk-calibration");
     for(const auto* entry:forms){
         const auto& tool=*entry;
-        auto* window=host.openTool(tool);
+        // Exercise the underlying field defaults here. The new H-alpha startup
+        // preset and its reset/load behavior are checked separately.
+        QVariantMap baseline;
+        if(tool.id=="script-solar-timelapse")for(const auto& f:tool.fields)baseline.insert(f.key,f.initial);
+        auto* window=host.openTool(tool,baseline);
         require(window->findChild<QPushButton*>("previewButton"),"processing program has no preview");
         if(request(window)->tool.id!=tool.id){window->close();continue;}
         auto defaults=request(window)->values;
@@ -198,6 +253,19 @@ static void checkParameterControls(Workspace& host){
                 continue;
             }
             auto* slider=window->findChild<QSlider*>("slider_"+f.key);
+            if(f.key=="post-steps"){
+                auto* rows=window->findChild<QListWidget*>("scriptPostSteps");
+                auto* prefix=window->findChild<QPushButton*>("previewPostPrefix");
+                require(!slider&&rows&&rows->count()==0&&defaults[f.key]==f.initial,
+                        "script post-processing list lost the empty default");
+                require(prefix&&!prefix->isEnabled(),"cannot preview an unselected effect");
+                continue;
+            }
+            if(f.key=="screen-selection"){
+                require(!slider&&window->findChild<QTableView*>("solarScreenFrames")&&defaults[f.key]==f.initial,
+                    "manual screening list lost its default selection");
+                continue;
+            }
             if(f.multiple){
                 auto* group=window->findChild<QWidget*>("value_"+f.key);
                 require(!slider&&group&&defaults[f.key]==f.initial,"multi-choice control lost its default");
@@ -209,7 +277,12 @@ static void checkParameterControls(Workspace& host){
             }
             if(!f.choices.isEmpty()){
                 require(!slider&&defaults[f.key]==f.initial,"enumeration has a slider or the wrong default");
-                if(f.choices.size()<=4){
+                if(f.switchFlag&&f.choices==QStringList{"0","1"}){
+                    auto* box=window->findChild<QCheckBox*>("value_"+f.key);
+                    require(box&&box->isChecked()==(f.initial.toString()=="1"),"missing binary checkbox");
+                    box->click();
+                    require(request(window)->values[f.key]==f.choices[int(box->isChecked())],"checkbox choice was not saved");
+                }else if(f.choices.size()<=4){
                     auto* group=window->findChild<QButtonGroup*>("value_"+f.key);
                     require(group&&group->buttons().size()==f.choices.size(),"missing radio options");
                     for(int i=0;i<f.choices.size();++i){
@@ -233,6 +306,19 @@ static void checkParameterControls(Workspace& host){
                 continue;
             }
             if(f.initial.metaType().id()==QMetaType::QString){
+                if(f.key=="gong-utc"){
+                    require(!slider&&window->findChild<QPushButton*>("chooseGongUtc")&&
+                            request(window)->values[f.key].toString().isEmpty(),"GONG time must default to the reference filename");
+                    continue;
+                }
+                if(f.key=="gradient-stops"){
+                    auto* gradient=window->findChild<GradientMapControl*>();
+                    require(!slider&&gradient&&QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()>=2,
+                        "missing default solar gradient");
+                    gradient->setValue(R"([{"pos":0,"color":"#000000","mid":0.25},{"pos":1,"color":"#ff6020","mid":0.5}])");
+                    require(request(window)->values[f.key].toString()==gradient->value(),"gradient was lost on drag");
+                    continue;
+                }
                 auto* edit=window->findChild<QLineEdit*>("value_"+f.key);
                 require(!slider&&edit&&edit->text()==f.initial.toString(),"wrong text parameter control");
                 const auto typed=f.key=="utc"?QString("2026-12-01T06:39:18Z"):QString("Tycho");
@@ -240,7 +326,7 @@ static void checkParameterControls(Workspace& host){
                 require(request(window)->values[f.key].toString()==typed,"text parameter lost on drag");
                 continue;
             }
-            require(slider,"missing numeric slider");
+            if(!slider)throw std::runtime_error((tool.id+"/"+f.key+": missing numeric slider").toStdString());
             {
                 auto* box=window->findChild<QDoubleSpinBox*>("value_"+f.key);
                 require(box && defaults[f.key].toDouble()==f.initial.toDouble(),"wrong initial numeric value");
@@ -310,6 +396,8 @@ static void checkImageView(Workspace& host,QDir dir){
     frameSlider->setValue(2);frameNumber->setValue(3);
     until([&]{return window->property("loaded").toBool() && !view->needsDetail();});
     require(frameSlider->value()==3 && position==view->imageRect(),"frame jump lost viewport");
+    require(window->property("previewTransport")=="service"&&window->property("displayedFrame")==3&&
+        window->property("sourceChannels")==3&&!window->property("hasFrameUtc").toBool(),"sequence review lost resident frame metadata");
     auto raster=view->grab().toImage();auto color=raster.pixelColor(raster.rect().center());
     require(color.blue()>220 && color.green()<10,"stale frame shown after fast navigation");
     QWheelEvent back(anchor,view->mapToGlobal(anchor),{},QPoint(0,-120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
@@ -383,6 +471,7 @@ static void checkContainers(Workspace& host,QString a,QString b){
     auto* chain=host.openTool(*findTool("process-container"));auto* steps=chain->findChild<QListWidget*>();
     require(dropAt(request(stretch).get(),steps->viewport()) && dropAt(request(usm).get(),steps->viewport()),"step insertion failed");
     require(steps->count()==2,"lost pipeline steps");
+    require(!steps->item(0)->icon().isNull()&&!steps->item(1)->icon().isNull(),"pipeline steps missing tool icons");
     clickRow(steps,0);
     auto* editor=desk->activeSubWindow();
     require(editor && editor!=stretch && editor->windowTitle().contains("程序容器"),"single-click did not open a step editor");
@@ -592,6 +681,9 @@ static void checkFramewiseSequence(Workspace& host,const QDir& dir){
     until([&]{return preview->property("loaded").toBool()&&preview->property("source")==batchOutput&&preview->property("rasterSize").toSize()==QSize(42,34);});
     results->itemDoubleClicked(results->item(0));
     require(asset(host,batchOutput),"double-click did not open the video result");
+    auto* next=batch->findChild<AssetInput*>("input");
+    require(dropAt(mediaRows(results,{0}).get(),next)&&next->path()==batchOutput&&next->hasHeldPath()&&results->count()==1,
+            "processed recording could not be dragged to the next program");
 }
 
 static void checkChannelOutputs(Workspace& host,const QDir& dir,const QString& still){
@@ -800,7 +892,7 @@ static QStringList resultProgress(QWidget* owner){
     for(int i=0;i<list->topLevelItemCount();++i)names<<list->topLevelItem(i)->text(0);
     return names;
 }
-static void checkProgressPanel(){
+static void checkProgressPanel(Workspace& host){
     ProgressStream stream;
     QVector<JobProgress> records;
     auto receive=[&](const JobProgress& event){records.push_back(event);};
@@ -834,6 +926,141 @@ static void checkProgressPanel(){
     const auto stage=panel.findChild<QLabel*>("progressStage")->text();
     require(stage.contains("每点 3 帧")&&stage.contains("全图处理 4 / 10")&&bar->value()==40,
             "AP quota and full-image stack progress were not distinguished");
+    const auto exe=QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe");
+    QProcess first,second,discarded;
+    auto* dock=host.findChild<QDockWidget*>("processingQueueDock");
+    auto* table=dock->findChild<QTableWidget*>("processingQueueTable");
+    auto* cancel=dock->findChild<QPushButton*>("cancelQueuedTask");
+    host.show();dock->toggleViewAction()->trigger();
+    require(dock->isVisible(),"compute queue cannot be opened from the window menu");
+    bool cancelled=false,stopped=false;
+    require(!queueProcessing(first,exe,{"--serve"},{"工序一","A.ser",{},[&]{stopped=true;first.kill();}})&&queueProcessing(second,exe,{"--serve"},{"工序二","B.ser"})&&
+        queueProcessing(discarded,exe,{"--serve"},{"待取消","C.ser",[&]{cancelled=cancelQueuedProcessing(discarded);}}),
+        "concurrent heavy workers were not queued");
+    until([&]{return first.state()==QProcess::Running;});
+    require(table->rowCount()==3&&table->item(0,2)->text()=="运行中"&&table->item(2,0)->text()=="待取消"&&
+        table->item(2,1)->text()=="C.ser"&&table->item(2,2)->text()=="等待中","compute queue omitted job metadata");
+    table->selectRow(2);require(cancel->isEnabled(),"queued task cannot be cancelled from dock");
+    cancel->click();
+    require(cancelled&&table->rowCount()==2,"queued worker could not be cancelled");
+    require(second.state()==QProcess::NotRunning&&discarded.state()==QProcess::NotRunning,"workers ran concurrently");
+    table->selectRow(0);require(cancel->isEnabled()&&cancel->text().contains("运行"),"running task cannot be stopped from dock");
+    cancel->click();require(stopped,"running task stop callback was not called");
+    until([&]{return first.state()==QProcess::NotRunning&&second.state()==QProcess::Running;});
+    second.closeWriteChannel();
+    until([&]{return !processingQueuedOrRunning();});
+    require(discarded.state()==QProcess::NotRunning&&table->rowCount()==0,"cancelled worker was started or queue rows were retained");
+}
+static void checkQueueExitProtection(Workspace& host){
+    host.show();
+    const auto exe=QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe");
+    QProcess running,waiting,plain;
+    QStringList cancellations;
+    bool pendingStarted=false;
+    for(auto* worker:{&waiting,&plain})QObject::connect(worker,&QProcess::started,&host,[&]{pendingStarted=true;});
+    queueProcessing(running,exe,{"--serve"},{"运行任务",{}, {},[&]{cancellations<<"running";running.kill();}});
+    queueProcessing(waiting,exe,{"--serve"},{"排队任务",{},[&]{cancellations<<"waiting";cancelQueuedProcessing(waiting);}});
+    queueProcessing(plain,exe,{"--serve"});
+    until([&]{return running.state()==QProcess::Running;});
+
+    auto closeWith=[&](QMessageBox::StandardButton choice){
+        bool sawCounts=false;
+        QTimer answer;answer.setSingleShot(true);
+        QObject::connect(&answer,&QTimer::timeout,&host,[&]{
+            if(auto* box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){
+                sawCounts=box->objectName()=="confirmQueueExit"&&box->text().contains("运行中 1 项")&&box->text().contains("排队中 2 项");
+                box->button(choice)->click();
+            }
+        });
+        answer.start(0);
+        const bool closed=host.close();
+        require(sawCounts,"queue exit prompt did not show the running and waiting counts");
+        return closed;
+    };
+    require(!closeWith(QMessageBox::Cancel)&&host.isVisible()&&cancellations.isEmpty()&&
+        ProcessingQueue::instance().tasks().size()==3,"cancelling close did not leave the queue intact");
+    require(closeWith(QMessageBox::Yes)&&!host.isVisible(),"confirmed queue shutdown did not close the workspace");
+    until([&]{return !processingQueuedOrRunning();});
+    require(cancellations==QStringList{"waiting","running"}&&!pendingStarted&&plain.state()==QProcess::NotRunning,
+        "exit failed to cancel pending work before stopping the running worker");
+    host.show();
+    require(host.close(),"empty work queue prevented close");
+}
+static void checkResultCache(Workspace& host,const QDir& dir){
+    const auto& wavelet=*findTool("wavelet");
+    auto nameFixture=[&](const QString& name){
+        QFile file(dir.filePath(name));require(file.open(QIODevice::WriteOnly),"write naming fixture");
+        return file.fileName();
+    };
+    const auto fits=nameFixture("Jupiter 01.fits"),ser=nameFixture("capture.ser");
+    require(QFileInfo(outputPath(wavelet,dir.path(),fits)).fileName()=="Jupiter_01_wavelet.fits"&&
+        QFileInfo(outputPath(wavelet,dir.path(),fits,{},false)).fileName()=="wavelet.fits"&&
+        QFileInfo(outputPath(wavelet,dir.path(),ser)).fileName().startsWith("capture_wavelet."),
+        "copy output names did not preserve the source stem and tool suffix");
+    const auto longName=QFileInfo(outputPath(wavelet,dir.path(),nameFixture(QString(90,'x')+".fits"))).fileName();
+    require(longName.size()>QString("_wavelet.fits").size()&&longName.size()<=48+QString("_wavelet.fits").size()&&longName.endsWith("_wavelet.fits"),
+        "long source name replaced the result suffix");
+    const auto aged=sms::fs::file_time_type::clock::now()-std::chrono::hours(24*9);
+    auto result=[&](const QString& id,bool complete,const QString& input={}){
+        QDir folder(QDir(host.resultsDir).filePath("20260101-000000-000-wavelet-"+id));
+        require(QDir().mkpath(folder.absolutePath()),"write result cache fixture");
+        const auto output=folder.filePath("wavelet.png");
+        QFile f(folder.filePath("process.json"));
+        const auto bytes=QJsonDocument(QJsonObject{{"tool","wavelet"},{"output",output},{"input",input},{"createCopy",true}}).toJson();
+        require(f.open(QIODevice::WriteOnly)&&f.write(bytes)==bytes.size(),"write cache manifest");f.close();
+        if(complete){
+            QImage image(56,40,QImage::Format_RGB32);image.fill(Qt::gray);
+            require(image.save(output),"write cache output");
+            sms::fs::last_write_time(output.toStdWString(),aged);
+        }
+        sms::fs::last_write_time(f.fileName().toStdWString(),aged);
+        sms::fs::last_write_time(folder.absolutePath().toStdWString(),aged);
+        return output;
+    };
+    result("00000001",false);
+    result("00000002",true);
+    const auto open=result("00000003",true);
+    const auto saved=result("00000004",true);
+    const auto upstream=result("00000005",true);
+    result("00000006",true,upstream);
+    host.openAsset(saved);
+    QString error;
+    require(host.saveWorkspace(dir.filePath("recent.ppworkspace"),error),"save cache reference workspace");
+    asset(host,saved)->close();
+    host.openAsset(open);
+    host.show();
+    QStringList failed,old;
+    bool status=false;
+    QTimer poll;poll.setInterval(20);
+    QTimer::singleShot(5000,&poll,[&]{if(auto* dialog=host.findChild<QDialog*>("resultCacheDialog"))dialog->reject();});
+    QObject::connect(&poll,&QTimer::timeout,&host,[&]{
+        auto* dialog=host.findChild<QDialog*>("resultCacheDialog");
+        if(!dialog)return;
+        auto* tabs=dialog->findChild<QTabWidget*>("resultCacheTabs");
+        if(!tabs||!tabs->isEnabled())return;
+        auto read=[&](int tab,QStringList& names){
+            auto* list=tabs->widget(tab)->findChild<QTreeWidget*>();
+            for(int i=0;i<list->topLevelItemCount();++i){
+                const auto* row=list->topLevelItem(i);
+                if(row->checkState(0)==Qt::Unchecked&&row->text(1)==findTool("wavelet")->name&&row->text(2).endsWith(" MB"))
+                    names<<row->text(0).right(8);
+            }
+        };
+        read(0,failed);read(1,old);old.sort();
+        const auto buttons=tabs->widget(1)->findChildren<QPushButton*>();
+        auto* summary=dialog->findChild<QLabel*>("resultCacheSummary");
+        if(buttons.size()==2){
+            buttons[0]->click();
+            status=summary->text().contains("已选 2 项");
+            buttons[1]->click();
+            status=status&&summary->text().contains("已选 0 项");
+        }
+        dialog->reject();
+    });
+    poll.start();
+    host.findChild<QAction*>("manageResultCache")->trigger();
+    require(failed==QStringList{"00000001"}&&old==QStringList{"00000002","00000006"}&&status,
+            "result cache missed task sizes, selection controls or a protected job");
 }
 static void checkObservedWorkflow(Workspace& host,const QDir& dir,const QStringList& args){
     auto source=args.value(2);
@@ -944,6 +1171,150 @@ static void checkObservedWorkflow(Workspace& host,const QDir& dir,const QStringL
         !g["reference_utc_ticks"].toString().isEmpty(),"UI timed sequence derotation range or UTC handoff");
     if(observed)std::cout<<"Observed sample, exact ranking reuse, timed comparisons, and UI derotation preview/run passed\n";
 }
+static void scriptShot(QWidget* w,const QString& name);
+static void checkEmbeddedStackAp(QMdiSubWindow* script,QListWidget* stages){
+    auto* editor=script->findChild<QWidget*>("stackAlignmentView");
+    require(editor&&!editor->property("loaded").toBool(),"AP reference ran before the alignment page opened");
+    stages->setCurrentRow(2);
+    until([&]{return editor->property("loaded").toBool()&&editor->property("apCount").isValid();});
+    const auto reference=editor->property("apReference").toString();
+    const int initial=editor->property("apCount").toInt();
+    require(initial>0&&QFileInfo(reference).isFile()&&editor->property("apCoverage").toDouble()>0,
+            "embedded AP reference, coverage, or automatic points missing");
+    auto* picture=dynamic_cast<ImageView*>(editor->findChild<QWidget*>("stackApPicture"));
+    auto* reset=editor->findChild<QPushButton*>("stackApReset");
+    auto* threshold=script->findChild<QSlider*>("slider_ap-brightness");
+    auto* points=script->findChild<FileParameter*>("file_aps");
+    require(picture&&picture->isVisible()&&reset&&threshold&&points,"embedded AP controls missing");
+    auto* boxes=editor->findChild<QCheckBox*>("stackApOutlines");
+    auto* undo=editor->findChild<QToolButton*>("stackApUndo");
+    auto* redo=editor->findChild<QToolButton*>("stackApRedo");
+    auto* mode=editor->findChild<QComboBox*>("stackApMode");
+    require(boxes&&boxes->isChecked()&&mode&&undo&&redo&&!undo->isEnabled(),"APs must start as squares");
+    auto overlay=picture->grab().toImage();
+    boxes->click();require(overlay!=picture->grab().toImage(),"AP footprint not painted");boxes->click();
+    QTest::keyPress(picture,Qt::Key_Space);
+    require(overlay!=picture->grab().toImage(),"hold to hide markers did not show the raw image");
+    QTest::keyRelease(picture,Qt::Key_Space);
+    require(overlay==picture->grab().toImage(),"AP overlay lost after key release");
+    const auto fit=picture->zoom();
+    editor->findChild<QToolButton*>("stackApZoomIn")->click();
+    require(picture->zoom()>fit,"AP zoom in");
+    editor->findChild<QToolButton*>("stackApFit")->click();
+    require(picture->fitting(),"AP fit");
+    scriptShot(script,"stack-aps");
+    const int original=threshold->value();
+    threshold->setSliderDown(true);threshold->setSliderPosition(threshold->maximum());
+    until([&]{return editor->property("apCount").isValid()&&editor->property("apCount").toInt()==0;});
+    require(editor->property("apReference")==reference&&threshold->isSliderDown(),
+            "embedded AP update reran the reference or blocked until release");
+    threshold->setSliderDown(false);
+    const auto rect=picture->imageRect();
+    const auto start=rect.center(),end=start+QPointF(rect.width()*.12,rect.height()*.10);
+    auto send=[&](QEvent::Type type,QPointF pos,Qt::MouseButton button,Qt::MouseButtons held){
+        QMouseEvent event(type,pos,picture->mapToGlobal(pos),button,held,Qt::NoModifier);
+        QApplication::sendEvent(picture,&event);
+    };
+    send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+    send(QEvent::MouseButtonRelease,start,Qt::LeftButton,Qt::NoButton);
+    require(reset->isEnabled()&&!points->path().isEmpty()&&request(script)->values["aps"]==points->path(),
+            "embedded AP insertion missing from run parameters");
+    const auto first=points->path();
+    const auto added=sms::readAPs(first.toStdWString());
+    send(QEvent::MouseMove,start,Qt::NoButton,Qt::NoButton);
+    require(added.size()==1&&editor->property("hoverAp").toRect().size()==QSize(added[0].size,added[0].size),
+            "hover square did not use the saved AP side length");
+    send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+    send(QEvent::MouseMove,end,Qt::NoButton,Qt::LeftButton);
+    QTest::keyClick(picture,Qt::Key_Escape);
+    send(QEvent::MouseButtonRelease,end,Qt::LeftButton,Qt::NoButton);
+    require(points->path()==first,"Esc failed to cancel the move");
+    send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+    send(QEvent::MouseMove,end,Qt::NoButton,Qt::LeftButton);
+    require(points->path()==first,"embedded AP drag committed before release");
+    send(QEvent::MouseButtonRelease,end,Qt::LeftButton,Qt::NoButton);
+    const auto moved=sms::readAPs(points->path().toStdWString());
+    require(added.size()==1&&moved.size()==1&&added.front().x!=moved.front().x,"embedded AP move failed");
+    const auto second=points->path();
+    QTest::keyClick(picture,Qt::Key_Z,Qt::ControlModifier);
+    until([&]{return points->path()==first&&editor->property("loaded").toBool();});
+    require(redo->isEnabled(),"AP redo disabled");
+    redo->click();until([&]{return points->path()==second&&editor->property("loaded").toBool();});
+    mode->setCurrentIndex(2);
+    send(QEvent::MouseButtonPress,end-QPointF(10,10),Qt::LeftButton,Qt::LeftButton);
+    send(QEvent::MouseButtonRelease,end+QPointF(10,10),Qt::LeftButton,Qt::NoButton);
+    require(editor->property("apCount").toInt()==0,"area delete did not use AP center");
+    undo->click();until([&]{return points->path()==second&&editor->property("loaded").toBool();});
+    mode->setCurrentIndex(1);
+    send(QEvent::MouseButtonPress,rect.topLeft()+QPointF(2,2),Qt::LeftButton,Qt::LeftButton);
+    send(QEvent::MouseButtonRelease,rect.bottomRight()-QPointF(2,2),Qt::LeftButton,Qt::NoButton);
+    require(editor->property("apCount").toInt()>1,"area densification did not add APs");
+    undo->click();until([&]{return points->path()==second&&editor->property("loaded").toBool();});
+    mode->setCurrentIndex(0);
+    send(QEvent::MouseButtonPress,end,Qt::RightButton,Qt::RightButton);
+    send(QEvent::MouseButtonRelease,end,Qt::RightButton,Qt::NoButton);
+    require(editor->property("apCount").toInt()==0,"embedded AP delete failed");
+    reset->click();threshold->setValue(original);
+    until([&]{return points->path().isEmpty()&&editor->property("apCount").toInt()==initial;});
+    require(!reset->isEnabled()&&request(script)->values["aps"].toString().isEmpty()&&
+            editor->property("apReference")==reference,"AP reset did not restore automatic stacking");
+    stages->setCurrentRow(0);
+}
+
+static void checkEmbeddedStackQuality(Workspace& host,const QString& source){
+    // A different range from the formal stack tests the Analyze action itself.
+    auto* panel=host.openTool(*findTool("script-as4"),{{"first",2},{"last",9},{"percent",50.}},source);
+    auto* stages=panel->findChild<QListWidget*>("stackWorkflowSteps");
+    auto* review=panel->findChild<QWidget*>("stackQualityReview");
+    auto* picture=panel->findChild<QWidget*>("stackQualityFrame");
+    auto* analyze=panel->findChild<QPushButton*>("scriptAnalyze");
+    require(stages&&review&&analyze&&picture,"embedded ranking controls missing");
+    analyze->click();
+    until([&]{return panel->property("qualityLoaded").toBool();});
+    auto* plot=review->findChild<QWidget*>("qualityPlot");
+    auto* slider=review->findChild<QSlider*>("qualityPosition");
+    auto* order=review->findChild<QComboBox*>("qualityOrder");
+    auto* use=review->findChild<QPushButton*>("useQualityRank");
+    auto* selection=panel->findChild<QButtonGroup*>("value_selection");
+    require(stages->currentRow()==1&&plot&&plot->isVisible()&&slider&&slider->maximum()==8&&order&&use&&selection,
+            "Analyze did not show the selected 8-frame quality curve in the script");
+    QTest::mouseClick(plot,Qt::LeftButton,{},QPoint(plot->width()-2,plot->height()/2));
+    require(slider->value()==8,"click on quality plot did not select the last rank");
+    const QPointF location=plot->rect().center();
+    QMouseEvent hover(QEvent::MouseMove,location,plot->mapToGlobal(location),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+    QApplication::sendEvent(plot,&hover);
+    require(plot->property("hoverRank").toInt()>0&&plot->property("hoverRank").toInt()<8&&
+            review->property("selectedRank")==8,"hover changed the quality selection");
+    QEvent leave(QEvent::Leave);QApplication::sendEvent(plot,&leave);
+    require(!plot->property("hoverFrame").isValid(),"quality hover not cleared");
+    QTest::keyClick(plot,Qt::Key_Home);QTest::keyClick(plot,Qt::Key_Right);
+    require(slider->value()==2,"keyboard quality selection");
+    slider->setSliderDown(true);slider->setSliderPosition(3);
+    const int active=review->property("selectedFrame").toInt();
+    until([&]{return picture->property("loaded").toBool()&&picture->property("frameNumber").toInt()==active;});
+    require(active>=3&&active<=10&&slider->isSliderDown(),"rank preview used a relative or stale frame");
+    scriptShot(panel,"stack-quality");
+    slider->setSliderDown(false);order->setCurrentIndex(1);
+    require(slider->value()==active-2&&review->property("selectedFrame").toInt()==active,
+            "changing sort order lost the selected source frame");
+    use->click();
+    require(request(panel)->values["top"].toInt()==3&&review->property("retainedFrames").toInt()==3,
+            "global retention used the sequence position instead of the quality rank");
+    auto* jump=review->findChild<QPushButton*>("qualityJumpCut");
+    require(jump&&jump->isEnabled(),"global quality cutoff disabled");
+    slider->setValue(1);jump->click();
+    require(review->property("selectedRank")==3,"cannot locate global cutoff by capture order");
+    selection->button(1)->click();
+    require(request(panel)->values["selection"]=="对齐点局部择优"&&review->property("retainedFrames").toInt()==0,
+            "local AP selection incorrectly retained a single global cut");
+    require(!jump->isEnabled()&&!review->property("cutoffQuality").isValid(),"local AP should have no global cutoff");
+    selection->button(0)->click();
+    auto* pct=review->findChild<QAction*>("qualityKeep25");require(pct,"quality percentage shortcut");
+    pct->trigger();
+    require(request(panel)->values["top"].toInt()==0&&review->property("retainedFrames").toInt()==2,
+            "percentage did not replace manual frame count");
+}
+
 static void checkStackScript(Workspace& host,const QDir& dir,const QStringList& args){
     QString source=args.value(2);
     if(source.isEmpty()){
@@ -961,7 +1332,20 @@ static void checkStackScript(Workspace& host,const QDir& dir,const QStringList& 
     if(!args.value(4).isEmpty())host.resultsDir=args[4];
     host.show();host.openAsset(source);auto* recording=asset(host,source);require(recording,"script input document");
     auto* script=host.openTool(*findTool("script-as4"),{{"last",11},{"percent",50.}},source);
-    require(script->findChild<QTabWidget*>("scriptStages")->count()==3,"script panels missing");
+    auto* tabs=script->findChild<QTabWidget*>("scriptStages");
+    auto* stages=script->findChild<QListWidget*>("stackWorkflowSteps");
+    require(tabs&&stages&&stages->count()==5&&tabs->count()==5&&tabs->tabText(0)=="素材与标定"&&
+        tabs->tabText(1)=="质量与参考帧"&&tabs->tabText(2)=="对齐与叠加"&&tabs->tabText(3)=="高级与校正"&&
+        tabs->tabText(4)=="追加处理","script panels missing");
+    for(int i=0;i<tabs->count();++i)require(!tabs->tabIcon(i).isNull()&&!stages->item(i)->icon().isNull(),
+                                          "missing script stage icon");
+    stages->setCurrentRow(4);
+    require(tabs->currentIndex()==4,"workflow navigation did not open the post-processing page");
+    stages->setCurrentRow(0);
+    require(tabs->widget(0)->findChild<QWidget*>("open_dark")&&tabs->widget(0)->findChild<QWidget*>("open_flat")&&
+        tabs->widget(0)->findChild<QWidget*>("open_defect-map")&&tabs->widget(1)->findChild<QWidget*>("value_pre-gain")&&
+        tabs->widget(2)->findChild<QButtonGroup*>("value_stack-output")&&tabs->widget(3)->findChild<QWidget*>("value_sigma-clip"),
+        "stack script parameters are in the wrong tabs");
     if(args.size()==2){
         auto* toggle=script->findChild<QPushButton*>("previewButton");
         toggle->click();
@@ -978,6 +1362,7 @@ static void checkStackScript(Workspace& host,const QDir& dir,const QStringList& 
         require(!QFileInfo::exists(host.resultsDir),"animation preview wrote to the results folder");
         animatedPreview->click();
     }
+    checkEmbeddedStackAp(script,stages);
     require(drop(request(script).get(),recording),"script drop on sequence");
     until([&]{return script->property("completed").toBool();});
     const auto raw=host.selectedAsset();require(raw.endsWith(".tif",Qt::CaseInsensitive)&&isImage(raw),"missing stacked TIFF");
@@ -985,8 +1370,11 @@ static void checkStackScript(Workspace& host,const QDir& dir,const QStringList& 
         "Stacking script did not pass its default edge alignment setting");
     auto jobs=[&](const QString& id){return QDir(host.resultsDir).entryList({"*-"+id+"-*"},QDir::Dirs,QDir::Name);};
     require(jobs("analyze").size()==1&&jobs("ranked-export").size()==1&&jobs("stack").size()==1,"global ranking stages");
-    const auto best=QDir(host.resultsDir).filePath(jobs("ranked-export").front()+"/ranked-export.ser");
-    QFile selected(best);require(selected.open(QIODevice::ReadOnly)&&selected.read(42).at(38)==6,"wrong number of selected script frames");selected.close();
+    const QDir exportJob(QDir(host.resultsDir).filePath(jobs("ranked-export").front()));
+    const auto exports=exportJob.entryList({"*_ranked-export.ser"},QDir::Files);
+    require(exports.size()==1,"script did not retain the input name in its ranked export");
+    QFile selected(exportJob.filePath(exports.front()));
+    require(selected.open(QIODevice::ReadOnly)&&selected.read(42).at(38)==6,"wrong number of selected script frames");selected.close();
     auto* image=asset(host,raw);require(!drop(request(script).get(),image),"script accepted single image");
     const auto ranking=args.value(3,QDir(host.resultsDir).filePath(jobs("analyze").front()+"/analyze/analysis.json"));
     auto* desk=host.findChild<QMdiArea*>();host.openAsset(ranking);auto* review=desk->activeSubWindow();
@@ -1051,6 +1439,7 @@ static void checkStackScript(Workspace& host,const QDir& dir,const QStringList& 
         quint32 frames=0;header>>frames;require(frames==1021,"wrong frame count for observed quality report");
         std::cout<<"Direct ranked export: "<<frames<<" frames\n";
     }
+    checkEmbeddedStackQuality(host,source);
     std::cout<<"Stacked image: "<<raw.toStdString()<<"\nRanked drizzle image: "<<recipe(final)["input"].toString().toStdString()<<"\n";
 }
 
@@ -1092,9 +1481,11 @@ static void checkDrizzleWorkflow(Workspace& host,const QDir& scratch,const QStri
         require(initialPoints>0&&QFileInfo(reference).isFile(),"automatic AP preview has no reference or points");
         auto* outlines=shared->findChild<QCheckBox*>("automaticApOutlines");
         auto* picture=shared->findChild<QWidget*>("previewPicture");
-        const auto centers=picture->grab().toImage();
+        require(outlines&&outlines->isChecked(),"detached AP editor must default to boxes");
+        const auto squares=picture->grab().toImage();
         outlines->click();
-        require(picture->grab().toImage()!=centers,"showing AP outlines did not update the reference overlay");
+        require(picture->grab().toImage()!=squares,"hiding AP outlines did not update the reference overlay");
+        outlines->click();
         for(const auto* name:{"slider_ap-brightness","slider_ap-contrast","slider_ap-center-brightness"}){
             auto* threshold=panel->findChild<QSlider*>(name);
             const auto original=threshold->value();
@@ -1163,6 +1554,14 @@ static void checkDrizzleWorkflow(Workspace& host,const QDir& scratch,const QStri
             mouse(QEvent::MouseButtonRelease,moved,Qt::LeftButton,Qt::NoButton);
             const auto points=reads();
             require(!has(points,added)&&has(points,moved)&&!has(points,removed),"AP drag did not save the new coordinates");
+            const auto committed=pointsFile->path();
+            auto* inlineUndo=panel->findChild<QToolButton*>("stackApUndo");
+            auto* detachedRedo=shared->findChild<QToolButton*>("apRedo");
+            require(inlineUndo&&inlineUndo->isEnabled()&&detachedRedo,"AP edits missing from shared history");
+            inlineUndo->click();
+            until([&]{return pointsFile->path()==afterClick&&shared->property("loaded").toBool();});
+            detachedRedo->click();
+            until([&]{return pointsFile->path()==committed&&shared->property("loaded").toBool();});
             for(const auto& p:points)expectedPoints.append(QJsonArray{p.x,p.y,p.size});
             expectedCount=int(points.size());
             shared->close();apButton->click();
@@ -1235,13 +1634,299 @@ static void runObservedScript(Workspace& host,const QString& presetPath){
     std::cout<<host.selectedAsset().toStdString()<<"\n";
 }
 
+static void checkWorkspaceComfort(const QDir& dir){
+    const auto config=dir.filePath("comfort.ini");
+    Workspace host(config);host.show();
+    auto* tool=host.openTool(*findTool("stretch"),{{"mid",.23},{"createCopy",false}});
+    auto* mid=tool->findChild<QDoubleSpinBox*>("value_mid");
+    auto* presets=tool->findChild<QToolButton*>("toolPresets")->menu();
+    auto refill=[=]{emit presets->aboutToShow();};
+    refill();
+    bool toolNameSuggested=false;
+    QTimer::singleShot(0,&host,[&]{
+        if(auto* dialog=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){
+            toolNameSuggested=dialog->textValue()==findTool("stretch")->name;
+            dialog->setTextValue("木星柔和");dialog->accept();
+        }
+    });
+    presets->findChild<QAction*>("saveToolPreset")->trigger();
+    require(toolNameSuggested,"new preset did not suggest the tool name");
+    tool->findChild<QPushButton*>("resetParameters")->click();
+    tool->findChild<QCheckBox*>("createCopy")->setChecked(true);
+    refill();
+    auto* load=presets->findChild<QMenu*>("loadToolPreset");
+    require(load->actions().size()==1&&load->actions().front()->text()=="木星柔和","named tool preset was not saved");
+    load->actions().front()->trigger();
+    require(std::abs(mid->value()-.23)<1e-8&&!tool->findChild<QCheckBox*>("createCopy")->isChecked(),"named preset did not restore parameters");
+    bool lastNameSuggested=false;
+    QTimer::singleShot(0,&host,[&]{
+        if(auto* dialog=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){
+            lastNameSuggested=dialog->textValue()=="木星柔和";dialog->reject();
+        }
+    });
+    presets->findChild<QAction*>("saveToolPreset")->trigger();
+    require(lastNameSuggested,"save did not suggest the last loaded preset");
+    auto* other=host.openTool(*findTool("wavelet"));
+    auto* otherMenu=other->findChild<QToolButton*>("toolPresets")->menu();
+    emit otherMenu->aboutToShow();
+    require(otherMenu->findChild<QMenu*>("loadToolPreset")->actions().isEmpty(),"preset leaked to another tool id");
+
+    QImage fixture(8,8,QImage::Format_RGB32);fixture.fill(Qt::darkGray);
+    QStringList paths;
+    for(int i=0;i<12;++i){
+        const auto path=dir.filePath(QString("recent %1.png").arg(i));
+        require(fixture.save(path),"write recent asset");
+        paths<<path;host.openAsset(path);
+    }
+    host.openAsset(paths[4]);
+    auto* recent=host.findChild<QMenu*>("recentAssetFiles");
+    emit recent->aboutToShow();
+    require(recent->actions().front()->data()==paths[4]&&recent->actions().at(1)->data()==paths[11]&&recent->actions().size()==12,
+        "recent asset order, deduplication or limit is wrong");
+    QString error;
+    const auto session=dir.filePath("Recent workspace.ppworkspace");
+    require(host.saveWorkspace(session,error),"save recent workspace");
+    QSettings(config,QSettings::IniFormat).sync();
+    Workspace restored(config);
+    auto* recentSessions=restored.findChild<QMenu*>("recentWorkspaceFiles");
+    auto* restoredRecent=restored.findChild<QMenu*>("recentAssetFiles");
+    require(recentSessions->actions().front()->data()==session&&restoredRecent->actions().front()->data()==paths[4],
+        "recent file menus were not persisted");
+    auto* same=restored.openTool(*findTool("stretch"));
+    auto* sameMenu=same->findChild<QToolButton*>("toolPresets")->menu();emit sameMenu->aboutToShow();
+    require(sameMenu->findChild<QMenu*>("loadToolPreset")->actions().size()==1,"named presets were not persisted");
+    auto* deleteMenu=sameMenu->findChild<QMenu*>("deleteToolPreset");
+    auto removePreset=[&](QMessageBox::StandardButton choice){
+        bool asked=false;
+        QTimer::singleShot(0,&restored,[&]{
+            if(auto* box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())){
+                asked=box->text().contains("木星柔和");box->button(choice)->click();
+            }
+        });
+        deleteMenu->actions().front()->trigger();
+        require(asked,"preset deletion did not ask for confirmation");
+        emit sameMenu->aboutToShow();
+    };
+    removePreset(QMessageBox::Cancel);
+    require(deleteMenu->actions().size()==1,"cancelling preset deletion changed the saved presets");
+    removePreset(QMessageBox::Yes);
+    emit sameMenu->aboutToShow();
+    require(sameMenu->findChild<QMenu*>("loadToolPreset")->actions().isEmpty(),"named preset could not be deleted");
+    restoredRecent->findChild<QAction*>("clearRecent")->trigger();emit restoredRecent->aboutToShow();
+    require(restoredRecent->actions().size()==1&&!restoredRecent->actions().front()->isEnabled()&&
+        recentSessions->actions().front()->data()==session,"clear recent affected the wrong menu");
+    auto* quick=host.findChild<QToolButton*>("quickPrograms");quick->click();
+    auto* programs=host.findChild<QListWidget*>("recentPrograms");
+    require(programs->count()>0&&programs->item(0)->data(Qt::UserRole)=="wavelet","recent tools not updated in the quick section");
+    auto invokeMenu=[&](const QString& menuName,const QString& actionName,const auto& popup){
+        bool invoked=false;
+        QTimer activation;activation.setSingleShot(true);
+        QObject::connect(&activation,&QTimer::timeout,&host,[&]{
+            auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if(!menu)return;
+            if(menu->objectName()==menuName)
+                if(auto* action=menu->findChild<QAction*>(actionName)){action->trigger();invoked=true;}
+            menu->close();
+        });
+        activation.start(0);popup();
+        require(invoked,"popup action was unavailable");
+    };
+    auto* library=host.findChild<QTreeWidget*>("processLibrary");
+    auto* search=host.findChild<QLineEdit*>("processSearch");
+    search->setText("rgb-shift");library->scrollToItem(library->currentItem());
+    auto favorite=[&]{emit library->customContextMenuRequested(library->visualItemRect(library->currentItem()).center());};
+    invokeMenu("programLibraryMenu","toggleProgramFavorite",favorite);
+    auto* favorites=host.findChild<QListWidget*>("favoritePrograms");
+    require(favorites->count()==1&&favorites->item(0)->data(Qt::UserRole)=="rgb-shift","library could not add a favorite");
+    invokeMenu("programLibraryMenu","toggleProgramFavorite",favorite);
+    require(favorites->count()==0&&library->topLevelItemCount()==12,"library could not remove a favorite independently of the categories");
+
+    host.resultsDir=dir.filePath("shortcut-results");
+    host.pin(*findTool("stretch"),{{"mid",.21}},"试算图标");
+    auto* mdi=host.findChild<QMdiArea*>();
+    const auto icons=mdi->viewport()->findChildren<QToolButton*>(QRegularExpression("^desktopShortcut-"),Qt::FindDirectChildrenOnly);
+    const auto icon=std::find_if(icons.begin(),icons.end(),[](const auto* button){return button->toolTip()=="试算图标";});
+    require(icon!=icons.end(),"desktop shortcut is missing");
+    auto iconMenu=[&]{emit (*icon)->customContextMenuRequested((*icon)->rect().center());};
+    invokeMenu("desktopIconMenu","editDesktopIcon",iconMenu);
+    auto* edit=mdi->activeSubWindow();
+    require(edit&&edit->findChild<QPushButton*>("updateDesktopIcon"),"desktop shortcut has no update control");
+    edit->findChild<QDoubleSpinBox*>("value_mid")->setValue(.37);
+    edit->findChild<QPushButton*>("updateDesktopIcon")->click();
+    auto* target=asset(host,paths[4]);
+    auto* picture=target->findChild<QWidget*>("picture");
+    QMimeData mime;mime.setData(mimePin,(*icon)->objectName().toUtf8());
+    const auto point=picture->rect().center();
+    QDragEnterEvent enter(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::ControlModifier);
+    QApplication::sendEvent(picture,&enter);
+    QDropEvent drop(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::ControlModifier);
+    QApplication::sendEvent(picture,&drop);
+    require(enter.isAccepted()&&drop.isAccepted(),"Ctrl shortcut drop was rejected");
+    until([&]{return host.selectedAsset().endsWith("stretch.fits");});
+    require(std::abs(recipe(host.selectedAsset())["parameters"].toObject()["mid"].toDouble()-.37)<1e-8,
+        "Ctrl shortcut did not run with the updated settings");
+}
+
+static void checkReleaseHelp(Workspace& host,const QDir& dir){
+    QSettings settings(dir.filePath("settings.ini"),QSettings::IniFormat);
+    QStringList defaults;
+    for(const auto& pin:settings.value("pins").toList())defaults<<pin.toMap().value("id").toString();
+    require(defaults==QStringList{"script-as4","script-derotation","wavelet","wiener","rgbalign","stretch"},
+        "fresh workspace shortcuts are not the release defaults");
+    auto checkDialog=[&](const QString& actionName,const QString& dialogName,const auto& inspect){
+        auto* action=host.findChild<QAction*>(actionName);
+        require(action,"release help action is missing");
+        bool checked=false;
+        QTimer inspectDialog;inspectDialog.setSingleShot(true);
+        QObject::connect(&inspectDialog,&QTimer::timeout,&host,[&]{
+            if(auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget())){
+                checked=dialog->objectName()==dialogName&&inspect(dialog);
+                dialog->accept();
+            }
+        });
+        inspectDialog.start(0);action->trigger();
+        require(checked,"release help dialog is missing or incomplete");
+    };
+    checkDialog("shortcutGuide","shortcutGuideDialog",[](QDialog* dialog){
+        const auto* guide=dialog->findChild<QTextBrowser*>("shortcutGuideText");
+        if(!guide||!guide->isReadOnly())return false;
+        const auto text=guide->toPlainText();
+        for(const auto* key:{"Ctrl+K","Ctrl+A","Ctrl+S","Ctrl+Shift+S","Ctrl+Z","Ctrl+Y","1 / 0","+ / -","Space","Shift+拖选","Ctrl+拖拽桌面图标"})
+            if(!text.contains(key))return false;
+        return true;
+    });
+    checkDialog("aboutPlanetProcessing","aboutPlanetProcessingDialog",[&](QDialog* dialog){
+        const auto* label=dialog->findChild<QLabel*>("aboutPlanetProcessingText");
+        return label&&label->text().contains("PlanetProcessing "+QStringLiteral(PP_VERSION_STRING))&&label->text().contains("MIT")&&
+            label->text().contains("第三方")&&host.windowTitle().contains(QStringLiteral(PP_VERSION_STRING))&&
+            dialog->findChild<QPushButton*>("openLicense")&&dialog->findChild<QPushButton*>("openThirdPartyNotices");
+    });
+    require(host.findChild<QAction*>("quickStartGuide"),"quick start action was not installed");
+    const auto saveAs=QKeySequence(Qt::CTRL|Qt::SHIFT|Qt::Key_S);
+    int matching=0;
+    for(auto* action:host.findChildren<QAction*>())if(action->shortcuts().contains(saveAs))++matching;
+    require(matching==1,"workspace Save As shortcut is ambiguous");
+}
+
+static void scriptShot(QWidget* w,const QString& name){
+    const auto dir=qEnvironmentVariable("PP_SCRIPT_SHOTS");
+    if(!dir.isEmpty()){
+        QApplication::processEvents();
+        require(w->grab().save(QDir(dir).filePath(name+".png")),"save script capture");
+    }
+}
+
+static void checkScriptStudio(Workspace& host,const QDir& dir,const QString& a){
+    const auto write=[&](const QString& name,const QByteArray& data){
+        QFile file(dir.filePath(name));require(file.open(QIODevice::WriteOnly)&&file.write(data)==data.size(),"script file");
+        return file.fileName();
+    };
+    const auto json=write("flow.json",R"([{"id":"menu-invert","name":"反转亮度","values":{}},{"id":"wavelet","name":"小波锐化","values":{"hfGain":"120"}}])");
+    const auto xml=write("tone.xml","<imppg><tone_curve smooth='false'>0;0;1;0.75;</tone_curve></imppg>");
+    const auto lua=write("sample.lua","local im=imppg.load_image(PP_INPUT); im:multiply(0.7); return im");
+    host.show();host.openAsset(a);auto* doc=asset(host,a);
+    require(doc,"script studio source not opened");
+    until([&]{return doc->property("loaded").toBool();});
+    auto* usm=host.openTool(*findTool("unsharp"));
+    auto* wavelet=host.openTool(*findTool("wavelet"),{{"hfGain",139}});
+    auto* crop=host.openTool(*findTool("crop"),{{"crop-x",3},{"crop-y",5},{"crop-width",42},{"crop-height",32}});
+    auto* preparation=host.openTool(*findTool("script-preprocess"));
+    auto* prepSteps=preparation->findChild<QListWidget*>("sequenceScriptSteps");
+    require(dropAt(request(crop).get(),preparation->widget())&&prepSteps->currentRow()==2&&
+            request(preparation)->values["crop-width"]==42&&request(preparation)->values["use-crop"]=="启用",
+            "crop instance did not configure the matching preprocessing stage");
+    auto* bin=host.openTool(*findTool("menu-bin"),{{"factor",3}});
+    require(dropAt(request(bin).get(),preparation->widget())&&prepSteps->currentRow()==3&&
+            request(preparation)->values["bin-factor"]==3,"bin stage handoff");
+    auto* sun=host.openTool(*findTool("script-solar-timelapse"));
+    require(dropAt(request(crop).get(),sun->widget())&&request(sun)->values["enable-crop"]=="1"&&
+            request(sun)->values["crop-x"]==3,"solar geometry handoff");
+    auto* standalone=host.openTool(*findTool("stack"),{{"percent",27.},{"ap-size",48}});
+    auto* stack=host.openTool(*findTool("script-as4"));
+    require(dropAt(request(standalone).get(),stack->widget())&&request(stack)->values["percent"].toDouble()==27.&&
+            request(stack)->values["selection"]=="对齐点局部择优","standalone stack handoff");
+    auto* rotate=host.openTool(*findTool("script-derotation"));
+    auto* measure=host.openTool(*findTool("derotation-calibrate"),{{"target","Mars"}});
+    require(dropAt(request(measure).get(),rotate->widget())&&request(rotate)->values["target"]=="Mars",
+            "calibration settings handoff");
+    require(!dropAt(request(crop).get(),rotate->widget()),"unrelated stage accepted crop");
+    for(auto* w:{crop,bin,sun,standalone,stack,measure,rotate,preparation})w->close();
+    QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    auto* other=host.openTool(*findTool("process-container"));
+    auto* chain=other->findChild<QListWidget*>("containerList");
+    require(chain&&dropAt(request(wavelet).get(),chain->viewport())&&dropAt(request(usm).get(),chain->viewport()),"build chain");
+    for(const QString path:{json,xml,lua}){
+        const auto id=path==json?"wj-macro":"imppg-original";
+        auto* script=host.openTool(*findTool(id),{{"preset",path}},a);
+        auto* steps=script->findChild<QListWidget*>("fileScriptSteps");
+        auto* picture=script->findChild<QWidget*>("fileScriptInput");
+        auto* text=script->findChild<QPlainTextEdit*>("fileScriptText");
+        require(steps&&picture&&text&&steps->count()==3,"file script stages");
+        until([&]{return picture->property("loaded").toBool();});
+        if(path==json){
+            auto* canvas=picture->findChild<QWidget*>("scriptImageView");
+            require(canvas,"missing file input zoom view");
+            QTest::keyClick(canvas,Qt::Key_1);
+            until([&]{return !picture->property("fitMode").toBool()&&picture->property("zoomScale").toDouble()==1.;});
+            QTest::keyClick(canvas,Qt::Key_0);
+            require(picture->property("fitMode").toBool(),"input preview did not return to fit");
+            scriptShot(script,"file-input");
+        }
+        steps->setCurrentRow(1);
+        if(path==json){
+            auto* flow=script->findChild<QListWidget*>("fileRecipeSteps");require(flow&&flow->count()==2,"JSON step count");
+            flow->setCurrentRow(1);require(text->toPlainText().contains("hfGain"),"JSON parameter view stale");
+            scriptShot(script,"file-inspection");
+            flow->setCurrentRow(0);
+            auto* previous=script->findChild<QToolButton*>("previewFilePrevious");
+            auto* next=script->findChild<QToolButton*>("previewFileNext");
+            require(previous&&next&&!previous->isEnabled()&&next->isEnabled(),"step preview navigation unavailable");
+            next->click();
+            require(flow->currentRow()==1&&!next->isEnabled()&&previous->isEnabled(),"next step preview selection");
+            auto* pv=host.findChild<QMdiSubWindow*>("sharedPreview");
+            until([&]{return pv&&pv->property("loaded").toBool();});pv->close();
+        }else require(text->toPlainText().contains(path==xml?"tone_curve":"multiply"),"script source inspection");
+        steps->setCurrentRow(2);
+        auto* list=script->findChild<QListWidget*>("scriptPostSteps");require(list&&list->isVisible(),"file script post list unavailable");
+        require(dropAt(request(other).get(),list->viewport())&&list->count()==2,"drop whole process container");
+        require(!dropAt(request(script).get(),list->viewport())&&list->count()==2,"recursive script drop");
+        list->setCurrentRow(1);script->findChild<QPushButton*>("scriptPostUp")->click();
+        list->item(0)->setCheckState(Qt::Unchecked);
+        require(script->findChild<QLabel*>("scriptPostSummary")->text().contains("1/2"),"effect count stale");
+        auto payload=request(script);
+        const auto recipe=payload->values["post-steps"].toList();
+        require(recipe.size()==2&&recipe[0].toMap()["id"]=="unsharp"&&!recipe[0].toMap()["enabled"].toBool()
+            &&recipe[1].toMap()["values"].toMap()["hfGain"].toInt()==139,"reordered script snapshot");
+        scriptShot(script,"post-effects");
+        if(path==json){
+            list->setCurrentRow(1);
+            script->findChild<QPushButton*>("previewPostPrefix")->click();
+            auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+            until([&]{return preview&&preview->property("loaded").toBool();});
+            require(request(script)->values["post-steps"].toList()==recipe,"preview changed saved script");
+            preview->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+            QString error;const auto project=dir.filePath("effects.ppworkspace");
+            require(host.saveWorkspace(project,error),"save file script workspace");
+            Workspace second(dir.filePath("roundtrip.ini"));second.show();
+            require(second.loadWorkspace(project,error),"restore file script workspace");
+            auto* restored=second.findChild<QListWidget*>("scriptPostSteps");
+            require(restored&&restored->count()==2&&restored->item(0)->checkState()==Qt::Unchecked,
+                    "file script effects lost in workspace");
+        }
+        script->findChild<QPushButton*>("resetParameters")->click();
+        require(list->count()==0,"reset must clear all effects");
+        script->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    }
+}
+
 static void checkLibrary(Workspace& host) {
     host.show();
     auto* library=host.findChild<QTreeWidget*>("processLibrary");
     auto* search=host.findChild<QLineEdit*>("processSearch");
     auto* desk=host.findChild<QMdiArea*>();
-    const QSet<QString> legacy{"wj-original","wj-measure","wj-image-derotation","wj-rgb-derotation","wj-video-derotation",
-                               "best","ranked-export","astro-original","imppg-channel","diskgrid"};
+    require(library->topLevelItemCount()==12,"quick tools altered the 12 library categories");
+    const auto marked=[](const QString& name){return name.endsWith("（实验）")&&name.count("（实验）")==1;};
+    const auto clean=[](const QString& name){return !name.contains("（实验）");};
     QSet<QString> opened;
     for(int i=0;i<library->topLevelItemCount();++i){
         auto* group=library->topLevelItem(i);
@@ -1249,16 +1934,19 @@ static void checkLibrary(Workspace& host) {
             auto* item=group->child(j);
             const auto primary=item->data(0,Qt::UserRole+1).toString();
             const auto* family=modesFor(primary);
+            require(clean(item->text(0)),"library entry has unexpected experimental suffix");
             for(const auto& id:family?family->ids:QStringList{primary}){
                 const auto* tool=findTool(id);
                 require(tool&&tool->group==group->text(0),"mode in wrong library category");
-                require(!opened.contains(id)&&!legacy.contains(id),"duplicate or obsolete library entry");
+                require(!opened.contains(id)&&!isCompatibilityTool(id),"duplicate or obsolete library entry");
                 search->setText(id);
                 require(library->currentItem()==item&&!item->isHidden()&&item->data(0,Qt::UserRole)==id,
                         qPrintable("wrong search result for "+id));
                 emit search->returnPressed();
                 auto* window=desk->activeSubWindow();
                 require(window,"library search did not open a window");
+                require(tool->experimental?marked(window->windowTitle()):clean(window->windowTitle()),
+                        qPrintable("program window experimental suffix mismatch for "+id));
                 FormState* state=nullptr;
                 for(auto* child:window->children())if(auto* form=dynamic_cast<FormState*>(child))state=form;
                 require(state&&state->id==id,qPrintable("opened wrong form for "+id));
@@ -1266,6 +1954,12 @@ static void checkLibrary(Workspace& host) {
                     auto* modes=window->findChild<QComboBox*>("processMode");
                     require(modes&&modes->count()==family->ids.size()&&modes->currentIndex()==family->ids.indexOf(id),
                             qPrintable("wrong selected mode for "+id));
+                    for(int index=0;index<modes->count();++index){
+                        const auto* modeTool=findTool(modes->itemData(index).toString());
+                        require(!modes->itemIcon(index).isNull(),"missing process mode icon");
+                        require(modeTool&&(modeTool->experimental?marked(modes->itemText(index)):clean(modes->itemText(index))),
+                                "mode experimental suffix mismatch");
+                    }
                 }
                 opened.insert(id);
                 std::cout<<"LIBRARY "<<QJsonDocument(QJsonObject{{"group",tool->group},{"entry",item->text(0)},
@@ -1275,13 +1969,75 @@ static void checkLibrary(Workspace& host) {
             }
         }
     }
-    for(const auto& t:catalog()+containerTools()+scriptTools()+observingTools()+QVector<Tool>{ephemerisTool(),ephemerisTableTool()})
-        require(opened.contains(t.id)||legacy.contains(t.id),qPrintable("missing library program "+t.id));
+    for(const auto& t:catalog()+containerTools()+scriptTools()+observingTools()+QVector<Tool>{ephemerisTool(),ephemerisTableTool()}){
+        require(opened.contains(t.id)||isCompatibilityTool(t.id),qPrintable("missing library program "+t.id));
+        require(t.experimental?marked(t.name):clean(t.name),qPrintable("program name experimental suffix mismatch "+t.id));
+    }
+    search->setText("RGB 通道微调");
+    require(library->currentItem()&&library->currentItem()->data(0,Qt::UserRole)=="rgb-shift","search by unsuffixed mode name");
     search->setText("盘面自动测量");
     require(library->currentItem()&&library->currentItem()->data(0,Qt::UserRole)=="disk-calibration","disk measurement search");
     search->clear();
     for(QTreeWidgetItemIterator it(library);*it;++it)
         require(!(*it)->isHidden()&&(*it)->data(0,Qt::UserRole)==(*it)->data(0,Qt::UserRole+1),"clearing search left a mode selected");
+
+    QTemporaryDir temp;
+    require(temp.isValid(),"temporary shortcut settings directory");
+    auto* hint=host.findChild<QLabel*>("processSearchHint");
+    auto* matches=host.findChild<QListWidget*>("workspaceSearchMatches");
+    auto* before=library->topLevelItem(0)->child(0);
+    auto* folded=library->topLevelItem(3);
+    library->setCurrentItem(before);folded->setExpanded(false);
+    auto selected=[&]{return library->currentItem()?library->currentItem()->data(0,Qt::UserRole).toString():QString();};
+    search->setFocus();search->setText("去网格");
+    require(selected()=="panel-notch"&&folded->isExpanded()&&hint->text().contains("1/1")&&
+            hint->text().contains("傅里叶周期噪声抑制"),"alias did not reveal the matching grouped mode");
+    search->setText("去薄云");require(selected()=="solar-photometry","cloud correction alias");
+    search->setText("修自转 RGB");require(selected()=="derotate-rgb","derotation mode alias");
+    search->setText("太阳延时");require(selected()=="script-solar-timelapse","timelapse alias");
+    search->setText("容器");require(selected()=="image-container"&&hint->text().contains("1/2"),"program count");
+    QTest::keyClick(search,Qt::Key_Up);
+    require(selected()=="process-container"&&hint->text().contains("2/2"),"up arrow did not wrap to the last program");
+    QTest::keyClick(search,Qt::Key_Down);require(selected()=="image-container","down arrow did not wrap");
+    QTest::keyClick(search,Qt::Key_Down);QTest::keyClick(search,Qt::Key_Return);
+    auto* program=desk->activeSubWindow();
+    require(program&&program->widget()->objectName()=="process-container","Enter opened a different program");
+    program->close();search->setFocus();
+    search->setText("没有这样的程序");QTest::keyClick(search,Qt::Key_Down);
+    require(!library->currentItem()&&hint->text().contains("没有匹配"),"no-match navigation selected a hidden row");
+    search->setText("去网格");QTest::keyClick(search,Qt::Key_Escape);
+    require(search->text().isEmpty()&&hint->isHidden()&&!folded->isExpanded()&&library->currentItem()==before,
+            "Escape failed to restore the previous category expansion and selection");
+    QMenu probe("检索测试");host.menuBar()->addMenu(&probe);
+    bool called=false;probe.addAction("第一项");probe.addAction("第二项",&probe,[&]{called=true;});
+    search->setText("去网格");search->setText(">检索测试");QTest::keyClick(search,Qt::Key_Down);
+    require(matches->currentRow()==1&&hint->text().contains("命令 2/2"),"command navigation");
+    QTest::keyClick(search,Qt::Key_Return);
+    require(called&&search->text().isEmpty()&&!folded->isExpanded(),"command invocation did not restore the tree");
+    QImage fixture(32,32,QImage::Format_RGB32);fixture.fill(Qt::darkCyan);
+    for(const auto& name:{"检索素材A.png","检索素材B.png"}){
+        const auto file=temp.filePath(name);require(fixture.save(file),"search image fixture");host.openAsset(file);
+        until([&]{return asset(host,file)->property("loaded").toBool();});
+    }
+    search->setFocus();search->setText("@检索素材");QTest::keyClick(search,Qt::Key_Down);
+    require(matches->currentRow()==1&&hint->text().contains("素材 2/2"),"asset navigation");
+    const auto target=matches->currentItem()->data(Qt::UserRole).toString();
+    QTest::keyClick(search,Qt::Key_Return);
+    require(search->text().isEmpty()&&host.selectedAsset()==target,"Enter did not activate the selected asset");
+    for(const auto& path:host.assets())if(path.startsWith(temp.path()+"/"))asset(host,path)->close();
+    const auto settingsPath=temp.filePath("legacy.ini");
+    QSettings settings(settingsPath,QSettings::IniFormat);
+    settings.setValue("pins",QVariantList{
+        QVariantMap{{"id","analyze"},{"label","帧质量与择优导出（实验）"}},
+        QVariantMap{{"id","stack"},{"label","月面流程"}}});
+    settings.sync();
+    Workspace restored(settingsPath);
+    const auto pins=restored.findChild<QMdiArea*>()->viewport()->findChildren<QToolButton*>(QString(),Qt::FindDirectChildrenOnly);
+    require(std::any_of(pins.cbegin(),pins.cend(),[&](auto* button){
+        return button->toolTip()=="帧质量与择优导出"&&clean(button->text());
+    }),"old experimental shortcut name did not migrate cleanly");
+    require(std::any_of(pins.cbegin(),pins.cend(),[](auto* button){return button->text()=="月面流程";}),
+            "custom shortcut name was changed");
 }
 
 static int checkCompressedStack(Workspace& host,const QDir& dir,QString video) {
@@ -1315,18 +2071,689 @@ static int checkCompressedStack(Workspace& host,const QDir& dir,QString video) {
     return 0;
 }
 
+static void checkSolarScreenScrolling(Workspace& host,const QDir& dir,const QStringList& sourceFrames){
+    const auto path=dir.filePath("long-screening.smslist");
+    QFile manifest(path);require(manifest.open(QIODevice::WriteOnly),"cannot write long screening fixture");
+    for(int i=0;i<120;++i)manifest.write((sourceFrames.at(i%sourceFrames.size())+'\n').toUtf8());
+    manifest.close();
+    auto* window=host.openTool(*findTool("solar-screen"),{{"screen-mode","manual"}},path);
+    auto* table=window->findChild<QTableView*>("solarScreenFrames");
+    auto* picture=window->findChild<QWidget*>("solarScreenPicture");
+    require(table&&picture,"manual screening needs an inline frame preview");
+    until([&]{return table->isVisible()&&table->model()->rowCount()==120&&picture->property("previewedFrame").toInt()==1;});
+    table->setFocus();
+    auto scroll=[](QWidget* widget,int notches){
+        const auto point=widget->rect().center();
+        QWheelEvent event(point,widget->mapToGlobal(point),{},QPoint(0,notches*120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+        QApplication::sendEvent(widget,&event);
+    };
+    scroll(table->viewport(),-3);
+    require(table->verticalScrollBar()->value()>0&&table->currentIndex().row()==0,"wheel did not scroll the table independently of selection");
+    const QPoint pick(table->columnViewportPosition(1)+5,table->viewport()->height()/2);
+    const int destination=table->indexAt(pick).row();
+    require(destination>1,"long list did not reveal later frames");
+    QTest::mouseClick(table->viewport(),Qt::LeftButton,Qt::ShiftModifier,pick);
+    require(table->selectionModel()->selectedRows().size()==destination+1,"shift selection lost its anchor while scrolling");
+    until([&]{return picture->property("previewedFrame").toInt()==destination+1;});
+    scroll(picture,-1);
+    require(table->currentIndex().row()==destination+1,"wheel over the preview did not step to the next frame");
+    require(picture->property("previewedFrame").toInt()>0,"new selection cleared the displayed frame while decoding");
+    until([&]{return picture->property("previewedFrame").toInt()==destination+2;});
+    QTest::keyClick(table,Qt::Key_Up);
+    require(table->currentIndex().row()==destination&&picture->property("previewedFrame").toInt()==destination+1,
+        "returning to a cached frame did not display it immediately");
+    const auto* popup=host.findChild<QMdiSubWindow*>("sharedPreview");
+    require(!popup||!popup->isVisible(),"screening preview opened a window over the checklist");
+    window->close();
+}
+
+static void checkManualSolarScreen(Workspace& host,const QDir& dir,const QString& source){
+    const auto& tool=*findTool("script-solar-timelapse");
+    auto* window=host.openTool(tool,{{"reference",2},{"enable-align","0"},{"enable-photometry","0"},
+        {"enable-curve","0"},{"enable-detail","0"},{"enable-export","0"}},source);
+    auto* steps=window->findChild<QListWidget*>("solarWorkflowSteps");
+    auto* mode=window->findChild<QButtonGroup*>("value_screen-mode");
+    auto* table=window->findChild<QTableView*>("solarScreenFrames");
+    require(mode&&table&&steps,"missing manual frame controls");
+    mode->button(1)->click();
+    until([&]{return table->isVisible()&&table->model()->rowCount()>=4;});
+    require(steps->item(0)->checkState()==Qt::Checked,"selecting manual mode did not enable screening");
+    auto* frames=table->model();
+    const int total=frames->rowCount();
+    const auto secondPath=frames->index(1,2).data(Qt::ToolTipRole).toString();
+    table->setCurrentIndex(frames->index(1,2));
+    auto* picture=window->findChild<QWidget*>("solarScreenPicture");
+    until([&]{return picture&&picture->property("previewedFrame").toInt()==2;});
+    auto excluded=[window]{return request(window)->values["screen-selection"].toMap()["excluded"].toString();};
+    table->setFocus();
+    QTest::keyClick(table,Qt::Key_X);
+    require(table->currentIndex().row()==2&&excluded()=="2","keyboard reject did not advance");
+    QTest::keyClick(table,Qt::Key_R);
+    until([&]{return window->findChild<QSpinBox*>("solarReference")->value()==3;});
+    QTest::keyClick(table,Qt::Key_BracketLeft);
+    require(table->currentIndex().row()==1,"cannot find a rejected frame");
+    QTest::keyClick(table,Qt::Key_R);
+    require(request(window)->values["reference"].toInt()==3,"reference set to excluded frame");
+    QTest::keyClick(table,Qt::Key_Space);
+    require(excluded().isEmpty()&&table->currentIndex().row()==1,"toggle must not advance");
+    QTest::keyClick(table,Qt::Key_Z,Qt::ControlModifier);require(excluded()=="2","local screening undo");
+    QTest::keyClick(table,Qt::Key_Y,Qt::ControlModifier);require(excluded().isEmpty(),"local screening redo");
+    window->findChild<QPushButton*>("solarSetReference")->click();
+    until([&]{return request(window)->values["reference"].toInt()==2;});
+    QTest::keyClick(table,Qt::Key_P);
+    require(table->currentIndex().row()==2&&excluded().isEmpty(),"keep and advance");
+    table->setCurrentIndex(frames->index(1,2));
+    require(frames->setData(frames->index(1,0),Qt::Unchecked,Qt::CheckStateRole),"exclude checkbox rejected edit");
+    table->selectRow(2);
+    window->findChild<QPushButton*>("solarExcludeFrames")->click();
+    auto selected=[window]{return request(window)->values["screen-selection"].toMap();};
+    require(selected()["excluded"]=="2-3"&&selected()["count"]==total,"manual frame selection did not retain original indices");
+    window->findChild<QPushButton*>("solarRestoreFrames")->click();
+    require(selected()["excluded"]=="2","restore selected frame failed");
+    window->findChild<QPushButton*>("solarExcludeFrames")->click();
+
+    const auto recipe=solarAnimationStages({&tool,request(window)->values},false);
+    require(recipe.size()==1&&recipe.front().tool->id=="solar-screen"&&
+        recipe.front().values["preview-frames"]==solarAnimationSampleFrames,"dynamic preview must use manual selections before sampling");
+    require(!solarFrameExclusionRecord(recipe.front().values,source).isEmpty()&&
+        solarFrameExclusionRecord(recipe.front().values,dir.absolutePath()).isEmpty(),"frame choices must be bound to the input sequence");
+    steps->setCurrentRow(7);
+    window->findChild<QPushButton*>("solarPreviewAnimation")->click();
+    auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+    require(preview,"dynamic screening preview did not open");
+    auto* seek=preview->findChild<QSlider*>("previewSeek");
+    until([&]{return preview->property("loaded").toBool()&&seek->isVisible()&&seek->maximum()==total-2;},
+        std::source_location::current(),30000);
+    preview->close();
+
+    auto* run=window->findChild<QPushButton*>("run");
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),30000);
+    const auto output=host.selectedAsset();
+    require(output.endsWith("screened.smslist"),"manual screening did not publish a sequence");
+    QFile manifest(output);require(manifest.open(QIODevice::ReadOnly),"manual screening list unreadable");
+    auto lines=QString::fromUtf8(manifest.readAll()).split('\n',Qt::SkipEmptyParts);
+    require(lines.takeFirst()=="# pp-reference 1","excluded reference was not remapped to the nearest retained frame");
+    QStringList originals;
+    for(int i=1;i<=total;++i)if(i!=2&&i!=3)originals<<QString::number(i);
+    require(lines.takeFirst()=="# pp-originals "+originals.join(' '),"original indices changed by screening");
+    require(lines.size()==total-2&&!lines.contains(secondPath),"formal workflow did not exclude the selected frames");
+    std::cout<<"Manual solar screening retained "<<lines.size()<<" / "<<total<<" frames.\n";
+    QStringList sourceFrames;
+    for(int row=0;row<total;++row)sourceFrames<<frames->index(row,2).data(Qt::ToolTipRole).toString();
+    checkSolarScreenScrolling(host,dir,sourceFrames);
+}
+
+static void checkSolarAdaptivePreview(Workspace& host,const QDir& dir){
+    const auto first=dir.filePath("adaptive-rgb.fits"),second=dir.filePath("adaptive-mono.fits");
+    sms::writeFits(first.toStdWString(),sms::Image(83,73,3,.38f));
+    sms::writeFits(second.toStdWString(),sms::Image(47,31,1,.28f));
+    const auto list=dir.filePath("adaptive-solar.smslist");
+    QFile manifest(list);require(manifest.open(QIODevice::WriteOnly),"could not write the mixed solar list");
+    manifest.write("adaptive-rgb.fits\nadaptive-mono.fits\nmissing-solar.fits\n");manifest.close();
+    auto* window=host.openTool(*findTool("script-solar-timelapse"),{{"reference",2}},list);
+    auto* reference=window->findChild<QSpinBox*>("solarReference");
+    window->findChild<QPushButton*>("solarPreviewFrame")->click();
+    auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+    auto* problem=preview->findChild<QLabel*>("previewFrameProblem");
+    auto* view=static_cast<ImageView*>(preview->findChild<QWidget*>("previewPicture"));
+    require(problem&&view,"missing adaptive preview controls");
+    until([&]{return preview->property("loaded").toBool()&&preview->property("rasterSize")==QSize(47,31);});
+    const auto last=view->currentFrame();
+    reference->setValue(3);
+    until([&]{return problem->isVisible();});
+    require(problem->text().contains("切换到其他帧")&&view->isVisible()&&view->currentFrame()==last,
+        "An unreadable frame must preserve the last image and show a useful recovery message");
+    reference->setValue(1);
+    until([&]{return preview->property("loaded").toBool()&&preview->property("rasterSize")==QSize(83,73)&&!problem->isVisible();});
+    preview->close();window->close();
+
+    require(manifest.open(QIODevice::WriteOnly|QIODevice::Truncate),"could not update the mixed solar list");
+    manifest.write("adaptive-rgb.fits\nadaptive-mono.fits\n");manifest.close();
+    auto* animator=host.openTool(*findTool("animate"),{{"format","gif"},{"width",83},{"passthrough","启用"}},list);
+    auto* run=animator->findChild<QPushButton*>("run");run->click();
+    until([&]{return run->isEnabled()&&animator->property("completed").toBool();});
+    const QDir movieRoot(dir.filePath("PlanetProcessing"));
+    QDirIterator outputs(movieRoot.path(),{"animation.gif"},QDir::Files,QDirIterator::Subdirectories);
+    require(outputs.hasNext(),"mixed-size frames must export to GIF beside the source list");
+    const auto animation=outputs.next();
+    QMdiSubWindow* movie=nullptr;
+    until([&]{
+        for(auto* window:host.findChildren<QMdiSubWindow*>("exportedAnimation"))
+            if(window->property("animationPath")==animation&&window->isVisible()){movie=window;return true;}
+        return false;
+    });
+    auto* next=movie->findChild<QPushButton*>("previewNext");
+    auto* pixels=static_cast<ImageView*>(movie->findChild<QWidget*>("exportedAnimationPicture"));
+    until([&]{return pixels->isVisible()&&next->isEnabled();});
+    next->click();until([&]{return pixels->property("frameIndex").toInt()==1;});
+    const auto image=pixels->currentFrame();
+    require(image.size()==QSize(83,73)&&image.pixelColor(0,0).value()<image.pixelColor(image.rect().center()).value(),
+            "the smaller frame should be centered on the video canvas");
+    movie->close();animator->close();
+}
+
+static void checkSolarGradient(Workspace& host,const QDir& dir,QString source,const QString& output){
+    host.show();
+    if(source.isEmpty()){
+        source=dir.filePath("ha4");
+        require(QDir().mkpath(source),"test directory");
+        for(int k=0;k<3;++k){
+            sms::Image im(156,152,1);
+            for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x)
+                im.at(x,y)=std::hypot(x-78,y-76)<60?.32f+.12f*x/im.w+.003f*((x+y+k)%2):0.f;
+            sms::writeFits(QDir(source).filePath(QString("sun-%1.fits").arg(k)).toStdWString(),im,sms::Observation{});
+        }
+    }
+    if(!output.isEmpty()){host.resultsDir=output;QDir().mkpath(output);}
+    const auto& tool=*findTool("script-solar-timelapse");
+    auto* window=host.openTool(tool,{},source);
+    auto* menu=window->findChild<QToolButton*>("solarWorkflowPresets")->menu();
+    auto* pages=window->findChild<QListWidget*>("solarWorkflowSteps");
+    auto* gradient=window->findChild<GradientMapControl*>();
+    auto* presets=gradient->findChild<QComboBox*>("gradientPresets");
+    const auto startup=request(window)->values;
+    require(presets->currentText()=="Hα 绛红橙金"&&startup["map-adapt"]=="1"&&startup["enable-colorize"]=="1"&&
+        startup["north-mode"]=="gong"&&startup["enable-geometry"]=="1"&&startup["export-fps"]==60&&
+        startup["export-format"]=="mp4,gif,png"&&startup["export-gif-mb"]==20&&startup["export-gif-width"]==640&&
+        startup["export-gif-auto-fps"]=="1","new H-alpha script lost its default preset");
+    require(menu->actions().first()->text().contains("绛红橙金"),"default H-alpha preset is not first");
+    auto* action=menu->actions().at(1);
+    action->trigger();
+    const auto initial=gradient->value();
+    require(presets->currentText()=="Hα 四点橙金"&&
+        QJsonDocument::fromJson(initial.toUtf8()).array().size()==4,"four-stop default");
+    const int xihe=presets->findText("Hα 羲和号风格");
+    require(xihe>0,"Xihe palette missing");
+    presets->activated(xihe);
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()==13,"Xihe stops changed");
+    const int old=presets->findText("Hα 橙红");
+    require(old>0,"original palette missing");
+    presets->activated(old);
+    const auto legacy=gradient->value();
+    require(action->text().contains("四点橙金"),"four-stop workflow missing");
+    action->trigger();
+    pages->setCurrentRow(1);
+    auto selectAlignment=[&](QString label,QString mode){
+        for(auto* radio:window->findChildren<QRadioButton*>())if(radio->text()==label){radio->click();break;}
+        require(request(window)->values["align-mode"]==mode,"alignment mode not applied");
+    };
+    auto* radius=window->findChild<QSlider*>("slider_jitter-radius");
+    require(radius,"missing neighbor smoothing radius");
+    selectAlignment("局部相位相关","texture");
+    until([&]{return !radius->isVisible();});
+    const auto localStages=solarAnimationStages({&tool,request(window)->values},true);
+    require(!localStages.empty()&&localStages.first().values["meridian-flip"]=="0","local alignment cannot infer a full-disk flip");
+    selectAlignment("整盘 + 邻帧互相关","hybrid");
+    until([&]{return radius->isVisible();});
+    const auto full=solarAnimationStages({&tool,request(window)->values},true);
+    require(!full.empty()&&full.front().tool->id=="solar-photometry"&&
+        full.front().values["mode"]=="hybrid"&&full.front().values["jitter-radius"].toInt()==10&&
+        full.front().values["meridian-flip"]=="1",
+        "adjacent correction parameters not forwarded");
+    if(!output.isEmpty())window->grab().save(QDir(output).filePath("alignment.png"));
+    if(!QCoreApplication::arguments().contains("hybrid")){
+        selectAlignment("整盘轮廓","disk");
+        until([&]{return !radius->isVisible();});
+    }
+    const auto params=request(window)->values;
+    const auto steps=solarPreviewStages({&tool,params});
+    require(steps.size()==4&&steps[0].tool->id=="stretch"&&steps[1].tool->id=="panel-notch"&&
+            steps[2].tool->id=="wavelet"&&steps[3].tool->id=="solar-colorize","solar workflow order");
+    const auto& wave=steps[2].values;
+    require(wave["hfSize"]==1.&&wave["lfSize"]==1.5&&wave["hfGain"]==400&&wave["lfGain"]==400,"double wavelet levels");
+    const auto& grid=steps[1].values;
+    require(grid["fx"]==.5&&grid["fy"]==.5&&QJsonDocument::fromJson(grid["notches"].toByteArray()).array().size()==2,"grid peaks");
+    require(presets->currentText()=="Hα 四点橙金"&&gradient->value()==initial&&gradient->value()!=legacy&&
+        gradient->value()==steps[3].values["gradient-stops"],"workflow palette");
+    pages->setCurrentRow(5);
+    auto* levels=window->findChild<QWidget*>("gradientLevels");
+    until([&]{return levels->isVisible()&&levels->property("histogramReady").toBool();},std::source_location::current(),30000);
+    auto* in=levels->findChild<QWidget*>("inputLevelsStrip");
+    auto* out=levels->findChild<QWidget*>("outputLevelsStrip");
+    QTest::mouseClick(in,Qt::LeftButton,{},QPoint(in->width()/10,in->height()-5));
+    QTest::mouseClick(out,Qt::LeftButton,{},QPoint(out->width()*4/5,out->height()-5));
+    levels->findChild<QDoubleSpinBox*>("value_map-gamma")->setValue(1.23);
+    const auto mapped=request(window)->values;
+    require(mapped["map-black"].toDouble()>0&&mapped["map-out-white"].toDouble()<255&&mapped["map-gamma"]==1.23,"levels handles did not reach drag payload");
+    auto* standalone=host.openTool(*findTool("solar-colorize"),mapped,{});
+    const auto restored=request(standalone)->values;
+    require(restored["map-gamma"]==1.23&&restored["gradient-stops"]==gradient->value()&&
+        restored["map-out-white"]==mapped["map-out-white"],"standalone levels restore");
+    standalone->close();
+    levels->findChild<QPushButton*>("resetLevels")->click();
+    require(request(window)->values["map-white"]==255&&request(window)->values["map-out-white"]==255&&
+        request(window)->values["map-black"]==0&&request(window)->values["map-gamma"]==1.,"levels reset");
+    auto* match=levels->findChild<QPushButton*>("matchSolarDisk");
+    require(match&&match->isEnabled(),"solar histogram cannot be used for levels");
+    match->click();
+    auto fitted=request(window)->values;
+    require(fitted["map-black"]==0&&fitted["map-white"]==255&&fitted["map-out-black"]==0&&
+            fitted["map-out-white"].toInt()>0&&fitted["map-gamma"].toDouble()>=1.,"disk match limits");
+    const bool adaptive=QCoreApplication::arguments().contains("--adaptive-color");
+    const bool repair=adaptive||QCoreApplication::arguments().contains("--repair");
+    if(output.isEmpty()||repair||QCoreApplication::arguments().contains("--selected")){
+        auto load=[&](const QString& label){
+            for(auto* a:menu->actions())if(a->text().endsWith(label)){a->trigger();return;}
+            require(false,"missing H-alpha hybrid preset");
+        };
+        pages->setCurrentRow(0);
+        auto* jump=window->findChild<QSlider*>("slider_screen-brightness-jump");
+        auto* mode=window->findChild<QButtonGroup*>("value_screen-mode");
+        auto* summary=window->findChild<QLabel*>("solarWorkflowSummary");
+        require(mode&&jump&&summary,"missing automatic brightness controls");
+        load("剔除亮度突变");
+        until([&]{return jump->isVisible()&&pages->item(0)->checkState()==Qt::Checked&&summary->text().contains("12%");});
+        const auto v=request(window)->values;
+        const auto strict=solarAnimationStages({&tool,v},true);
+        require(strict.size()==6&&strict[0].tool->id=="solar-screen"&&strict[0].values["threshold"]==60&&
+            strict[0].values["brightness-jump"]==12&&strict[0].values["require-disk"]=="1"&&
+            strict[1].values["mode"]=="hybrid"&&strict[1].values["jitter-radius"]==10&&strict[1].values["match"]==1.&&
+            strict[1].values["temporal-flat"].toDouble()==0&&v["map-gamma"]==1.29&&v["detail-steps"]==params["detail-steps"]&&
+            v["gradient-stops"]==initial&&v["export-format"]=="mp4"&&v["export-fps"]==15,"selected preset changed");
+        mode->button(1)->click();
+        until([&]{return !jump->isVisible();});
+        load("邻帧平场修复");
+        until([&]{return jump->isVisible()&&summary->text().contains("整盘修复");});
+        const auto recovery=solarAnimationStages({&tool,request(window)->values},true);
+        require(recovery.size()==6&&recovery[0].values["brightness-jump"]==0&&recovery[0].values["screen-mode"]=="auto"&&
+            recovery[1].values["flat-recover"]=="1"&&recovery[1].values["temporal-flat"]==1.&&
+            recovery[1].values["flat-radius"]==5&&recovery[1].values["flat-scale"]==.08,"repair preset dropped recovery settings");
+        if(output.isEmpty()||adaptive){
+            load("绛红橙金 · 日面自适应");
+            pages->setCurrentRow(5);
+            auto* capture=levels->findChild<QPushButton*>("captureDiskTones");
+            auto* follow=levels->findChild<QCheckBox*>("value_map-adapt");
+            require(follow&&capture,"missing disk color controls");
+            until([&]{return levels->isVisible()&&levels->property("histogramReady").toBool()&&
+                summary->text().contains("日面自适应");},std::source_location::current(),30000);
+            const auto calibrated=request(window)->values;
+            require(calibrated["export-format"]==startup["export-format"]&&calibrated["north-mode"]=="gong"&&
+                calibrated["map-reference"]==startup["map-reference"]&&calibrated["detail-steps"]==startup["detail-steps"],
+                "loading the H-alpha preset differs from a fresh script");
+            const auto color=solarPreviewStages({&tool,calibrated}).last();
+            require(follow->isChecked()&&!match->isVisible()&&presets->currentText()=="Hα 绛红橙金"&&
+                color.values["map-adapt"]=="1"&&color.values["map-gamma"]==1.29&&
+                color.values["map-reference"]==calibrated["map-reference"]&&
+                color.values["gradient-stops"]==gradient->value(),"lost adaptive palette or reference");
+            if(output.isEmpty()){
+                require(capture->isEnabled(),"test disk not detected");
+                follow->click();
+                require(match->isVisible(),"legacy exposure control missing");
+                capture->click();
+                const auto custom=request(window)->values;
+                require(custom["map-adapt"]=="1"&&custom["map-reference"]!=calibrated["map-reference"]&&
+                    custom["gradient-stops"]==calibrated["gradient-stops"],"capture changed palette or ignored current disk");
+                auto* restoredColor=host.openTool(*findTool("solar-colorize"),custom,{});
+                require(request(restoredColor)->values["map-reference"]==custom["map-reference"],"lost captured reference");
+                restoredColor->close();
+            }
+        }
+        if(output.isEmpty()){
+            action->trigger();
+            const auto oldValues=request(window)->values;
+            require(oldValues["screen-brightness-jump"]==0&&oldValues["flat-recover"]=="0"&&oldValues["enable-screen"]=="0"&&
+                oldValues["map-adapt"]=="0",
+                "new options leaked into old preset");
+            return;
+        }
+        pages->setCurrentRow(0);
+        if(!repair){
+            load("剔除亮度突变");
+            until([&]{return summary->text().contains("12%");});
+        }
+        window->grab().save(QDir(output).filePath("screen.png"));
+        pages->setCurrentRow(2);
+        window->grab().save(QDir(output).filePath("photometry.png"));
+        pages->setCurrentRow(5);
+    }else if(!QCoreApplication::arguments().contains("--match"))levels->findChild<QPushButton*>("resetLevels")->click();
+    std::cout<<"H-alpha mapped gamma="<<request(window)->values["map-gamma"].toDouble()
+             <<" output white="<<request(window)->values["map-out-white"].toInt()<<'\n';
+    window->grab().save(QDir(output).filePath("levels.png"));
+    pages->setCurrentRow(7);
+    window->grab().save(QDir(output).filePath("export.png"));
+    pages->setCurrentRow(4);
+    window->grab().save(QDir(output).filePath("detail.png"));
+    QFile file(QDir(output).filePath("ha4.json"));require(file.open(QIODevice::WriteOnly),"preset file");
+    file.write(gradient->value().toUtf8());file.close();
+    QFile parameters(QDir(output).filePath("solar-ha4.json"));
+    require(parameters.open(QIODevice::WriteOnly),"solar preset export");
+    parameters.write(QJsonDocument(QJsonObject{{"format","planetprocessing-parameters"},{"version",1},
+        {"tool",tool.id},{"values",QJsonObject::fromVariantMap(request(window)->values)}}).toJson());parameters.close();
+    if(QCoreApplication::arguments().contains("--preset-only"))return;
+    auto* run=window->findChild<QPushButton*>("run");
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),420000);
+}
+
+static void checkSolarScript(Workspace& host,const QDir& dir,const QString& realSource,const QString& results){
+    host.show();
+    if(!results.isEmpty())host.resultsDir=results;
+    QString source=realSource,firstImage;
+    if(source.isEmpty()){
+        source=dir.filePath("solar-frames");require(QDir().mkpath(source),"solar source folder");
+        for(int i=0;i<6;++i){
+            sms::Image image(169,149,1,.02f);
+            for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x){
+                const auto rho=std::hypot(x-84-i%3,y-74+i%2)/49.;
+                if(rho<1)image.at(x,y)=float(.17+.42*std::sqrt(1-rho*rho)+.035*std::sin(x*.61+y*.47));
+            }
+            const auto path=QDir(source).filePath(QString("2026-12-05_10-17-%1_太阳.fits").arg(50+i,2,10,QChar('0')));
+            sms::writeFits(path.toStdWString(),image,sms::referenceObservation({},sms::parseUtc("2026-07-14T05:16:49.1234567Z")+i*40000000ull,"solar test"));
+            if(!i)firstImage=path;
+        }
+    }
+    const auto& tool=*findTool("script-solar-timelapse");
+    QVariantMap parameters{{"enable-screen","1"},{"enable-colorize","1"},{"enable-geometry","1"},{"north-mode","manual"},{"north-angle",2.},
+        {"auto-crop","1"},{"enable-crop","1"},{"crop-x",3},{"crop-y",3},{"enable-resize","1"},{"resize-mode","scale"},
+        {"resize-scale",90},{"export-width",realSource.isEmpty()?128:960},{"reference",2},{"screen-threshold",55},{"cloud",.3},
+        {"rl-iterations",10},{"rl-deringing","启用"}};
+    QStringList order;
+    const auto stages=workflowStages({&tool,parameters});
+    for(const auto& stage:stages)order<<stage.process.tool->id;
+    require(order==QStringList{"solar-screen","solar-photometry","imppg-points","rl","solar-colorize","solar-north","crop","resize","animate"},
+        "solar script order or fused photometry changed");
+    const auto linear=argumentsFor(*stages[1].process.tool,"input","output",stages[1].process.values);
+    require(linear.contains("--linear")&&linear.contains("--flat-output")&&linear.contains("fits")&&!linear.contains("--reference"),
+        "linear stage lost its format or the reference remapped by screening");
+    const auto encoder=argumentsFor(*stages.back().process.tool,"input","output",stages.back().process.values);
+    require(encoder.contains("--passthrough")&&encoder.value(encoder.indexOf("--match")+1)=="0","encoder may process brightness again");
+    auto* window=host.openTool(tool,parameters,source);
+    auto* list=window->findChild<QListWidget*>("solarWorkflowSteps");
+    for(int i=0;i<list->count();++i)require(!list->item(i)->icon().isNull(),"missing solar stage icon");
+    auto* summary=window->findChild<QLabel*>("solarWorkflowSummary");
+    auto* reference=window->findChild<QSpinBox*>("solarReference");
+    auto* run=window->findChild<QPushButton*>("run");
+    require(list&&list->count()==8&&summary&&reference&&run,"solar script panel controls missing");
+    auto* solarSource=window->findChild<AssetInput*>("input");
+    solarSource->setPath(source,true);
+    for(int i=0;i<8;++i)require(list->item(i)->checkState()==Qt::Checked,"enabled step not reflected in navigation");
+    require(reference->value()==2&&summary->text().contains("去薄云"),"reference or photometry did not reach the panel");
+    if(realSource.isEmpty()){
+        auto* north=window->findChild<QButtonGroup*>("value_north-mode");
+        auto* utc=window->findChild<QLabel*>("value_gong-utc");
+        auto* choose=window->findChild<QPushButton*>("chooseGongUtc");
+        require(north&&utc&&choose,"solar time controls missing");
+        list->setCurrentRow(6);north->button(2)->click();
+        const auto local=QDateTime(QDate(2026,12,5),QTime(10,17,51),QTimeZone::systemTimeZone()).toUTC();
+        until([&]{return utc->text().contains(local.toString("yyyy-MM-dd HH:mm:ss 'UTC'"));});
+        reference->setValue(3);
+        until([&]{return utc->toolTip().contains("10-17-52");});
+        window->findChild<QButtonGroup*>("value_north-timezone")->button(1)->click();
+        until([&]{return utc->text().contains("2026-12-05 10:17:52 UTC");});
+        auto northStage=workflowStages({&tool,request(window)->values}).at(5).process;
+        require(resolveSolarNorthTime(*northStage.tool,source,northStage.values).isEmpty()&&
+                northStage.values["gong-utc"]=="2026-12-05T10:17:52Z","script did not resolve the original reference filename");
+        QFile manifest(dir.filePath("ordered-reference.smslist"));
+        require(manifest.open(QIODevice::WriteOnly),"could not create ordered solar input");
+        manifest.write("solar-frames/2026-12-05_10-17-52_太阳.fits\n");
+        manifest.write("solar-frames/2026-12-05_10-17-50_太阳.fits\n");
+        manifest.close();
+        QVariantMap ordered{{"north-mode","gong"},{"reference",2},{"north-timezone","utc"},{"gong-utc","2026-12-05"}};
+        require(resolveSolarNorthTime(*northStage.tool,manifest.fileName(),ordered).isEmpty()&&ordered["gong-utc"]=="2026-12-05T10:17:50Z",
+                "ordered manifest did not select the reference filename or legacy date prevented automatic UTC");
+        QTimer::singleShot(0,[]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if(!dialog)return;
+            auto* date=dialog->findChild<QDateEdit*>("gongCaptureDate");
+            auto* time=dialog->findChild<QTimeEdit*>("gongCaptureTime");
+            if(!date||!date->calendarPopup()||!time){dialog->reject();return;}
+            date->setDate(QDate(2026,7,14));time->setTime(QTime(5,16,49));dialog->accept();
+        });
+        choose->click();
+        require(request(window)->values["gong-utc"]=="2026-07-14T05:16:49Z","calendar and time did not set a valid UTC override");
+        reference->setValue(2);
+        require(utc->text().contains("2026-07-14 05:16:49 UTC"),"reference change overwrote the manual time");
+        window->findChild<QPushButton*>("useReferenceUtc")->click();
+        until([&]{return utc->text().contains("2026-12-05 10:17:51 UTC");});
+        north->button(1)->click();
+    }
+    window->findChild<QPushButton*>("solarPreviewFrame")->click();
+    auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+    until([&]{return preview&&preview->property("loaded").toBool()&&preview->property("sequenceFrame").toInt()==1;},
+        std::source_location::current(),30000);
+    const auto still=static_cast<ImageView*>(preview->findChild<QWidget*>("previewPicture"))->currentFrame();
+    require(!still.isNull()&&still.pixelColor(still.rect().center()).red()>still.pixelColor(still.rect().center()).blue(),"representative preview is not colorized");
+    auto frame=[preview]{return static_cast<ImageView*>(preview->findChild<QWidget*>("previewPicture"))->currentFrame();};
+    list->setCurrentRow(3);
+    auto* curve=window->findChild<QWidget*>("toneCurveCanvas");
+    auto* erasePoint=window->findChild<QPushButton*>("removeCurvePoint");
+    require(curve&&curve->isVisible()&&erasePoint,"the solar curve must be editable inline");
+    auto pointCount=[window]{
+        return QJsonDocument::fromJson(request(window)->values["curve-points"].toString().toUtf8()).array().size();
+    };
+    const QRect graph=curve->rect().adjusted(26,12,-12,-24);
+    const QPoint start(graph.left()+graph.width()*2/5,graph.top()+graph.height()/2);
+    const QPoint moveTo(start.x(),graph.top()+graph.height()/8);
+    QTest::mousePress(curve,Qt::LeftButton,{},start);
+    require(pointCount()==4&&erasePoint->isEnabled(),"new curve point was not selected");
+    QMouseEvent move(QEvent::MouseMove,QPointF(moveTo),QPointF(curve->mapToGlobal(moveTo)),Qt::NoButton,Qt::LeftButton,{});
+    QApplication::sendEvent(curve,&move);
+    until([&]{return preview->property("loaded").toBool()&&frame()!=still;},std::source_location::current(),30000);
+    QTest::mouseRelease(curve,Qt::LeftButton,{},moveTo);
+    erasePoint->click();
+    require(pointCount()==3,"delete button did not remove the selected middle point");
+    until([&]{return preview->property("loaded").toBool()&&frame()==still;},std::source_location::current(),30000);
+    QTest::mouseClick(curve,Qt::LeftButton,{},start);
+    QTest::keyClick(curve,Qt::Key_Delete);
+    require(pointCount()==3,"Delete key did not remove the selected middle point");
+
+    list->setCurrentRow(4);
+    auto* details=window->findChild<QListWidget*>("solarDetailSteps");
+    for(int i=0;i<details->count();++i)require(!details->item(i)->icon().isNull(),"missing detail icon");
+    require(details&&details->count()==1,"legacy sharpening parameters were not migrated");
+    auto* filter=host.openTool(*findTool("panel-notch"),{{"fx",.12}},source);
+    auto* container=host.openTool(*findTool("process-container"),{{"steps",storeSteps({{findTool("unsharp"),{{"amount",.24}}}})}},source);
+    require(dropAt(request(filter).get(),details->viewport()),"Fourier filter drop failed");
+    require(dropAt(request(container).get(),details->viewport()),"ordered program container drop failed");
+    auto* geometry=host.openTool(*findTool("crop"),{},source);
+    require(!dropAt(request(geometry).get(),details->viewport()),"geometry must stay in its own stage");
+    details->setCurrentRow(1);
+    window->findChild<QPushButton*>("solarDetailUp")->click();
+    auto detail=[window]{return restoreSteps(request(window)->values["detail-steps"].toList());};
+    auto checkOrder=[&]{
+        QStringList ids;
+        for(const auto& step:solarPreviewStages({&tool,request(window)->values}))ids<<step.tool->id;
+        require(ids.mid(0,5)==QStringList{"imppg-points","panel-notch","rl","unsharp","solar-colorize"},"solar preview detail order changed");
+        const auto pipeline=workflowStages({&tool,request(window)->values});
+        for(int i=0;i<3;++i){
+            const auto& step=pipeline.at(3+i).process;
+            require(step.tool->id==ids.at(i+1)&&step.values["sequence-output"]=="浮点 FITS 序列","detail stage lost its preview order or output format");
+        }
+    };
+    checkOrder();
+    window->findChild<QPushButton*>("solarDetailEdit")->click();
+    auto* editor=host.findChild<QMdiArea*>()->activeSubWindow();
+    require(editor&&editor->windowTitle().startsWith("图像细节处理"),"detail parameter editor did not open");
+    editor->findChild<QDoubleSpinBox*>("value_fx")->setValue(.19);
+    require(std::abs(detail().front().values["fx"].toDouble()-.19)<1e-7,"parameter editor did not update the dropped program");
+    auto* stepPresets=window->findChild<QToolButton*>("solarStagePresets_detail")->menu();
+    const auto detailFile=dir.filePath("solar-detail.json");
+    {FileDialogInput pick(detailFile);stepPresets->findChild<QAction*>("exportToolParameters")->trigger();}
+    require(QFileInfo::exists(detailFile),"detail parameter file was not exported");
+    QTimer::singleShot(0,[]{if(auto* dialog=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){
+        dialog->setTextValue("太阳网格与锐化");dialog->accept();
+    }});
+    stepPresets->findChild<QAction*>("saveToolPreset")->trigger();
+    window->findChild<QPushButton*>("solarDetailRemove")->click();
+    require(detail().size()==2,"detail removal did not update the workflow");
+    emit stepPresets->aboutToShow();
+    stepPresets->findChild<QMenu*>("loadToolPreset")->actions().front()->trigger();
+    checkOrder();
+    window->findChild<QPushButton*>("solarDetailRemove")->click();
+    {FileDialogInput pick(detailFile);stepPresets->findChild<QAction*>("importToolParameters")->trigger();}
+    checkOrder();
+    require(std::abs(detail().front().values["fx"].toDouble()-.19)<1e-7,"detail parameter file lost filter settings");
+    const auto clipRecipe=solarAnimationStages({&tool,request(window)->values},false);
+    require(clipRecipe.front().tool->id=="solar-preview-sample"&&clipRecipe[1].values["manifest-reference"].toBool()&&
+        clipRecipe.back().tool->id=="resize","dynamic preview must sample the input and skip encoding");
+    list->setCurrentRow(7);
+    auto* showAnimation=window->findChild<QPushButton*>("solarPreviewAnimation");
+    auto* playbackRange=window->findChild<QComboBox*>("solarAnimationRange");
+    require(showAnimation&&showAnimation->isVisible()&&playbackRange,"missing dynamic preview controls");
+    const auto savedEncoder=qgetenv("SOLARTIMELAB_FFMPEG");
+    qputenv("SOLARTIMELAB_FFMPEG","planetprocessing-preview-missing-ffmpeg.exe");
+    showAnimation->click();
+    auto* play=preview->findChild<QPushButton*>("previewPlay");
+    auto* seek=preview->findChild<QSlider*>("previewSeek");
+    until([&]{return preview->property("loaded").toBool()&&play->isVisible()&&play->text()=="暂停"&&seek->maximum()>1;},
+        std::source_location::current(),180000);
+    bool reachedLast=false;
+    until([&]{
+        if(seek->value()==seek->maximum())reachedLast=true;
+        return reachedLast&&seek->value()==1;
+    });
+    require(!QFileInfo::exists(host.resultsDir),"dynamic playback published a processing result");
+    if(realSource.isEmpty()){
+        playbackRange->setCurrentIndex(1);
+        require(preview->windowTitle().contains("参数已更改"),"preview range change left the old animation unmarked");
+        list->item(7)->setCheckState(Qt::Unchecked);
+        showAnimation->click();
+        until([&]{return preview->property("loaded").toBool()&&play->text()=="暂停"&&
+            preview->property("samplingDescription").toString().contains("完整序列");});
+        require(!QFileInfo::exists(host.resultsDir),"full preview published a processing result");
+        list->item(7)->setCheckState(Qt::Checked);
+    }
+    preview->close();
+    if(savedEncoder.isNull())qunsetenv("SOLARTIMELAB_FFMPEG");
+    else qputenv("SOLARTIMELAB_FFMPEG",savedEncoder);
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),180000);
+    const QFileInfo material(source);
+    const QDir resultRoot(QDir(material.isDir()?material.absoluteFilePath():material.absolutePath()).filePath("PlanetProcessing"));
+    auto checkMovie=[&](const QString& suffix,QString expectedDirectory={}){
+        const QDir expected=expectedDirectory.isEmpty()?resultRoot:QDir(expectedDirectory);
+        QMdiSubWindow* media=nullptr;
+        until([&]{
+            for(auto* candidate:host.findChildren<QMdiSubWindow*>("exportedAnimation")){
+                const auto path=candidate->property("animationPath").toString();
+                if(path.endsWith(suffix)&&candidate->isVisible()){media=candidate;break;}
+            }
+            return media!=nullptr;
+        });
+        const auto path=media->property("animationPath").toString();
+        require(!expected.relativeFilePath(path).startsWith(".."),"animation was exported outside the source result folder");
+        auto* picture=media->findChild<QWidget*>("exportedAnimationPicture");
+        auto* playMovie=media->findChild<QPushButton*>("previewPlay");
+        require(picture&&playMovie,"animation result has no player");
+        until([&]{return picture->isVisible()&&!static_cast<ImageView*>(picture)->currentFrame().isNull()&&playMovie->isEnabled();});
+        playMovie->click();
+        until([&]{return picture->property("frameIndex").toInt()>0;});
+        media->close();
+        return path;
+    };
+    const auto movie=checkMovie(".mp4");
+    require(QFileInfo(movie).size()>1000,"solar MP4 is empty");
+    const auto solarCaches=[&]{return QDir(host.resultsDir).entryList({"solar-work-*"},QDir::Dirs|QDir::NoDotAndDotDot);};
+    require(solarCaches().isEmpty(),"successful solar export kept its intermediate files");
+    require(QFileInfo(QFileInfo(movie).dir().filePath("../../solar-movie.json")).isFile(),"solar MP4 did not use the streaming export recipe");
+    std::cout<<"Solar workflow MP4: "<<movie.toStdString()<<'\n';
+    checkManualSolarScreen(host,dir,source);
+    if(!realSource.isEmpty())return;
+    auto* formats=window->findChild<QWidget*>("value_export-format");
+    auto boxes=formats->findChildren<QCheckBox*>();
+    require(boxes.size()==4&&boxes[0]->isChecked()&&!boxes[1]->isChecked(),"legacy MP4 preset changed");
+    boxes[0]->click();boxes[1]->click();boxes[2]->click();boxes[3]->click();
+    window->findChild<QDoubleSpinBox*>("value_export-gif-width")->setValue(96);
+    window->findChild<QDoubleSpinBox*>("value_export-gif-mb")->setValue(.09);
+    require(request(window)->values["export-format"]=="gif,png,tiff","output selection was not preserved");
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),35000);
+    const QFileInfo gif(checkMovie(".gif"));
+    require(gif.size()>0&&gif.size()<=90000,"GIF size budget not met");
+    QFile settingsFile(gif.dir().filePath("gif-settings.json"));
+    require(settingsFile.open(QIODevice::ReadOnly),"GIF report missing");
+    const auto encoded=QJsonDocument::fromJson(settingsFile.readAll()).object();
+    require(encoded["width"].toInt()==96&&encoded["frames"]==encoded["input_frames"],"GIF width/frame lock lost");
+    for(const QString folder:{"PNG","TIFF"}){
+        const QDir images(gif.dir().filePath(folder));
+        require(images.exists("sequence.smslist")&&images.entryList({"frame_*"},QDir::Files).size()==encoded["input_frames"].toInt(),
+            "per-frame product count or sequence list incorrect");
+    }
+    require(solarCaches().isEmpty(),"successful solar GIF export kept its intermediate files");
+    const QDir blocked(dir.filePath("blocked-export"));
+    require(QDir().mkpath(blocked.path()),"could not create blocked export fixture");
+    QFile unavailable(blocked.filePath("PlanetProcessing"));
+    require(unavailable.open(QIODevice::WriteOnly),"could not block the export folder");unavailable.close();
+    QFile blockedList(blocked.filePath("source.smslist"));
+    require(blockedList.open(QIODevice::WriteOnly),"could not create blocked export list");
+    for(const auto& path:QDir(source).entryInfoList({"*.fits"},QDir::Files,QDir::Name))
+        blockedList.write(path.absoluteFilePath().toUtf8()+'\n');
+    blockedList.close();
+    solarSource->setPath(blockedList.fileName(),true);
+    run->click();require(!run->isEnabled(),"failed-export fixture did not start a processing job");
+    until([&]{return run->isEnabled();});
+    const auto retained=solarCaches();
+    require(!window->property("completed").toBool()&&retained.size()==1,"failed solar export must keep the job's intermediate files");
+    QDirIterator retainedFrames(QDir(host.resultsDir).filePath(retained.front()),{"sequence.smslist"},QDir::Files,QDirIterator::Subdirectories);
+    require(retainedFrames.hasNext(),"failure lost the completed linear sequence");
+    const auto checkpoint=latestSolarCheckpoint(host.resultsDir,blockedList.fileName());
+    require(checkpoint&&checkpoint->completed.size()==2,"failure must record both completed preparatory steps");
+    const auto savedInput=QDir(checkpoint->folder).filePath(checkpoint->completed.last().toObject()["input"].toString());
+    require(unavailable.remove(),"could not restore the export directory fixture");
+    auto* retry=host.openTool(tool,{{"enable-export","0"}},blockedList.fileName());
+    retry->findChild<AssetInput*>("input")->setPath(blockedList.fileName(),true);
+    auto* resume=retry->findChild<QPushButton*>("resumeSolarScript");
+    require(resume,"the solar script has no resume action");
+    resume->click();
+    until([&]{return resume->isEnabled()&&retry->property("completed").toBool();});
+    const auto resumed=checkMovie(".gif",blocked.filePath("PlanetProcessing"));
+    const auto resumeJob=QFileInfo(resumed).dir().filePath("../../process.json");
+    QFile resumedRecord(resumeJob);
+    require(resumedRecord.open(QIODevice::ReadOnly),"missing resumed job record");
+    require(QJsonDocument::fromJson(resumedRecord.readAll()).object()["input"].toString()==savedInput,
+            "resume repeated completed work instead of using the saved sequence");
+    require(!QFileInfo::exists(checkpoint->folder)&&solarCaches().isEmpty(),"successful resume must remove its checkpoint cache");
+    retry->close();
+    solarSource->setPath(source,true);
+    checkSolarAdaptivePreview(host,dir);
+
+    for(int i:{0,5,6,7})list->item(i)->setCheckState(Qt::Unchecked);
+    until([&]{return !summary->text().contains("上色")&&!summary->text().contains("导出");});
+    run->click();
+    until([&]{return run->isEnabled()&&window->property("completed").toBool();},std::source_location::current(),35000);
+    require(host.selectedAsset().endsWith(".smslist"),"workflow without export did not retain its FITS list");
+
+    auto* color=host.openTool(*findTool("solar-colorize"),{},firstImage);
+    auto* gradient=color->findChild<GradientMapControl*>();
+    require(gradient,"standalone gradient editor missing");
+    gradient->setValue(R"([{"pos":0,"color":"#000000","mid":0.5},{"pos":1,"color":"#ff0000","mid":0.5}])");
+    auto* ramp=gradient->findChild<QWidget*>("gradientRamp");
+    require(ramp&&ramp->isVisible(),"gradient ramp unavailable");
+    QTest::mouseClick(ramp,Qt::LeftButton,{},QPoint(ramp->width()/2,39));
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()==3,"adding a gradient stop failed");
+    QTest::keyClick(ramp,Qt::Key_Delete);
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().size()==2,"removing a gradient stop failed");
+    const QPoint midpoint(ramp->width()/2,17),moved(ramp->width()*2/3,17);
+    QTest::mousePress(ramp,Qt::LeftButton,{},midpoint);
+    QMouseEvent drag(QEvent::MouseMove,QPointF(moved),QPointF(ramp->mapToGlobal(moved)),Qt::NoButton,Qt::LeftButton,{});
+    QApplication::sendEvent(ramp,&drag);
+    QTest::mouseRelease(ramp,Qt::LeftButton,{},moved);
+    require(QJsonDocument::fromJson(gradient->value().toUtf8()).array().first().toObject()["mid"].toDouble()>.6,
+        "dragging the gradient midpoint did not update its relative position");
+}
+
+bool checkStudio(Workspace&,const QDir&,QString);
+bool checkWorkbenchLayout(Workspace&,const QDir&,QString);
 int main(int argc,char** argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     std::cout<<std::unitbuf;
     QApplication app(argc,argv);
+    if(app.arguments().contains("--timeline")||app.arguments().contains("--review-tools"))
+        QStandardPaths::setTestModeEnabled(true);
+    app.setApplicationVersion(PP_VERSION_STRING);
+    if(qEnvironmentVariableIsSet("PP_SCRIPT_SHOTS"))app.setFont(displayFont(9));
+    if(app.arguments().value(1).contains("layer")||app.arguments().value(1).contains("tray")||app.arguments().value(1).contains("layout")||app.arguments().value(1)=="--mixed-desktop"||app.arguments().contains("--appearance")||app.arguments().contains("--custom-icons"))app.setFont(displayFont(9));
     try{
         if(app.arguments().contains("--dark")){
             QPalette dark;
             for(auto role:{QPalette::Window,QPalette::Base,QPalette::Button})dark.setColor(role,QColor("#262626"));
             for(auto role:{QPalette::WindowText,QPalette::Text,QPalette::ButtonText})dark.setColor(role,QColor("#ffffff"));
             app.setPalette(dark);
+            applyWorkspaceTheme(app,WorkspaceTheme::Dark);
+        }else{
+            applyWorkspaceTheme(app,WorkspaceTheme::Light);
         }
-        applyWorkspaceTheme(app);
         QTemporaryDir tmp;
         require(tmp.isValid(),"temporary directory");
         QDir dir(tmp.path());
@@ -1334,7 +2761,109 @@ int main(int argc,char** argv) {
         QImage fixture(56,40,QImage::Format_RGB32);fixture.fill(QColor(90,40,20));require(fixture.save(a),"write image A");
         fixture.fill(QColor(45,112,96));require(fixture.save(b),"write image B");
         Workspace host(dir.filePath("settings.ini"));host.resultsDir=dir.filePath("results");
-        if(app.arguments().value(1)=="--library"){checkLibrary(host);return 0;}
+        if(checkStudio(host,dir,app.arguments().value(1)))return 0;
+        if(checkWorkbenchLayout(host,dir,app.arguments().value(1)))return 0;
+        if(app.arguments().value(1)=="--appearance"){checkAppearance(host,dir);return 0;}
+        if(app.arguments().value(1)=="--custom-icons"){checkCustomIcons(host,dir);return 0;}
+        if(app.arguments().value(1)=="--script-studio"){checkScriptStudio(host,dir,QDir::fromNativeSeparators(app.arguments().value(2,a)));return 0;}
+        if(app.arguments().value(1)=="--ha4"){checkSolarGradient(host,dir,app.arguments().value(2),app.arguments().value(3));return 0;}
+        if(app.arguments().value(1)=="--solar-script"){checkSolarScript(host,dir,app.arguments().value(2),app.arguments().value(3));return 0;}
+        if(app.arguments().value(1)=="--library"){checkReleaseHelp(host,dir);checkLibrary(host);checkWorkspaceComfort(dir);return 0;}
+        if(app.arguments().value(1)=="--p1-ui"){
+            host.show();
+            const auto fitsPath=dir.filePath("p1_test.fits");
+            sms::Image im(80,60,3);
+            for(int y=0;y<60;++y)for(int x=0;x<80;++x){
+                im.at(x,y,0)=.12f;im.at(x,y,1)=.08f;im.at(x,y,2)=.05f;
+            }
+            sms::Observation obs;obs.object="Jupiter";obs.basis="P1Test";
+            sms::writeFits(fitsPath.toStdWString(),im,obs);
+            host.openAsset(fitsPath);host.openAsset(a);
+            auto* docFits=asset(host,fitsPath);auto* docA=asset(host,a);
+            until([&]{return docFits->property("loaded").toBool()&&docA->property("loaded").toBool();});
+            // 1. Display STF on AssetWindow (brightens dark linear image without modifying file).
+            auto* viewFits=static_cast<ImageView*>(docFits->findChild<QWidget*>("picture"));
+            const int beforeRed=viewFits->currentFrame().pixelColor(40,30).red();
+            docFits->findChild<QToolButton*>("assetStf")->click();
+            until([&]{return docFits->property("stfApplied").toBool();});
+            require(viewFits->currentFrame().pixelColor(40,30).red()>beforeRed+25,"asset STF did not brighten dark linear image");
+            auto* assetMid=docFits->findChild<QSlider*>("assetStfMidtones");
+            const int automaticMid=assetMid->value();
+            require(automaticMid!=500,"enabling asset STF did not set an image-dependent midtone");
+            assetMid->setValue(500);docFits->findChild<QPushButton*>("assetStfAuto")->click();
+            until([&]{return assetMid->value()==automaticMid&&docFits->property("stfApplied").toBool();});
+            // 2. Live hover readout via PreviewClient.
+            const auto pt=viewFits->imageRect().center();
+            QMouseEvent hover(QEvent::MouseMove,pt,viewFits->mapToGlobal(pt),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(viewFits,&hover);
+            until([&]{return !docFits->property("lastReadout").toString().isEmpty();});
+            require(docFits->property("lastReadout").toString().contains("R 0.1200"),"live pixel readout mismatch");
+            // 3. FITS header viewer.
+            auto* hdrAction=docFits->systemMenu()->findChild<QAction*>("inspectFitsHeader");
+            require(hdrAction,"missing FITS header menu action");
+            hdrAction->trigger();
+            auto* hdrWin=host.findChild<QMdiArea*>()->activeSubWindow();
+            until([&]{return hdrWin&&hdrWin->property("loaded").toBool();});
+            auto* hdrTable=hdrWin->findChild<QTableWidget*>("fitsHeaderTable");
+            require(hdrTable&&hdrTable->rowCount()>=5,"FITS header table empty");
+            hdrWin->close();
+            // 4. Multi-window linked views.
+            docFits->findChild<QToolButton*>("linkView")->click();
+            docA->findChild<QToolButton*>("linkView")->click();
+            viewFits->zoomBy(2.5,viewFits->rect().toRectF().center());
+            auto* viewA=static_cast<ImageView*>(docA->findChild<QWidget*>("picture"));
+            require(std::abs(viewA->zoom()-viewFits->zoom())<1e-3,"linked views did not synchronize zoom");
+            // 5. Daemon preview + STF + ROI local preview.
+            auto* w=host.openTool(*findTool("wavelet"),{{"hfGain",120}},fitsPath);
+            w->findChild<QPushButton*>("previewButton")->click();
+            auto* pv=host.findChild<QMdiSubWindow*>("sharedPreview");
+            until([&]{return pv&&pv->property("loaded").toBool();});
+            auto* pvView=static_cast<ImageView*>(pv->findChild<QWidget*>("previewPicture"));
+            const QImage previewLinear=pvView->currentFrame();
+            const int pvBefore=previewLinear.pixelColor(40,30).red();
+            auto* previewStf=pv->findChild<QCheckBox*>("previewStf");
+            auto* previewMid=pv->findChild<QSlider*>("previewStfMidtones");
+            const int manualMid=previewMid->value();
+            host.activateWindow();
+            host.findChild<QMdiArea*>()->setActiveSubWindow(pv);
+            pvView->setFocus();
+            QApplication::processEvents();
+            QTest::keyClick(pvView,Qt::Key_A,Qt::ControlModifier);
+            require(previewStf->isChecked(),"Ctrl+A did not enable preview STF");
+            until([&]{return pv->property("loaded").toBool()&&previewMid->value()!=manualMid&&
+                pvView->currentFrame().pixelColor(40,30).red()>pvBefore+20;});
+            QTest::keyClick(pvView,Qt::Key_A,Qt::ControlModifier);
+            require(!previewStf->isChecked()&&docFits->findChild<QToolButton*>("assetStf")->isChecked(),
+                "second Ctrl+A did not switch only the preview back to linear display");
+            until([&]{return pv->property("loaded").toBool()&&pvView->currentFrame()==previewLinear;});
+            previewStf->click();
+            pv->findChild<QPushButton*>("previewStfReset")->click();
+            previewMid->setValue(manualMid);
+            until([&]{return pv->property("loaded").toBool()&&pvView->currentFrame().pixelColor(40,30).red()>pvBefore+20;});
+            pv->findChild<QPushButton*>("previewStfAuto")->click();
+            until([&]{return pv->property("loaded").toBool()&&previewMid->value()!=manualMid;});
+            // Select an ROI via Shift-drag and enable ROI-only preview.
+            const auto r=pvView->imageRect();
+            const QPointF p1(r.left()+r.width()*.25,r.top()+r.height()*.25),p2(r.left()+r.width()*.75,r.top()+r.height()*.75);
+            QMouseEvent sp(QEvent::MouseButtonPress,p1,pvView->mapToGlobal(p1),Qt::LeftButton,Qt::LeftButton,Qt::ShiftModifier);
+            QMouseEvent sr(QEvent::MouseButtonRelease,p2,pvView->mapToGlobal(p2),Qt::LeftButton,Qt::NoButton,Qt::ShiftModifier);
+            QApplication::sendEvent(pvView,&sp);QApplication::sendEvent(pvView,&sr);
+            auto* roiBox=pv->findChild<QCheckBox*>("previewRoi");
+            require(roiBox&&roiBox->isEnabled(),"ROI checkbox did not enable after Shift-drag");
+            roiBox->click();
+            until([&]{return pv->property("loaded").toBool()&&pv->property("rasterSize").toSize().width()<80;});
+            // 6. 5x5 kernel grid + RGB overlaid histogram checkbox.
+            auto* kwin=host.openTool(*findTool("panel-kernel"),{},fitsPath);
+            require(kwin->findChild<QWidget*>("kernelMatrix"),"missing 5x5 kernel matrix grid");
+            kwin->close();
+            pv->findChild<QCheckBox*>("showStatistics")->click();
+            until([&]{return pv->property("loaded").toBool();});
+            auto* rgbOverlay=pv->findChild<QCheckBox*>("statisticsRgbOverlay");
+            require(rgbOverlay&&rgbOverlay->isVisible(),"RGB overlaid histogram toggle missing for RGB image");
+            rgbOverlay->click();
+            std::cout<<"P1 daemon preview, STF, ROI, live readout, FITS header, linked views, kernel grid and RGB histogram passed.\n";
+            return 0;
+        }
         if(app.arguments().value(1)=="--compressed-stack")return checkCompressedStack(host,dir,app.arguments().value(2));
         if(app.arguments().value(1)=="--observing"){
             host.show();
@@ -1392,7 +2921,7 @@ int main(int argc,char** argv) {
         if(app.arguments().value(1)=="--drizzle-workflow"){checkDrizzleWorkflow(host,dir,app.arguments());return 0;}
         if(app.arguments().value(1)=="--observed-script"){runObservedScript(host,app.arguments().value(2));return 0;}
         if(app.arguments().value(1)=="--observed-workflow"){checkObservedWorkflow(host,dir,app.arguments());return 0;}
-        if(app.arguments().value(1)=="--job-progress"){checkProgressPanel();return 0;}
+        if(app.arguments().value(1)=="--job-progress"){checkProgressPanel(host);checkResultCache(host,dir);checkQueueExitProtection(host);return 0;}
         if(app.arguments().value(1)=="--channel-handoff"){checkChannelHandoff(host,dir,app.arguments());return 0;}
         if(app.arguments().value(1)=="--joint-preview"){
             if(app.arguments().size()==4){a=QFileInfo(app.arguments()[2]).absoluteFilePath();b=QFileInfo(app.arguments()[3]).absoluteFilePath();}
@@ -1424,6 +2953,15 @@ int main(int argc,char** argv) {
             auto* chain=host.openTool(*findTool("process-container"),{{"steps",chainValues}});
             auto* chainToggle=chain->findChild<QPushButton*>("previewChain");
             chainToggle->click();size({8,10});
+            auto* enabled=preview->findChild<QCheckBox*>("jointEffectVisible");
+            enabled->click();size({16,20});
+            require(steps->count()==2&&chainToggle->isChecked()&&!enabled->isChecked(),"hidden step was removed");
+            enabled->click();size({8,10});
+            auto* effect=chain->findChild<QListWidget*>("containerList")->item(0);
+            effect->setCheckState(Qt::Unchecked);size({16,20});
+            effect->setCheckState(Qt::Checked);size({8,10});
+            auto* bypass=chain->findChild<QCheckBox*>("bypassEffects");
+            bypass->click();size({16,20});bypass->click();size({8,10});
             require(cropToggle->isChecked()&&chainToggle->isChecked(),"chain did not join live process");
             chainToggle->click();size({16,20});
             require(chain->isVisible()&&crop->isVisible(),"turning off the chain closed a window");
@@ -1696,8 +3234,7 @@ int main(int argc,char** argv) {
             require(options.size()==(atlas?6:4),"capture arguments: source [map utc] output");
             QDir fonts(qEnvironmentVariable("WINDIR")+"/Fonts");
             for(auto f:{"msyh.ttc","msyhbd.ttc","seguisym.ttf"})QFontDatabase::addApplicationFont(fonts.filePath(f));
-            app.setFont(QFont("Microsoft YaHei UI",9));app.setApplicationVersion("0.10.0");
-            host.setWindowTitle("PlanetProcessing 0.10.0 · 行星后期工作台");
+            app.setFont(QFont("Microsoft YaHei UI",9));
             host.resize(1670,1000);host.setAttribute(Qt::WA_DontShowOnScreen);host.show();host.openAsset(options[2]);
             auto* source=asset(host,options[2]);require(source,"capture source");auto* desk=host.findChild<QMdiArea*>();
             until([&]{return source->property("loaded").toBool();});source->setGeometry(16,12,550,380);
@@ -1837,6 +3374,7 @@ int main(int argc,char** argv) {
             host.openAsset(covered);auto* back=asset(host,covered);
             until([&]{return back->property("loaded").toBool();});auto* coverage=back->findChild<QPushButton*>("openCoverage");require(coverage->isVisibleTo(back),"coverage link missing");
             coverage->click();require(host.selectedAsset().endsWith("combined_coverage.tif"),"coverage image did not open");
+            checkContainerHandoff(host,a,b,manifest);
             return 0;
         }
         if(app.arguments().contains("--segments")){
@@ -1858,6 +3396,27 @@ int main(int argc,char** argv) {
             lookup->findChild<QPushButton*>("lookupRun")->click();
             until([&]{return lookup->property("matchedFrame").toInt()==5&&recording->property("loaded").toBool();});
             require(recording->findChild<QSpinBox*>("frameNumber")->value()==5,"UTC navigation wrong frame");
+            // Channel extraction writes UTC into FITS headers. Verify the actual GUI also
+            // exposes navigation on that sequence and retains the original frame numbering.
+            const auto timed=dir.filePath("拆分通道_R");require(QDir().mkpath(timed),"timed sequence folder");
+            for(int i=0;i<3;++i){
+                const auto file=QDir(timed).filePath(QString("R_%1.fits").arg(i+1));
+                sms::writeFits(file.toStdWString(),sms::Image(32,32,1,.2f),
+                    i==1?sms::Observation{}:sms::referenceObservation({},epoch+delta[i*2],"UTC test"));
+            }
+            host.openAsset(timed);auto* channel=asset(host,timed);
+            until([&]{return channel->property("loaded").toBool();});
+            auto* jump=channel->findChild<QPushButton*>("locateUtc");
+            require(jump&&jump->isVisible(),"FITS UTC navigation missing");
+            jump->click();auto* channelLookup=host.findChild<QMdiArea*>()->activeSubWindow();
+            channelLookup->findChild<QLineEdit*>("lookupUtc")->setText(lookup->findChild<QLineEdit*>("lookupUtc")->text());
+            channelLookup->findChild<QPushButton*>("lookupRun")->click();
+            until([&]{return channelLookup->property("matchedFrame").toInt()==3&&channel->property("loaded").toBool();});
+            require(channel->findChild<QSpinBox*>("frameNumber")->value()==3,"FITS UTC navigation skipped the untimed row");
+            channelLookup->close();channel->close();
+            QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+            host.findChild<QMdiArea*>()->setActiveSubWindow(recording);
+            require(host.selectedAsset()==src,"original recording did not regain focus for segment planning");
             const auto path=dir.filePath("capture.ppsegments");
             QProcess job;const auto exe=QCoreApplication::applicationDirPath()+"/pp_image.exe";
             auto run=[&](const QStringList& args){job.start(exe,args);require(job.waitForFinished(20000),"segment worker timeout");return job.exitCode();};
@@ -2204,6 +3763,170 @@ int main(int argc,char** argv) {
             require(drop(request(rotate).get(),originalA),"planetary process drop");
             until([&]{return rotate->property("completed").toBool();});
             require(recipe(host.selectedAsset())["parameters"].toObject()["ratio"].toDouble()==.86,"drag lost measured axis ratio");
+            const auto fusion=dir.filePath("jupiter-views");require(QDir().mkpath(fusion),"create timed image folder");
+            sms::Image disk(80,70,3,.015f);
+            for(int y=0;y<disk.h;++y)for(int x=0;x<disk.w;++x)if(std::hypot(x-40,y-35)<23)
+                for(int c=0;c<3;++c)disk.at(x,y,c)=float(.5+.10*std::sin(.5*y)+.05*std::cos(.5*x));
+            const auto ticks0=sms::parseUtc("2026-11-30T23:40:49.1234567Z");
+            const auto first=QDir(fusion).filePath("jupiter-1.fits");
+            for(int i=0;i<2;++i)sms::writeFits(QDir(fusion).filePath(QString("jupiter-%1.fits").arg(i+1)).toStdWString(),
+                disk,sms::referenceObservation({},ticks0+i*20000000ull,"test"));
+            const auto extraEffects=storeSteps({{findTool("unsharp"),{{"amount",.4}}}});
+            auto checkPostPage=[](QMdiSubWindow* window,QListWidget* navigation){
+                navigation->setCurrentRow(4);
+                auto* effects=window->findChild<QListWidget*>("scriptPostSteps");
+                require(effects&&effects->isVisible()&&effects->count()==1&&effects->item(0)->checkState()==Qt::Checked,
+                        "sequence script did not restore its additional effect");
+                auto plan=[&]{
+                    const auto payload=request(window);
+                    return workflowStages({findTool(payload->tool.id),payload->values});
+                };
+                const auto enabled=plan();
+                require(!enabled.isEmpty()&&enabled.last().process.tool->id=="unsharp"&&
+                        enabled.last().process.values["amount"].toDouble()==.4,"post effect order or parameters changed");
+                effects->item(0)->setCheckState(Qt::Unchecked);
+                const auto disabled=plan();
+                require(disabled.size()+1==enabled.size()&&!disabled.isEmpty()&&disabled.last().process.tool->id!="unsharp",
+                        "unchecked post effect leaked into the workflow");
+                effects->item(0)->setCheckState(Qt::Checked);
+                require(plan().size()==enabled.size(),"post effect could not be re-enabled");
+                effects->item(0)->setCheckState(Qt::Unchecked);
+            };
+            auto* script=host.openTool(*findTool("script-derotation"),{{"target","Jupiter"},{"weights","1,1"},{"post-steps",extraEffects}},fusion);
+            auto* rotationSteps=script->findChild<QListWidget*>("sequenceScriptSteps");
+            require(rotationSteps&&rotationSteps->count()==5&&rotationSteps->currentRow()==0,"derotation step navigation missing");
+            checkPostPage(script,rotationSteps);
+            rotationSteps->setCurrentRow(1);
+            auto* frames=script->findChild<QTableView*>("derotationFrames");
+            auto* weightPlot=script->findChild<QWidget*>("derotationWeightPlot");
+            auto* selectedImage=script->findChild<QLabel*>("derotationFrameThumbnail");
+            until([&]{return frames&&frames->model()->rowCount()==2&&selectedImage&&!selectedImage->pixmap().isNull();});
+            require(weightPlot&&weightPlot->isVisible()&&weightPlot->property("activeCount")==2&&
+                    selectedImage->property("currentFile")==first,"derotation chart or first thumbnail missing");
+            QTest::mouseClick(weightPlot,Qt::LeftButton,{},QPoint(weightPlot->width()*3/4,45));
+            until([&]{return frames->currentIndex().row()==1&&!selectedImage->pixmap().isNull()&&
+                             selectedImage->property("currentFile").toString().endsWith("jupiter-2.fits");});
+            auto* weights=script->findChild<QLineEdit*>("value_weights");
+            auto* model=frames->model();
+            auto* enabled=script->findChild<QCheckBox*>("derotationCurrentEnabled");
+            auto* weight=script->findChild<QDoubleSpinBox*>("derotationCurrentWeight");
+            require(enabled&&enabled->isChecked()&&weight&&weight->value()==1.,"active weight unavailable");
+            enabled->click();require(weights->text()=="1,0","active frame toggle");
+            enabled->click();weight->setValue(2.);
+            require(weights->text()=="1,2","active weight failed to reach script");
+            weight->setValue(1.);
+            script->findChild<QToolButton*>("derotationPrevious")->click();
+            require(frames->currentIndex().row()==0,"previous derotation image");
+            script->findChild<QToolButton*>("derotationNext")->click();
+            require(frames->currentIndex().row()==1,"next derotation image");
+            scriptShot(script,"weights-controls");
+            require(model->index(0,1).data()=="jupiter-1.fits"&&model->index(0,2).data().toString().contains(".1234567Z")&&
+                model->index(0,3).data()=="-0.017","frame table did not show input order, UTC and weighted offset");
+            require(model->setData(model->index(1,0),Qt::Unchecked,Qt::CheckStateRole)&&weights->text()=="1,0",
+                "disabled row did not write zero weight");
+            require(model->setData(model->index(1,0),Qt::Checked,Qt::CheckStateRole),"frame could not be re-enabled");
+            frames->setCurrentIndex(model->index(1,4));frames->edit(model->index(1,4));
+            auto* spin=frames->findChild<QDoubleSpinBox*>("derotationWeight");
+            require(spin&&spin->value()==1,"weight column is missing the spin editor");
+            scriptShot(script,"weights");
+            spin->setValue(3);
+            emit frames->itemDelegateForColumn(4)->commitData(spin);
+            require(weights->text()=="1,3"&&model->index(0,3).data()=="-0.025"&&weightPlot->property("maximumWeight").toDouble()==3.,
+                    "weight edit did not update the process, plot and offsets");
+            emit frames->itemDelegateForColumn(4)->closeEditor(spin);
+            auto* all=script->findChild<QToolButton*>("derotationSelectAll");
+            auto* none=script->findChild<QToolButton*>("derotationSelectNone");
+            auto* reset=script->findChild<QToolButton*>("derotationResetWeights");
+            require(all&&none&&reset,"frame bulk controls are missing");
+            none->click();
+            require(weights->text()=="0,0"&&model->index(0,3).data()=="—"&&weightPlot->property("activeCount")==0&&
+                model->index(1,0).data(Qt::CheckStateRole).toInt()==Qt::Unchecked,"deselect all left frames enabled or an automatic reference");
+            all->click();
+            require(weights->text()=="1,3"&&model->index(0,3).data()=="-0.025"&&
+                model->index(1,0).data(Qt::CheckStateRole).toInt()==Qt::Checked,"select all did not restore saved weights and the reference");
+            require(model->setData(model->index(1,0),Qt::Unchecked,Qt::CheckStateRole),"second frame checkbox could not be cleared");
+            reset->click();
+            require(weights->text()=="1,0"&&model->index(1,0).data(Qt::CheckStateRole).toInt()==Qt::Unchecked,
+                "reset weights did not preserve disabled frames");
+            all->click();
+            require(weights->text()=="1,1"&&model->index(0,3).data()=="-0.017","reset weights were not applied to the timings");
+            require(model->setData(model->index(1,4),3.,Qt::EditRole),"failed to restore the weighted fusion fixture");
+            emit frames->clicked(model->index(0,1));
+            until([&]{return preview->property("loaded").toBool()&&preview->property("source")==first;});
+            script->findChild<QPushButton*>("run")->click();
+            until([&]{return script->property("completed").toBool();});
+            const auto product=host.selectedAsset();
+            const auto record=recipe(product);
+            require(record["tool"]=="derotate-combine"&&QFileInfo::exists(record["parameters"].toObject()["calibrations"].toString())&&
+                sms::readObservation(product.toStdWString()).ticks==ticks0+15000000ull,"script did not forward calibration to the main-image fusion");
+            const auto list=dir.filePath("ordered-fusion.smslist");
+            QFile manifest(list);require(manifest.open(QIODevice::WriteOnly),"create derotation manifest");
+            manifest.write("jupiter-views/jupiter-2.fits\njupiter-views/jupiter-1.fits\n");manifest.close();
+            auto* atomic=host.openTool(*findTool("derotate-combine"),{},list);
+            auto* atomicFrames=atomic->findChild<QTableView*>("derotationFrames");
+            until([&]{return atomicFrames->model()->rowCount()==2;});
+            require(atomic->findChild<QWidget*>("derotationWeightPlot"),"standalone derotation lost the common plot");
+            require(atomicFrames->model()->index(0,1).data()=="jupiter-2.fits","fusion table reordered the manifest");
+            atomic->findChild<AssetInput*>("input")->setPath({},true);
+            require(atomic->findChild<QWidget*>("derotationFramePanel")->isHidden(),"empty source did not hide its frame table");
+            auto* align=host.openTool(*findTool("rgbalign"),{{"registration","平移与微小倍率校正"}},first);
+            align->findChild<QPushButton*>("run")->click();
+            until([&]{return align->property("completed").toBool();});
+            auto* reuse=align->findChild<QPushButton*>("reuseRgbAlignment");
+            require(reuse&&!reuse->isHidden(),"RGB alignment did not expose its fine-tune handoff");
+            reuse->click();
+            auto* tweak=host.findChild<QMdiArea*>()->activeSubWindow();
+            require(tweak&&request(tweak)->tool.id=="rgb-shift"&&tweak->findChild<AssetInput*>("input")->path()==first&&
+                    request(tweak)->values["red-scale"].toDouble()==1,"RGB fine-tune must point at the original source and carry measurements");
+            auto* pipp=host.openTool(*findTool("script-preprocess"),{{"tracking","disk"},{"use-crop","启用"},
+                {"crop-x",12},{"crop-y",10},{"crop-width",48},{"crop-height",48},{"flip-x","启用"},{"bin-factor",2},
+                {"post-steps",extraEffects}},fusion);
+            auto* prepSteps=pipp->findChild<QListWidget*>("sequenceScriptSteps");
+            auto* geometry=pipp->findChild<QWidget*>("preprocessGeometry");
+            auto* frameSlider=pipp->findChild<QSlider*>("preprocessFrameSlider");
+            auto* flip=pipp->findChild<QButtonGroup*>("value_flip-x");
+            require(prepSteps&&prepSteps->count()==5&&prepSteps->currentRow()==0&&geometry&&frameSlider&&
+                    flip&&!flip->checkedButton()->isVisible(),"unexpected initial preprocessing step");
+            until([&]{return geometry->property("frameCount")==2&&geometry->property("frameNumber")==1;});
+            require(geometry->property("sourceWidth")==80&&geometry->property("sourceHeight")==70,"wrong preprocessing input geometry");
+            scriptShot(pipp,"screening");
+            frameSlider->setValue(2);
+            until([&]{return geometry->property("frameNumber")==2;});
+            prepSteps->setCurrentRow(2);
+            auto* canvas=pipp->findChild<QWidget*>("preprocessCanvas");
+            require(canvas&&canvas->isVisible(),"crop frame is not visible");
+            pipp->findChild<QToolButton*>("preprocessZoomIn")->click();
+            require(canvas->property("zoomFactor").toDouble()>1.,"preprocess zoom");
+            pipp->findChild<QToolButton*>("preprocessPrevFrame")->click();
+            until([&]{return geometry->property("frameNumber")==1;});
+            require(canvas->property("zoomFactor").toDouble()>1.,"frame navigation lost zoom");
+            pipp->findChild<QToolButton*>("preprocessNextFrame")->click();
+            until([&]{return geometry->property("frameNumber")==2;});
+            pipp->findChild<QToolButton*>("preprocessFit")->click();
+            require(canvas->property("zoomFactor").toDouble()==1.,"preprocess fit");
+            scriptShot(pipp,"crop");
+            const auto middle=canvas->rect().center();
+            QTest::mousePress(canvas,Qt::LeftButton,{},middle-QPoint(18,16));
+            QTest::mouseRelease(canvas,Qt::LeftButton,{},middle+QPoint(18,16));
+            const auto boxed=request(pipp)->values;
+            require(boxed["use-crop"]=="启用"&&boxed["crop-width"].toInt()>0&&boxed["crop-width"].toInt()<48,
+                    "dragging on the original frame did not update the crop");
+            for(const auto& key:QStringList{"crop-x","crop-y","crop-width","crop-height"}){
+                auto* value=pipp->findChild<QDoubleSpinBox*>("value_"+key);
+                require(value,"missing crop coordinate");
+                value->setValue(key=="crop-x"?12:key=="crop-y"?10:48);
+            }
+            prepSteps->setCurrentRow(3);
+            require(flip->checkedButton()->isVisible()&&request(pipp)->values["flip-x"]=="启用","orientation page lost input values");
+            checkPostPage(pipp,prepSteps);
+            require(!geometry->isVisible(),"input preview obscures the post-processing page");
+            pipp->findChild<QPushButton*>("run")->click();
+            until([&]{return pipp->property("completed").toBool();});
+            const auto serPath=host.selectedAsset();
+            const sms::SerReader preprocessed(serPath.toStdWString());
+            require(serPath.endsWith(".ser")&&preprocessed.info.frames==2&&preprocessed.info.w==24&&preprocessed.info.h==24&&
+                    preprocessed.info.hasTimestamps&&preprocessed.timestamp(0)==ticks0,
+                "preprocessing script lost SER geometry, selected frames, or UTC");
             const auto timedPath=dir.filePath("月球.ser");
             QFile file(timedPath);require(file.open(QIODevice::WriteOnly),"create SER");
             QByteArray header(178,'\0');header.replace(0,14,"LUCAM-RECORDER");header[26]=4;header[30]=4;header[34]=8;header[38]=2;
@@ -2213,8 +3936,11 @@ int main(int argc,char** argv) {
             QDataStream trailer(&file);trailer.setByteOrder(QDataStream::LittleEndian);trailer<<ticks<<quint64(ticks+10000000ULL);file.close();
             host.openAsset(timedPath);auto* moon=asset(host,timedPath);
             until([&]{return moon->property("loaded").toBool();});
-            moon->findChild<QSpinBox*>("frameNumber")->setValue(2);
-            until([&]{return moon->property("loaded").toBool();});
+            auto* moonFrame=moon->findChild<QSpinBox*>("frameNumber");
+            moonFrame->setValue(2);moonFrame->setValue(1);moonFrame->setValue(2);
+            until([&]{return moon->property("loaded").toBool()&&moon->property("displayedFrame")==2;});
+            require(moon->property("previewTransport")=="service"&&moon->property("hasFrameUtc").toBool()&&
+                    moon->property("sourceChannels")==1,"SER frame lost UTC or channel metadata");
             moon->findChild<QPushButton*>("currentFrameEphemeris")->click();
             auto* time=host.findChild<QDateTimeEdit*>("wjUtc");auto* body=host.findChild<QComboBox*>("wjBody");
             require(time && body && body->currentData()=="Moon" && time->dateTime().toUTC()==observation.addSecs(1),"frame UTC/body handoff");
@@ -2223,7 +3949,8 @@ int main(int argc,char** argv) {
         auto* tool=host.openTool(*findTool("stretch"),{{"mid",.22}},a);
         auto* copy=tool->findChild<QCheckBox*>("createCopy");
         auto* input=tool->findChild<AssetInput*>("input");
-        require(copy && copy->isChecked(),"copy must default to enabled");
+        auto* reset=tool->findChild<QPushButton*>("resetParameters");
+        require(copy && copy->isChecked() && reset,"copy must default to enabled and reset button must exist");
         readable(tool->findChild<QLabel*>("processState"),QPalette::WindowText,QPalette::Window);
         readable(copy,QPalette::WindowText,QPalette::Window);
         readable(input,QPalette::ButtonText,QPalette::Button);
@@ -2231,6 +3958,13 @@ int main(int argc,char** argv) {
         readable(tool->findChild<QPushButton*>("run"),QPalette::ButtonText,QPalette::Button,QPalette::Disabled);
         readable(host.menuBar(),QPalette::WindowText,QPalette::Window);
         readable(host.findChild<QTreeWidget*>("processLibrary"),QPalette::Text,QPalette::Base);
+        reset->click();
+        require(std::abs(request(tool)->values["mid"].toDouble()-.35)<1e-6,"reset did not restore default midtone");
+        tool->findChild<QDoubleSpinBox*>("value_mid")->setValue(.22);
+        auto* stackForm=host.openTool(*findTool("stack"));
+        auto* advToggle=stackForm->findChild<QToolButton*>("advancedToggle");
+        require(advToggle&&!advToggle->isChecked(),"stack tool missing collapsed advanced parameters toggle");
+        stackForm->close();
         // A handle carries its own parameter snapshot. The target B wins over
         // both the input selector A and later edits to the source tool.
         auto first=request(tool);

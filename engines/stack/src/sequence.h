@@ -3,6 +3,7 @@
 namespace sms {
 bool isImagePath(const fs::path&);
 bool isVideoPath(const fs::path&);
+std::vector<fs::path> imageSequencePaths(const fs::path&);
 class SequenceSource {
     struct Impl;
     std::unique_ptr<Impl> data;

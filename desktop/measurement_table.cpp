@@ -46,7 +46,7 @@ private:
 }
 
 void Workspace::showMeasurementTable(const QString& path){
-    for(auto* w:area->subWindowList())if(w->property("measurementPath")==path){revealWindow(w);area->setActiveSubWindow(w);return;}
+    for(auto* w:workspaceWindows())if(w->property("measurementPath")==path){activateDocument(w);return;}
     QFile file(path);
     if(!file.open(QIODevice::ReadOnly)){note(file.errorString());return;}
     const auto data=QJsonDocument::fromJson(file.readAll()).object();

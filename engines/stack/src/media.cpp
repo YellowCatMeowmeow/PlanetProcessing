@@ -157,7 +157,7 @@ DecodedVideo::~DecodedVideo(){
     fs::remove(directory,ec);
 }
 
-std::unique_ptr<DecodedVideo> decodeVideo(const fs::path& input,std::atomic<bool>* cancel){
+std::unique_ptr<DecodedVideo> decodeVideo(const fs::path& input,std::atomic<bool>* cancel,bool displayOnly){
     auto ffprobe=findTool(L"ffprobe.exe");
     auto ffmpeg=findTool(L"ffmpeg.exe");
     auto video=std::make_unique<DecodedVideo>();
@@ -186,7 +186,10 @@ std::unique_ptr<DecodedVideo> decodeVideo(const fs::path& input,std::atomic<bool
     auto pixelFormat=fields.at("pix_fmt");
     bool mono=pixelFormat.starts_with("gray")||pixelFormat.starts_with("monow")||pixelFormat.starts_with("monob");
     info.color=mono?0:100;
-    info.bits=16;
+    info.bits=displayOnly?8:16;
+    const auto original=RasterSize{info.w,info.h};
+    const auto canvas=displayOnly?original.fit({1400,1000}):original;
+    info.w=canvas.w;info.h=canvas.h;
     auto rate=fields["avg_frame_rate"];
     auto slash=rate.find('/');
     if(slash!=rate.npos){
@@ -199,10 +202,13 @@ std::unique_ptr<DecodedVideo> decodeVideo(const fs::path& input,std::atomic<bool
         output.write(reinterpret_cast<const char*>(header.data()),header.size());
         if(!output)throw std::runtime_error("Cannot create decoded SER cache");
     }
-    runTool(ffmpeg,{L"-hide_banner",L"-nostdin",L"-v",L"error",L"-noautorotate",L"-i",source,
-        L"-map",L"0:v:0",L"-an",L"-sn",L"-dn",L"-fps_mode",L"passthrough",L"-c:v",L"rawvideo",L"-threads",L"1",
-        L"-pix_fmt",mono?L"gray16le":L"rgb48le",L"-f",L"rawvideo",L"pipe:1"},destination,log,true,cancel);
-    uint64_t frameBytes=uint64_t(info.w)*info.h*info.channels()*2;
+    std::vector<std::wstring> decode{L"-hide_banner",L"-nostdin",L"-v",L"error",L"-noautorotate",L"-i",source,
+        L"-map",L"0:v:0",L"-an",L"-sn",L"-dn",L"-fps_mode",L"passthrough",L"-c:v",L"rawvideo",L"-threads",L"1"};
+    if(canvas.w!=original.w||canvas.h!=original.h)
+        decode.insert(decode.end(),{L"-vf",L"scale="+std::to_wstring(canvas.w)+L":"+std::to_wstring(canvas.h)+L":flags=area"});
+    decode.insert(decode.end(),{L"-pix_fmt",displayOnly?(mono?L"gray":L"rgb24"):(mono?L"gray16le":L"rgb48le"),L"-f",L"rawvideo",L"pipe:1"});
+    runTool(ffmpeg,decode,destination,log,true,cancel);
+    uint64_t frameBytes=uint64_t(info.w)*info.h*info.channels()*(info.bits/8);
     auto bytes=fs::file_size(destination);
     if(bytes<=178||(bytes-178)%frameBytes||((bytes-178)/frameBytes)>INT_MAX)
         throw std::runtime_error("Invalid or incomplete video decode");

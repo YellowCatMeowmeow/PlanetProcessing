@@ -1,4 +1,5 @@
 #include "compat_processing.h"
+#include "registration.hpp"
 #include "work_progress.h"
 #include "richardson_lucy.h"
 #include "sequence.h"
@@ -58,7 +59,7 @@ QVector<Params> registaxSettings(const QString& path){
     if(steps.isEmpty())throw std::runtime_error("宏中没有小波处理步骤");return steps;
 }
 
-solar::Image presetWavelets(const solar::Image& input,const Params& p){
+WaveletPreset readWaveletPreset(const Params& p){
     const auto file=p.value("rwv");
     std::unique_ptr<QSettings> ini;
     if(!file.isEmpty()){
@@ -73,7 +74,8 @@ solar::Image presetWavelets(const solar::Image& input,const Params& p){
         initial=presetInt(*ini,"scheme/initial",1,16);step=presetInt(*ini,"scheme/step",0,16);
         scheme=presetInt(*ini,"scheme/itemindex",0,1);method=presetInt(*ini,"method/itemindex",0,1);
     }
-    auto current=input,result=input;
+    WaveletPreset preset;
+    preset.linked=linked;
     for(int layer=0;layer<6;++layer){
         const QString id=QString::number(layer+1),key="layer"+id;
         const bool enabled=ini?presetInt(*ini,"checkbox/"+key,0,1):p.value("enabled-"+id,"启用")=="启用";
@@ -81,14 +83,23 @@ solar::Image presetWavelets(const solar::Image& input,const Params& p){
         const double sharp=ini?presetInt(*ini,"Gauss/"+key,0,1000)/100.:number(p,"sharp-"+id,.1,0,10);
         const double denoise=ini?presetInt(*ini,"Blur/"+key,0,1000)/100.:number(p,"denoise-"+id,0,0,10);
         const double scale=scheme?initial+layer*(1.+step):initial*std::exp2(layer);
-        const auto next=solar::blur(current,std::max(.25,scale*(method?.5+sharp:1.)));
+        preset.layers[layer]={std::max(.25,scale*(method?.5+sharp:1.)),enabled?gain:0.,denoise};
+    }
+    return preset;
+}
+
+solar::Image presetWavelets(const solar::Image& input,const Params& p){
+    const auto preset=readWaveletPreset(p);
+    auto current=input,result=input;
+    for(const auto& layer:preset.layers){
+        const auto next=solar::blur(current,layer.sigma);
         auto band=current;
         for(size_t i=0;i<band.p.size();++i)band.p[i]-=next.p[i];
-        if(enabled&&gain!=0&&denoise>0)band=solar::blur(band,denoise);
+        if(layer.gain!=0&&layer.denoise>0)band=solar::blur(band,layer.denoise);
         for(size_t i=0;i<current.p.size();++i){
-            const float extra=enabled?float(gain*band.p[i]):0.f;
+            const float extra=layer.gain!=0?float(layer.gain*band.p[i]):0.f;
             result.p[i]+=extra;
-            current.p[i]=next.p[i]+(linked?extra:0.f);
+            current.p[i]=next.p[i]+(preset.linked?extra:0.f);
         }
     }
     return result;
@@ -180,29 +191,66 @@ QJsonObject screenPlanetFrames(const QString& input,const QString& output,const 
 QJsonObject stabilizeLimb(const QString& input,const QString& output,const Params& p){
     sms::SerReader reader(input.toStdWString());
     const int ref=whole(p,"reference-frame",1,1,int(reader.info.frames))-1;
-    const auto anchor=solar::detectDisk(luminance(reader.frame(ref)));
-    if(!anchor.valid)throw std::runtime_error("参考帧无法拟合完整日轮，请选择有清晰盘缘的帧");
+    const auto mode=p.value("align-mode","disk");
+    const bool texture=mode=="texture",hybrid=mode=="hybrid";
+    if(!texture&&!hybrid&&mode!="disk")throw std::runtime_error("未知的配准方式");
+    const auto reference=luminance(reader.frame(ref));
+    const auto anchor=texture?solar::Disk{}:solar::detectDisk(reference);
+    if(!texture&&!anchor.valid)throw std::runtime_error("参考帧无法拟合整盘，请选择盘缘清晰的帧或使用局部相位相关");
     QTemporaryDir stage(QFileInfo(output).absolutePath()+"/.limb-XXXXXX");
     if(!stage.isValid())throw std::runtime_error("无法创建稳像临时目录");
     QFile record(stage.filePath("alignment.jsonl"));
     if(!record.open(QIODevice::WriteOnly))throw std::runtime_error("无法创建稳像记录");
     const auto missing=p.value("missing","遇到无效帧停止");
+    std::vector<solar::Disk> disks;
+    std::vector<solar::Shift> corrections;
+    if(hybrid){
+        solar::AdjacentDiskTracker tracker(anchor.r);
+        disks.resize(reader.info.frames);
+        for(uint32_t i=0;i<reader.info.frames;++i){
+            if(pp::progressSample(i,reader.info.frames))pp::workProgress("盘缘拟合与邻帧互相关",i,reader.info.frames);
+            solar::Image loaded;
+            if(i!=uint32_t(ref))loaded=luminance(reader.frame(i));
+            const auto& source=i==uint32_t(ref)?reference:loaded;
+            disks[i]=i==uint32_t(ref)?anchor:solar::detectDisk(source);
+            if(!disks[i].valid&&missing!="跳过无效帧")
+                throw std::runtime_error(QString("第 %1 帧盘缘拟合失败").arg(i+1).toStdString());
+            tracker.observe(i,source,disks[i]);
+        }
+        const int radius=whole(p,"jitter-radius",10,1,50);
+        corrections=tracker.corrections(reader.info.frames,ref,2*radius+1);
+        pp::workProgress("盘缘拟合与邻帧互相关",reader.info.frames,reader.info.frames);
+    }
     int count=0;
     for(uint32_t i=0;i<reader.info.frames;++i){
-        if(pp::progressSample(i,reader.info.frames))pp::workProgress("盘缘稳像与写入",i,reader.info.frames);
+        if(pp::progressSample(i,reader.info.frames))pp::workProgress("稳像与写入",i,reader.info.frames);
         const auto frame=reader.frame(i);
-        const auto limb=i==uint32_t(ref)?anchor:solar::detectDisk(luminance(frame));
-        QJsonObject row{{"source_frame",qint64(i)},{"valid",limb.valid}};
-        if(!limb.valid&&missing!="跳过无效帧")throw std::runtime_error(QString("第 %1 帧日轮拟合失败").arg(i+1).toStdString());
-        if(limb.valid){
-            const auto dx=float(limb.x-anchor.x),dy=float(limb.y-anchor.y);
+        solar::Shift shift{0,0,1};
+        QJsonObject row{{"source_frame",qint64(i)},{"mode",mode}};
+        if(texture){
+            if(i!=uint32_t(ref))shift=solar::textureShift(reference,luminance(frame));
+            row["confidence"]=shift.confidence;
+        }else{
+            const auto limb=hybrid?disks[i]:(i==uint32_t(ref)?anchor:solar::detectDisk(luminance(frame)));
+            shift={limb.x-anchor.x,limb.y-anchor.y,limb.valid?1.:0.};
+            row["radius"]=limb.r;
+            if(hybrid){
+                shift.x-=corrections[i].x;shift.y-=corrections[i].y;
+                row["correction_x"]=corrections[i].x;row["correction_y"]=corrections[i].y;
+            }
+        }
+        const bool valid=shift.confidence>0;
+        row["valid"]=valid;
+        if(!valid&&missing!="跳过无效帧")throw std::runtime_error(QString("第 %1 帧配准失败").arg(i+1).toStdString());
+        if(valid){
+            const float dx=float(shift.x),dy=float(shift.y);
             auto file=QString("frame_%1.fits").arg(i,9,10,QChar('0'));
             sms::Observation obs;const auto original=reader.imagePath(i);
             if(!original.empty()&&sms::isFitsPath(original))obs=sms::readObservation(original);
             if(reader.info.hasTimestamps)obs=sms::referenceObservation(obs,reader.timestamp(i),"source frame");
             if(dx==0&&dy==0)sms::writeFits(stage.filePath(file).toStdWString(),frame,obs);
             else sms::writeFits(stage.filePath(file).toStdWString(),sms::warpRigid(frame,{dx,dy},0,sms::Resampling::Cubic),obs);
-            row["file"]=file;row["shift_x"]=-dx;row["shift_y"]=-dy;row["radius"]=limb.r;++count;
+            row["file"]=file;row["shift_x"]=-dx;row["shift_y"]=-dy;++count;
         }
         auto line=QJsonDocument(row).toJson(QJsonDocument::Compact)+'\n';
         if(record.write(line)!=line.size())throw std::runtime_error("稳像记录写入失败");
@@ -211,7 +259,7 @@ QJsonObject stabilizeLimb(const QString& input,const QString& output,const Param
     record.close();
     if(!QDir().rename(stage.path(),output))throw std::runtime_error("无法发布稳像结果");
     stage.setAutoRemove(false);
-    pp::workProgress("盘缘稳像与写入",reader.info.frames,reader.info.frames);
+    pp::workProgress("稳像与写入",reader.info.frames,reader.info.frames);
     return {{"output",output},{"frames",count},{"reference_frame",ref+1}};
 }
 

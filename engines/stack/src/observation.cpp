@@ -133,17 +133,28 @@ Observation referenceObservation(const Observation& original,uint64_t ticks,cons
     }
     return result;
 }
-Observation spanObservation(const Observation& identity,uint64_t first,uint64_t last){
+Observation spanObservation(const Observation& identity,uint64_t first,uint64_t last,
+                            uint64_t reference,const std::string& basis){
     auto result=referenceObservation(identity,0,{});
-    if(!validUtcTicks(first)||!validUtcTicks(last)||first>last)return result;
-    result.ticks=first+(last-first)/2;result.basis="midpoint of contributing frame timestamps";
+    if(!validUtcTicks(first)||!validUtcTicks(last)||first>last||!validUtcTicks(reference))return result;
+    result.ticks=reference;result.basis=basis;
     result.cards.push_back(card("DATE-OBS",utcString(first)));
     result.cards.push_back(card("DATE-BEG",utcString(first)));
     result.cards.push_back(card("DATE-END",utcString(last)));
     result.cards.push_back(card("DATE-AVG",utcString(result.ticks)));
     result.cards.push_back(card("TIMESYS","UTC"));
-    std::string note="HISTORY DATE-AVG is the midpoint of the contributing frame timestamp span.";
+    std::string note="HISTORY DATE-AVG: "+basis;
     note.resize(80,' ');result.cards.push_back(note);
+    return result;
+}
+Observation spanObservation(const Observation& identity,uint64_t first,uint64_t last){
+    if(first>last)return referenceObservation(identity,0,{});
+    auto result=spanObservation(identity,first,last,first+(last-first)/2,"midpoint of contributing frame timestamps");
+    if(result.ticks){
+        std::string originalNote="HISTORY DATE-AVG is the midpoint of the contributing frame timestamp span.";
+        originalNote.resize(80,' ');
+        result.cards.back()=std::move(originalNote);
+    }
     return result;
 }
 }

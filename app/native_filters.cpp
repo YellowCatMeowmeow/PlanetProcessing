@@ -1,5 +1,6 @@
 #include "native_filters.h"
 #include "panel_filters.h"
+#include "rust_post.h"
 #include <QColor>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -34,6 +35,13 @@ sms::Image curve(sms::Image image,const QJsonArray& points,bool smooth){
         knots.emplace_back(x,y);
     }
     if(knots.size()<2)throw std::runtime_error("曲线至少需要两个控制点");
+#ifdef PP_RUST_SHARPEN
+    std::vector<PpCurvePoint> pointsForEngine;
+    pointsForEngine.reserve(knots.size());
+    for(const auto& [x,y]:knots)pointsForEngine.push_back({x,y});
+    const auto io=pp::rust::pixels(image);
+    pp::rust::checked(pp_curve(&io,pointsForEngine.data(),pointsForEngine.size(),smooth),"曲线处理失败");
+#else
     std::vector<double> slopes(knots.size());
     if(smooth){
         auto secant=[&](size_t i){return (knots[i+1].second-knots[i].second)/(knots[i+1].first-knots[i].first);};
@@ -54,6 +62,7 @@ sms::Image curve(sms::Image image,const QJsonArray& points,bool smooth){
             else v=float(std::lerp(lo->second,hi->second,t));
         }
     }
+#endif
     return image;
 }
 
@@ -93,6 +102,17 @@ sms::Image nativeFilter(sms::Image im,const QString& id,const Params& p){
     }else if(id=="astro-noise"||id=="astro-local"||id=="astro-hdr"){
         const bool chroma=id=="astro-noise",hdr=id=="astro-hdr";
         const double scale=chroma?n("radius",1,0,8):hdr?8+n("range",0,0,40000)/1000:8;
+#ifdef PP_RUST_SHARPEN
+        if(chroma){
+            PpSpatial settings{};
+            settings.mode=PP_SPATIAL_COLOR_DENOISE;
+            settings.sigma=float(scale);
+            settings.saturation=1+n("sat",0,-20,140)/100;
+            settings.gain=n("gain",100,50,200)/100;
+            n("strength",4,0,20);
+            return pp::rust::spatial(std::move(im),settings);
+        }
+#endif
         const auto blurred=scale>0?sms::blur(im,float(scale)):im;
         const auto gray=sms::gray(im),smooth=sms::gray(blurred);
         const double detail=hdr?n("reveal",15,10,40)/10.-1:n("strength",4,0,20)/5.;
@@ -115,8 +135,15 @@ sms::Image nativeFilter(sms::Image im,const QString& id,const Params& p){
         sms::Image result(im.w,im.h);for(size_t i=0;i<result.p.size();++i)result.p[i]=im.p[3*i+c];return result;
     }else if(id=="imppg-normal"){
         const double low=n("low",0,0,1),high=n("high",1,0,1);if(high<=low)throw std::runtime_error("目标白点须高于黑点");
+#ifdef PP_RUST_SHARPEN
+        PpStretch stretch{};
+        stretch.mode=PP_STRETCH_NORMALIZE;
+        stretch.low=low;stretch.high=high;
+        return pp::rust::stretch(std::move(im),stretch);
+#else
         const auto ends=std::minmax_element(im.p.begin(),im.p.end());const double a=*ends.first,b=*ends.second;
         if(b>a)for(auto& x:im.p)x=float(low+(x-a)*(high-low)/(b-a));
+#endif
     }else if(id=="imppg-usm"||id=="imppg-fixed-usm"){
         const auto blurred=sms::blur(im,float(n("sigma",1.5,.2,8)));
         const bool adaptive=id=="imppg-usm";const double lo=n("min",1,0,5),hi=n("max",1.5,0,5),pivot=n("threshold",.25,0,1),width=n("width",.1,.001,1),amount=n("amount",1.5,0,5);
@@ -138,19 +165,31 @@ sms::Image nativeFilter(sms::Image im,const QString& id,const Params& p){
             QJsonDocument::fromJson(p.value("curve-points","[[0,0],[0.5,0.55],[1,1]]").toUtf8()).array();
         return curve(std::move(im),points,p.value("smooth")=="1");
     }else if(id=="registax-filter"){
-        Params matrix;int sum=0;const auto rsf=p.value("rsf");
+        std::array<int,25> taps{};int sum=0;const auto rsf=p.value("rsf");
         std::unique_ptr<QSettings> settings;if(!rsf.isEmpty())settings=std::make_unique<QSettings>(rsf,QSettings::IniFormat);
         for(int y=0;y<5;++y)for(int x=0;x<5;++x){
             const auto key=QString("k%1%2").arg(y).arg(x);
             const int def=x==2&&y==2?50:x>=1&&x<=3&&y>=1&&y<=3?6:0;
             bool ok;int v=(settings?settings->value(QString("TMainForm/Filter%1%2_Value").arg(x).arg(y)).toString():p.value(key,QString::number(def))).toInt(&ok);
             if(!ok||std::abs(v)>999)throw std::runtime_error("滤波核需要 25 个有效系数");
-            matrix[key]=QString::number(v);sum+=v;
+            taps[y*5+x]=v;sum+=v;
         }
         if(sum<=0)throw std::runtime_error("平滑核的系数总和必须为正");
+        const double gain=n("gain-1",5,-.5,10);
+#ifdef PP_RUST_SHARPEN
+        PpSpatial filter{};
+        filter.mode=PP_SPATIAL_KERNEL;
+        filter.detail_gain=gain;
+        filter.use_detail_gain=1;
+        for(size_t i=0;i<taps.size();++i)filter.weights[i]=float(double(taps[i])/sum);
+        return pp::rust::spatial(std::move(im),filter);
+#else
+        Params matrix;
+        for(int y=0;y<5;++y)for(int x=0;x<5;++x)matrix[QString("k%1%2").arg(y).arg(x)]=QString::number(taps[y*5+x]);
         matrix["divisor"]=QString::number(sum);
-        const auto smooth=panelFilter(im,"panel-kernel",matrix);const double gain=n("gain-1",5,-.5,10);
+        const auto smooth=panelFilter(im,"panel-kernel",matrix);
         for(size_t i=0;i<im.p.size();++i)im.p[i]+=float(gain*(im.p[i]-smooth.p[i]));
+#endif
     }else throw std::runtime_error(("未知的内部滤镜 "+id).toStdString());
     return im;
 }

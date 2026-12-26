@@ -1,4 +1,5 @@
 #include "catalog.h"
+#include "script_workflow.h"
 #include "core.h"
 #include <QCoreApplication>
 #include <QSize>
@@ -17,6 +18,57 @@
 #include <memory>
 
 static void require(bool ok,const QString& msg){if(!ok)throw std::runtime_error(msg.toStdString());}
+static void checkScriptEffects(){
+    auto recipe=storeSteps({{findTool("menu-gaussian"),{{"sigma",1.75},{"sequence-output","浮点 FITS 序列"}}},
+                            {findTool("rl"),{{"iterations",33}}},
+                            {findTool("menu-median"),{{"radius",2}}}});
+    auto muted=recipe[1].toMap();muted["enabled"]=false;muted["label"]="暂时关闭";recipe[1]=muted;
+    auto allMuted=recipe;
+    for(auto& entry:allMuted){auto row=entry.toMap();row["enabled"]=false;entry=row;}
+    const auto nested=storeSteps({{findTool("script-preprocess"),{}}});
+    require(!validSolarDetailRecipe(nested)&&!validSolarDetailRecipe(storeSteps({{findTool("wj-macro"),{}}})),
+            "nested scripts accepted as post effects");
+    for(const QString id:{"script-as4","script-preprocess","script-derotation"}){
+        const auto* tool=findTool(id);
+        require(tool&&hasScriptPostSteps(*tool),id+" missing post-steps");
+        QVariantMap settings;
+        if(id=="script-derotation")settings={{"green","g.fits"},{"blue","b.fits"}};
+        if(id=="script-as4")settings={{"scale","1.5"},{"selection","全局排名选帧"}};
+        const auto old=workflowStages({tool,settings});
+        settings["post-steps"]=allMuted;
+        const auto bypassed=workflowStages({tool,settings});
+        settings["post-steps"]=recipe;
+        const auto saved=QJsonDocument::fromVariant(storeSteps({{tool,settings}})).toVariant().toList();
+        const auto restored=restoreSteps(saved);
+        require(restored.size()==1&&restored.front().values["post-steps"].toList()[1].toMap()["label"]=="暂时关闭",
+                id+" lost effect label on JSON round trip");
+        const auto stages=workflowStages(restored.front());
+        require(!old.isEmpty()&&old.size()==bypassed.size()&&stages.size()==old.size()+2,id+" incorrect effect count");
+        for(int i=0;i<old.size();++i){
+            for(const auto* stage:{&stages[i],&bypassed[i]}){
+                require(stage->process.tool==old[i].process.tool&&stage->process.values==old[i].process.values&&
+                        stage->forwardReport==old[i].forwardReport,id+" changed pre-existing stages");
+            }
+        }
+        const auto& first=stages[old.size()].process;
+        const auto& last=stages.last().process;
+        require(first.tool->id=="menu-gaussian"&&first.values["sigma"].toDouble()==1.75&&
+                last.tool->id=="menu-median"&&last.values["radius"].toInt()==2,id+" wrong order or parameter snapshot");
+        if(id=="script-preprocess")require(first.values["sequence-output"]=="16 位 SER"&&last.values["sequence-output"]=="16 位 SER",
+                                            "preprocessing lost recording output");
+        if(id=="script-as4")require(old.last().process.tool->id=="drizzle","effects must come after drizzle");
+        if(id=="script-derotation")require(old.last().process.tool->id=="rgb-combine","effects must come after RGB assembly");
+        settings["post-steps"]=nested;require(workflowStages({tool,settings}).isEmpty(),id+" recursive recipe executed");
+    }
+    for(const QString id:{"imppg-original","wj-macro"}){
+        const auto* tool=findTool(id);
+        require(tool&&hasScriptPostSteps(*tool),id+" missing post-steps");
+        const auto before=argumentsFor(*tool,"input","output",{});
+        const auto mutedArgs=argumentsFor(*tool,"input","output",{{"post-steps",allMuted}});
+        require(before==mutedArgs&&!before.contains("post-steps"),id+" altered legacy arguments");
+        require(workflowStages({tool,{{"post-steps",recipe}}}).size()==1,id+" image workflow ran twice");
+    }
+}
 static QByteArray run(const QString& directory,const QString& program,const QStringList& args) {
     QProcess proc;
     proc.start(QDir(directory).filePath(program+".exe"),args);
@@ -77,6 +129,7 @@ static int observedNative(const QStringList& args,const QDir& scratch){
 int main(int argc,char** argv){
     QCoreApplication app(argc,argv);
     try{
+        checkScriptEffects();
         QTemporaryDir tmp;require(tmp.isValid(),"temporary directory");
         if(app.arguments().value(1)=="--observed-native")return observedNative(app.arguments(),QDir(tmp.path()));
         QDir root(tmp.path());
@@ -152,7 +205,7 @@ int main(int argc,char** argv){
         }
         for(auto& t:catalog()){
             require(engineName(t.engine)!="pp_original"&&std::none_of(t.fields.begin(),t.fields.end(),[](const Field& f){return f.key=="exe";}),"unexpected external engine or executable selector");
-            if(t.id=="derotate-windows")continue; // Timed stills and window membership are covered by observing_disk_calibration.
+            if(t.id=="derotate-windows"||t.id=="derotation-calibrate"||t.id=="derotate-combine")continue; // Timed stills are covered by the planetary tests.
             if(legacy&&(t.id.startsWith("as4-")||t.id.startsWith("imppg-")||t.id.startsWith("astro-")||t.id.startsWith("registax-")||t.id.startsWith("wj-")||t.id.startsWith("pipp-")))continue;
             if(legacy && (t.id=="cfa-drizzle"||t.id=="sigma-stack"||t.id=="multi-stack"||t.id=="as3-stack"))continue;
             if(legacy&&((t.group==findTool("diskgrid")->group||t.id=="wj-macro"||t.id=="panel-polarization")||t.id=="extract-frame"||t.id=="extract-channel"||t.id=="autostf"||t.id=="ranked-export"||t.id=="rgb-shift"||t.id=="lrgb"||t.id=="wavelet-layers"||t.id=="register"||t.id=="rgb-combine"||t.id.startsWith("segment-")))continue;
@@ -231,6 +284,11 @@ int main(int argc,char** argv){
             if(t.id=="segment-plan"){input=rawSer;p["seconds"]=1.5;p["fps"]=2;}
             if(t.id=="segment-export"){input=rawSer;p["plan"]=segmentPlan;p["segment-first"]=2;}
             if(t.id=="rgb-shift"){p["red-x"]=1;p["red-y"]=-2;p["blue-x"]=.5;p["resampling"]="双线性";}
+            if(t.id=="color-calibrate"){
+                if(legacy)continue;
+                p["white-x"]=35;p["white-y"]=35;p["white-width"]=2;p["white-height"]=2;
+                p["background-width"]=2;p["background-height"]=2;
+            }
             if(t.command=="derotate-stack")p["interval"]=60;
             if(t.id=="pipp-anchor"||t.id=="pipp-aoi"){p["x"]=5;p["y"]=5;p["width"]=64;p["height"]=64;p["aoi-width"]=30;p["aoi-height"]=30;}
             if(t.id=="imppg-original"){
@@ -317,6 +375,20 @@ int main(int argc,char** argv){
                 }else if(t.id=="register"||t.id=="rgb-combine"){
                     require(result.p==sms::readImage(rgbFile.toStdWString()).p,"identity alignment or RGB reconstruction changed pixels");
                     require(QFileInfo::exists(output+".alignment.json"),"missing registration information");
+                }
+                else if(t.id=="rgbalign"){
+                    const auto alignment=data["alignment"].toObject();
+                    require(alignment["format"]=="planetprocessing-rgb-alignment/1"&&QFileInfo::exists(output+".alignment.json"),
+                            "RGB alignment is missing its measurements");
+                }
+                else if(t.id=="color-calibrate"){
+                    auto neutral=[&](int x,int y){
+                        std::array<double,3> sum{};
+                        for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx)for(int c=0;c<3;++c)sum[c]+=result.at(x+dx,y+dy,c);
+                        return std::abs(sum[0]-sum[1])<1e-6&&std::abs(sum[1]-sum[2])<1e-6;
+                    };
+                    require(neutral(0,0)&&neutral(35,35)&&QFileInfo::exists(output+".color-calibration.json"),
+                            "Sampling did not neutralize the tested background and white point");
                 }
                 else if(t.id=="rgb-shift"){
                     const auto src=sms::readImage(input.toStdWString());

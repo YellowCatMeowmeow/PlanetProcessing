@@ -10,7 +10,7 @@ void check(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
 QJsonObject run(QString op,QString in,QString out,QStringList fields={},bool fail=false){
     QProcess p;p.start(QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe"),
         QStringList{op,in,out}+fields);
-    check(p.waitForFinished(30000),"planet worker timeout");
+    check(p.waitForFinished(45000),"planet worker timeout");
     if(fail){check(p.exitCode()!=0 && !QFileInfo::exists(out),"invalid input published a result");return {};}
     if(p.exitCode()!=0)throw std::runtime_error(p.readAllStandardError().toStdString());
     return QJsonDocument::fromJson(p.readAllStandardOutput()).object()["geometry"].toObject();
@@ -84,6 +84,45 @@ int main(int argc,char** argv){
         auto fs=run("derotate-stack",timed,path("fits-stack.fits"),geom);
         check(fs["time_source"]=="FITS UTC" && fs["reference_utc_ticks"]==stats["reference_utc_ticks"] &&
               result("fits-stack.fits").p==result("stack.fits").p,"nonuniform FITS stack matches SER");
+        const auto calibration=path("calibrations.json");
+        run("derotation-calibrate",timed,calibration,geom+QStringList{"target","Jupiter","geometry-mode","manual"});
+        run("derotate-combine",timed,path("weighted.fits"),{"calibrations",calibration,"weights","1,2,0","limb-darkening",".85","contribution","1",
+            "satellite-radius","4","satellite-x","67","satellite-y","48"});
+        auto counts=sms::readImage(path("weighted_count.fits").toStdWString());
+        auto dominant=sms::readImage(path("weighted_dominant.fits").toStdWString());
+        check(counts.at(48,48)==2&&dominant.at(48,48)==2&&counts.at(0,0)==0,"incorrect contribution map");
+        const auto weighted=sms::readObservation(path("weighted.fits").toStdWString());
+        check(weighted.ticks==original.timestamp(0)+8000000000ull,"Incorrect weighted FITS reference time");
+        const auto cards=sms::readFitsHeaderCards(path("weighted.fits").toStdWString());
+        const auto hasCard=[&](const std::string& key,uint64_t time){
+            return std::any_of(cards.begin(),cards.end(),[&](const auto& card){return card.starts_with(key)&&card.find(sms::utcString(time))!=card.npos;});
+        };
+        check(hasCard("DATE-BEG",original.timestamp(0))&&hasCard("DATE-END",original.timestamp(1))&&
+              hasCard("DATE-AVG",weighted.ticks)&&QFileInfo::exists(path("derotation_combine.json")),"FITS span or fusion report missing");
+        check(result("weighted.fits").w==side&&result("weighted.fits").at(center,center)>.5,"Weighted projected disk missing");
+        run("derotate-combine",timed,path("bad-weights.fits"),{"calibrations",calibration,"weights","1,0,0"},true);
+        const auto streamDir=path("streamed");check(QDir().mkpath(streamDir),"stream output directory");
+        constexpr int largeSide=4000,repeatCount=17;
+        static_assert(uint64_t(largeSide)*largeSide*repeatCount*sizeof(float)>1024ull*1024*1024);
+        const auto large=path("reused-large.fits"),largeList=path("large.smslist"),largeCal=path("large-calibration.json");
+        {
+            const sms::Image sample(largeSide,largeSide,1,.375f);
+            sms::writeFits(large.toStdWString(),sample,sms::referenceObservation({},weighted.ticks,"test"));
+        }
+        QFile manifest(largeList);check(manifest.open(QIODevice::WriteOnly),"stream manifest");
+        const QByteArray repeated=QByteArray("reused-large.fits\n").repeated(repeatCount);
+        check(manifest.write(repeated)==repeated.size(),"stream sequence list");manifest.close();
+        run("derotation-calibrate",largeList,largeCal,{"target","Jupiter","geometry-mode","manual","cx","48","cy","48","radius","32"});
+        const auto streamed=QDir(streamDir).filePath("streamed.fits");
+        run("derotate-combine",largeList,streamed,{"calibrations",largeCal,"limb-darkening","1"});
+        QFile streamingReport(QDir(streamDir).filePath("derotation_combine.json"));
+        check(streamingReport.open(QIODevice::ReadOnly),"streaming report missing");
+        const auto streamingRecord=QJsonDocument::fromJson(streamingReport.readAll()).object();
+        const auto streamImage=sms::readImage(streamed.toStdWString());
+        check(streamingRecord["combined_frames"]==repeatCount&&streamImage.w==largeSide&&streamImage.h==largeSide&&
+            std::abs(streamImage.at(48,48)-.375f)<1e-6&&streamImage.at(0,0)==.375f&&
+            sms::readObservation(streamed.toStdWString()).ticks==weighted.ticks,
+            "streamed fusion lost contributors, background, reference UTC or dimensions");
         auto rgbFromFits=run("derotate-rgb",band(0),path("fits-rgb.fits"),geom+
             QStringList{"green",band(1),"blue",band(2),"rgb-time","读取三幅 FITS 的 UTC"});
         const auto greenTime=sms::readObservation(band(1).toStdWString()).ticks;
@@ -112,6 +151,17 @@ int main(int argc,char** argv){
         sms::Image blank(side,side);sms::writeFits(path("blank.fits").toStdWString(),blank);run("diskgrid",path("blank.fits"),path("bad-grid.fits"),{},true);
         run("autostf",path("blank.fits"),path("flat-stretch.fits"));check(result("flat-stretch.fits").p==blank.p,"uniform background");
         run("autostf",g,path("unmixed.fits"),{"blend","0"});check(result("unmixed.fits").p==mid.p,"zero stretch strength");
+        for(const auto& filter:{"wavelet","wavelet-layers","rl","wiener","unsharp"}){
+            const auto output=QString("protected-")+filter+".fits";
+            run(filter,g,path(output),{"edge-rind","1","edge-cx","48","edge-cy","48","edge-radius","32","edge-feather","5"});
+            const auto protectedDisk=result(output);
+            check(protectedDisk.p!=mid.p&&protectedDisk.at(48,16)==mid.at(48,16)&&protectedDisk.at(48,15)==mid.at(48,15),
+                  "Disk protection must keep limb and sky while changing the interior");
+        }
+        sms::Image delta(3,3);delta.at(1,1)=1;
+        sms::writeFits(path("delta.fits").toStdWString(),delta);
+        run("rl",g,path("psf-identity.fits"),{"psf-file",path("delta.fits"),"dark-mask","关闭","deringing","启用"});
+        check(result("psf-identity.fits").p==mid.p,"Identity PSF changed the source");
         run("extract-channel",g,path("bad-channel.fits"),{"channel","红"},true);
         std::cout<<"Auto limb, identity, signed rotation, independent RGB exposures, map orientation, nonuniform SER and invalid inputs passed.\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}

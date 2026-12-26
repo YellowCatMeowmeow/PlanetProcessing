@@ -3,6 +3,7 @@
 #include <QMdiSubWindow>
 #include <QFutureWatcher>
 #include <QImage>
+#include <QJsonArray>
 #include <QPointer>
 #include <QProcess>
 #include <QTemporaryDir>
@@ -10,7 +11,9 @@
 #include <functional>
 #include <memory>
 class ImageView;
+class StackAlignmentView;
 class ContainerRun;
+class PreviewClient;
 class PreviewPlayback;
 class QLabel;
 class QStackedWidget;
@@ -24,16 +27,19 @@ namespace sms { struct Image; }
 
 class PreviewWindow final : public QMdiSubWindow {
 public:
-    PreviewWindow();
+    explicit PreviewWindow(PreviewClient* service=nullptr);
     ~PreviewWindow() override;
     void request(const QString& path,const Tool* tool,const QVariantMap& params,QWidget* source,bool debounce,int sequenceFrame=-1);
-    void requestJob(const QString& path,const QVector<ProcessStep>& steps,QWidget* source,bool debounce,bool alignment=false);
+    void requestJob(const QString& path,const QVector<ProcessStep>& steps,QWidget* source,bool debounce,bool alignment=false,
+                    double animationFps=0,const QString& animationRange={});
+    void markAnimationStale(QWidget* source);
     void requestAlignmentPoints(const QString& path,const ProcessStep& step,QWidget* source,
                                 std::function<QString(const QVector<QRect>*)> save);
     bool followsAlignment(QWidget* source) const {return alignmentPreview&&follows(source);}
-    bool follows(QWidget* source) const {return isVisible() && owner==source;}
-    bool followsDocument() const {return isVisible() && documentPreview;}
-    bool standaloneView() const {return isVisible() && ((rawStatic&&!containerPreview)||documentPreview||pointOwner);}
+    bool follows(QWidget* source) const {return !isHidden() && owner==source;}
+    bool rendering() const {return pending||!serviceRequestId.isEmpty()||!serviceBeforeId.isEmpty()||process.state()!=QProcess::NotRunning;}
+    bool followsDocument() const {return !isHidden() && documentPreview;}
+    bool standaloneView() const {return !isHidden() && ((rawStatic&&!containerPreview)||documentPreview||pointOwner);}
     void showStatistics();
     void setJointSteps(const QStringList& names,int selected);
     std::function<void(int,int)> moveStep;
@@ -48,6 +54,7 @@ protected:
     void closeEvent(QCloseEvent* event) override;
 private:
     void startPending();
+    void reportFrameFailure(const QString& details);
     void startJob();
     void clearJob();
     void presentJob(const Tool&,const QString& output,const QByteArray& reply);
@@ -57,20 +64,34 @@ private:
     void updateComparison();
     void rerender();
     void resetAlignment();
-    void queueAlignmentScan();
-    void scanAlignmentPoints();
-    void showAlignmentMarkers();
-    void bindAlignmentEditing();
-    int alignmentPointAt(QPoint position) const;
-    void saveAlignmentEdit(const QVector<QRect>& before);
-    void presentAlignmentReference(const QString& path,const QJsonObject& metadata);
     QTemporaryDir directory;
+    PreviewClient* service=nullptr;
+    QString serviceRequestId,serviceBeforeId;
+    QString servicePath;
+    int serviceFrame=0;
+    quint64 serviceStamp=0;
+    bool solarSequence=false;
+    QJsonArray serviceSteps;
+    QString originalRenderKey;
+    QCheckBox* roiOnly=nullptr;
+    QCheckBox* stfToggle=nullptr;
+    QWidget* stfBar=nullptr;
+    QSlider *stfShadows=nullptr,*stfMidtones=nullptr,*stfHighlights=nullptr;
+    QLabel* stfReadout=nullptr;
+    bool stfAutomatic=false;
+    void cancelService();
+    QString currentRenderKey() const;
+    void applyStfToRequest(QJsonObject& req) const;
+    void acceptAutoStf(const QJsonObject&);
+    void updateRoiControls();
     std::shared_ptr<QTemporaryDir> jobDirectory;
     std::unique_ptr<ContainerRun> jobRunner;
     ProgressPanel* jobProgress;
     std::unique_ptr<PreviewPlayback> playback;
     QVector<ProcessStep> jobSteps;
     QString jobCaption,jobSampling;
+    double animationFps=0;
+    QMetaObject::Connection animationOwner;
     bool jobPublished=false;
     QProcess process;
     QTimer delay;
@@ -82,6 +103,10 @@ private:
     ImageView* view;
     QLabel* message;
     QLabel* caption;
+    QWidget* frameProblem;
+    QLabel* frameProblemText;
+    QPushButton* frameProblemDetails;
+    QString frameError,displayedSource;
     QStackedWidget* pages;
     QWidget* jointControls;
     QComboBox* jointSteps;
@@ -104,27 +129,7 @@ private:
     QMetaObject::Connection pointOwner;
     void clearPoints();
 
-    struct AlignmentScan {
-        QString path,pointsFile,error;
-        std::shared_ptr<const sms::Image> reference;
-        QImage raster;
-        QVector<QRect> boxes;
-    };
-    bool alignmentPreview=false,alignmentPending=false,alignmentBusy=false;
-    QString alignmentPath;
-    QVariantMap alignmentSettings,alignmentParameters;
-    std::shared_ptr<const sms::Image> alignmentReference;
-    QVector<QRect> alignmentBoxes;
-    QVector<QRect> alignmentBeforeDrag;
-    QVector<int> alignmentDragged;
-    QPoint alignmentDragStart;
-    std::function<QString(const QVector<QRect>*)> saveAlignment;
-    QTimer alignmentRefresh;
-    QFutureWatcher<AlignmentScan> alignmentScan;
+    bool alignmentPreview=false;
     QMetaObject::Connection alignmentOwner;
-    QWidget* alignmentControls;
-    QLabel* alignmentCount;
-    QLabel* alignmentHint;
-    QCheckBox* alignmentOutlines;
-    QPushButton* alignmentReset;
+    StackAlignmentView* alignmentEditor=nullptr;
 };

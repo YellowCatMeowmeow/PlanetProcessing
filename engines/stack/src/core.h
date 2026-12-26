@@ -62,7 +62,8 @@ ChannelAlignment refineChannelAlignment(const Image& reference,const Image& movi
 std::array<ChannelAlignment,3> estimateCfaAlignment(const Image& raw,int color,Rect roi,bool coupled,
                                                      const std::atomic<bool>* cancel);
 Image warpChannel(const Image&,ChannelAlignment,Resampling);
-void alignRGB(Image&,Resampling=Resampling::Linear,bool coupled=true,bool correctScale=false);
+void alignRGB(Image&,Resampling=Resampling::Linear,bool coupled=true,bool correctScale=false,
+              std::array<std::optional<ChannelAlignment>,2>* measured=nullptr);
 void prefilterChroma(Image&,float sigma);
 
 struct SerInfo {
@@ -78,7 +79,7 @@ struct SerInfo {
     int channels() const { return color==100||color==101 ? 3:1; }
 };
 class SequenceSource;
-enum class SequenceMetadata { Full, Preview };
+enum class SequenceMetadata { Full, Preview, VideoPlayback };
 class SerReader {
     struct Mapping;
     std::unique_ptr<Mapping> mapping;
@@ -288,6 +289,8 @@ Image readFits(const fs::path&,Observation*);
 Image readFitsSampled(const fs::path&,Observation*,RasterSize limit,RasterSize& original);
 void writeTiff(const fs::path&,const Image&,TiffCompression=TiffCompression::None);
 void writePng(const fs::path&,const Image&);
+void writeFitsRows(const fs::path&,int w,int h,int channels,const Observation&,
+                   const std::function<void(int channel,int y,float* pixels)>&);
 void writeFits(const fs::path&,const Image&);
 void writeFits(const fs::path&,const Image&,const std::string& observationUtc);
 void writeFits(const fs::path&,const Image&,const Observation&);

@@ -5,6 +5,8 @@
 #include "observing_overlay.h"
 #include "observing.h"
 #include "capture_metadata.h"
+#include "derotation_timing.h"
+#include "menu_processing.h"
 #include <QTemporaryDir>
 #include <QDir>
 #include <QFileInfo>
@@ -17,6 +19,9 @@
 #include <iostream>
 #include <deque>
 #include <omp.h>
+#ifdef PP_RUST_SHARPEN
+#include "pp_ffi.h"
+#endif
 
 namespace {
 constexpr double rad=sms::pi/180.;
@@ -427,35 +432,34 @@ struct CalibratedFrame {
     sms::Observation time;
     Disk shape;
     double meridian;
+    double weight=1;
 };
 
 sms::Observation stackObservation(const QString& path,sms::Observation obs){
-    if(obs.ticks)return obs;
-    const QFileInfo image(path);
-    static const QRegularExpression asSuffix(R"(_lapl\d+_ap\d+(?:_.*)?$)",QRegularExpression::CaseInsensitiveOption);
-    auto stem=image.completeBaseName();
-    stem.remove(asSuffix);
-    auto dir=image.dir();
-    for(int depth=0;depth<2;++depth,dir.cdUp()){
-        const auto metadata=sms::readCaptureMetadata(dir.filePath(stem+".ser").toStdWString());
-        if(metadata.sidecar.empty())continue;
-        const auto first=sms::parseUtc(sms::utf8(metadata.start)),last=sms::parseUtc(sms::utf8(metadata.end));
-        if(sms::validUtcTicks(first)&&sms::validUtcTicks(last)&&last>=first){
-            if(obs.object.empty())obs.object=sms::utf8(metadata.target);
-            return sms::referenceObservation(obs,first+(last-first)/2,"capture midpoint");
-        }
-    }
+    obs=derotationObservation(path,std::move(obs));
+    if(sms::validUtcTicks(obs.ticks))return obs;
     throw std::runtime_error("缺少曝光中点 UTC。请使用带时间的 FITS 或保留原录像的采集记录");
 }
 
-sms::Image mergeWindow(const std::deque<CalibratedFrame>& window,const Disk& canvas,double direction){
-    const auto& middle=window[window.size()/2];
+void accumulateProjection(const sms::Image& image,const Disk& shape,const Turn& turn,const Surface& surface,
+                          double destinationLevel,double limbDarkening,double frameWeight,float* sum,float& total){
+    double z;
+    const auto point=shape.project(turn.source(surface),z);
+    if(z<=0||!inFrame(point,image))return;
+    float pixel[3];image.samplePixel(float(point.x),float(point.y),pixel,sms::Resampling::Cubic);
+    const auto weight=float(frameWeight*z*z);
+    const auto correction=float(destinationLevel/(limbDarkening+(1-limbDarkening)*std::min(z,1.)));
+    for(int c=0;c<image.c;++c)sum[c]+=weight*pixel[c]*correction;
+    total+=weight;
+}
+
+sms::Image mergeCalibrated(const std::deque<CalibratedFrame>& window,const Disk& canvas,size_t anchor,
+                           double meridian,double direction,double limbDarkening=1){
+    const auto& middle=window[anchor];
     const auto& ref=middle.shape;
-    Disk destination=canvas;
-    destination.cosB=ref.cosB;destination.sinB=ref.sinB;
     sms::Image out(middle.image.w,middle.image.h,middle.image.c);
     std::vector<Turn> turns;
-    for(const auto& frame:window)turns.emplace_back(direction*std::remainder(middle.meridian-frame.meridian,360.)*rad);
+    for(const auto& frame:window)turns.emplace_back(direction*std::remainder(meridian-frame.meridian,360.)*rad);
     const int workers=std::min({8,omp_get_max_threads(),std::max(1,int(out.p.size()/48000))});
     #pragma omp parallel for if(workers>1) num_threads(workers) schedule(static)
     for(int y=0;y<out.h;++y)for(int x=0;x<out.w;++x){
@@ -468,16 +472,13 @@ sms::Image mergeWindow(const std::deque<CalibratedFrame>& window,const Disk& can
                                ref.cy+u*ref.rx*ref.sinP-v*ref.ry*ref.cosP};
         if(inFrame(background,middle.image))middle.image.samplePixel(float(background.x),float(background.y),output,sms::Resampling::Cubic);
         Surface surface;
-        if(!destination.inverse(x,y,surface))continue;
+        if(!canvas.inverse(x,y,surface))continue;
+        const double destinationDepth=std::sqrt(std::max(0.,1-u*u-v*v));
+        const double destinationLevel=limbDarkening+(1-limbDarkening)*destinationDepth;
         float sum[3]{},total=0;
         for(size_t i=0;i<window.size();++i){
             const auto& frame=window[i];
-            double z;const auto point=frame.shape.project(turns[i].source(surface),z);
-            if(z<=0||!inFrame(point,frame.image))continue;
-            float pixel[3];frame.image.samplePixel(float(point.x),float(point.y),pixel,sms::Resampling::Cubic);
-            const auto weight=float(z*z);
-            for(int c=0;c<out.c;++c)sum[c]+=weight*pixel[c];
-            total+=weight;
+            accumulateProjection(frame.image,frame.shape,turns[i],surface,destinationLevel,limbDarkening,frame.weight,sum,total);
         }
         if(total>0){
             const double mix=std::clamp((1-std::hypot(u,v))*canvas.rx/4.,0.,1.);
@@ -485,6 +486,15 @@ sms::Image mergeWindow(const std::deque<CalibratedFrame>& window,const Disk& can
         }
     }
     return out;
+}
+
+Disk calibratedShape(const QJsonObject& record,const QString& body){
+    const double angle=record["north_clockwise_deg"].toDouble()*rad;
+    const double latitude=record["disk_center_latitude_deg"].toDouble()*rad;
+    const double polar=pp::observing::bodyPolarRatio(body);
+    const double b=std::atan2(std::sin(latitude),polar*std::cos(latitude));
+    return {record["cx"].toDouble(),record["cy"].toDouble(),record["equatorial_radius_px"].toDouble(),
+            record["apparent_polar_radius_px"].toDouble(),std::cos(angle),std::sin(angle),std::cos(b),std::sin(b)};
 }
 }
 
@@ -593,13 +603,7 @@ QJsonObject derotateWindows(const QString& source,const QString& output,const Pa
             record["measured_equatorial_radius_px"]=before["equatorial_radius_px"];
             record["measured_arcsec_per_px"]=before["arcsec_per_px"];
         }
-        const double polar=pp::observing::bodyPolarRatio(body);
-        const auto radius=record["equatorial_radius_px"].toDouble();
-        const auto angle=record["north_clockwise_deg"].toDouble()*rad;
-        const auto b0=record["disk_center_latitude_deg"].toDouble()*rad;
-        const auto b=std::atan2(std::sin(b0),polar*std::cos(b0));
-        window.push_back({std::move(image),std::move(obs),{record["cx"].toDouble(),record["cy"].toDouble(),radius,
-            record["apparent_polar_radius_px"].toDouble(),std::cos(angle),std::sin(angle),std::cos(b),std::sin(b)},
+        window.push_back({std::move(image),std::move(obs),calibratedShape(record,body),
             record["central_meridian_west_deg"].toDouble()});
         calibrations.append(record);
         if(window.size()==width){
@@ -611,7 +615,9 @@ QJsonObject derotateWindows(const QString& source,const QString& output,const Pa
                 if(northUp){canvas.cosP=1;canvas.sinP=0;}
             }
             const auto name=QString("frame-%1.fits").arg(products.size()+1,6,10,QChar('0'));
-            auto combined=mergeWindow(window,canvas,mirror?-1.:1.);
+            Disk destinationDisk=canvas;
+            destinationDisk.cosB=middle.shape.cosB;destinationDisk.sinB=middle.shape.sinB;
+            auto combined=mergeCalibrated(window,destinationDisk,width/2,middle.meridian,mirror?-1.:1.);
             auto observation=middle.time;
             observation.object=body.toStdString();
             std::erase_if(observation.cards,[](const std::string& card){return card.starts_with("OBJECT  ");});
@@ -635,34 +641,41 @@ QJsonObject derotateWindows(const QString& source,const QString& output,const Pa
     return {{"directory",output},{"body",body},{"frames",qint64(count)},{"source_frames",qint64(reader.info.frames)},{"window_size",int(width)}};
 }
 
-void protectDerotatedLimb(const QString& source,int width,int height,double feather,
-                         std::span<const float> original,std::span<float> sharpened){
-    if(source.isEmpty()||feather<=0)return;
+std::optional<LimbProtection> resolveDerotatedLimb(const QString& source,int width,int height,double feather){
+    if(source.isEmpty()||feather<=0)return {};
     const QFileInfo frame(source);
-    if(!frame.fileName().startsWith("frame-")||!sms::isFitsPath(source.toStdWString()))return;
+    if(!frame.fileName().startsWith("frame-")||!sms::isFitsPath(source.toStdWString()))return {};
     QFile file(frame.dir().filePath("derotation.json"));
-    if(!file.open(QIODevice::ReadOnly)||file.size()>64*1024*1024)return;
+    if(!file.open(QIODevice::ReadOnly)||file.size()>64*1024*1024)return {};
     const auto report=QJsonDocument::fromJson(file.readAll()).object();
     const auto format=report["format"].toString();
-    if(format!="planetprocessing-planet-windows/1"&&format!="planetprocessing-jupiter-windows/1")return;
+    if(format!="planetprocessing-planet-windows/1"&&format!="planetprocessing-jupiter-windows/1")return {};
     const auto frames=report["frames"].toArray();
     bool validIndex=false;
     const int number=frame.completeBaseName().mid(6).toInt(&validIndex);
-    if(!validIndex||number<=0||number>frames.size()||frames[number-1].toObject()["file"]!=frame.fileName())return;
+    if(!validIndex||number<=0||number>frames.size()||frames[number-1].toObject()["file"]!=frame.fileName())return {};
     // All outputs use the ellipse of the first complete window's reference
     // exposure. This also recovers geometry from earlier versions' reports.
     const int reference=frames.first().toObject()["reference_frame"].toInt();
     const auto calibrations=report["calibrations"].toArray();
-    if(reference<=0||reference>calibrations.size())return;
+    if(reference<=0||reference>calibrations.size())return {};
     const auto geometry=calibrations[reference-1].toObject();
-    if(geometry["width"]!=width||geometry["height"]!=height)return;
+    if(geometry["width"]!=width||geometry["height"]!=height)return {};
     const auto cx=geometry["cx"].toDouble(),cy=geometry["cy"].toDouble();
     const auto rx=geometry["equatorial_radius_px"].toDouble(),ry=geometry["apparent_polar_radius_px"].toDouble();
-    if(rx<=0||ry<=0)return;
+    if(rx<=0||ry<=0)return {};
     const double angle=report["north_up"].toBool()?0:geometry["north_clockwise_deg"].toDouble()*rad;
+    return LimbProtection{cx,cy,rx,ry,angle,0,feather};
+}
+
+void protectDerotatedLimb(const QString& source,int width,int height,double feather,
+                         std::span<const float> original,std::span<float> sharpened){
+    const auto limb=resolveDerotatedLimb(source,width,height,feather);
+    if(!limb)return;
+    const auto [cx,cy,rx,ry,angle,inset,transition]=*limb;
     const auto c=std::cos(angle),s=std::sin(angle);
     const double minor=std::min(rx,ry);
-    const double fullStrength=1-feather/minor;
+    const double fullStrength=1-transition/minor;
     #pragma omp parallel for if(original.size()>180000)
     for(int y=0;y<height;++y)for(int x=0;x<width;++x){
         const double dx=x-cx,dy=y-cy;
@@ -673,8 +686,406 @@ void protectDerotatedLimb(const QString& source,int width,int height,double feat
             sharpened[i]=original[i];
             continue;
         }
-        const auto t=(1-r)*minor/feather;
+        const auto t=(1-r)*minor/transition;
         const auto weight=t*t*(3-2*t);
         sharpened[i]=float(std::lerp(double(original[i]),double(sharpened[i]),weight));
+    }
+}
+
+namespace {
+void saveCalibrationJson(const QString& path,const QJsonObject& object){
+    QSaveFile file(path);
+    const auto bytes=QJsonDocument(object).toJson();
+    if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit())
+        throw std::runtime_error("无法保存去自转记录");
+}
+
+QJsonObject loadCalibrationJson(const QString& path){
+    QFile file(path);
+    if(!file.open(QIODevice::ReadOnly)||file.size()>64*1024*1024)
+        throw std::runtime_error("无法读取盘面定标记录");
+    const auto object=QJsonDocument::fromJson(file.readAll()).object();
+    if(object["format"]!="planetprocessing-derotation-calibrations/1")
+        throw std::runtime_error("请选择多图盘面定标生成的 JSON");
+    return object;
+}
+
+struct RotationInput {
+    QString path;
+    sms::RasterInfo raster;
+    sms::Observation time;
+    QJsonObject calibration;
+};
+
+QString imageStamp(const QString& path){
+    return QString::number(sms::fs::last_write_time(path.toStdWString()).time_since_epoch().count());
+}
+
+std::vector<RotationInput> rotationInputs(const QString& source,const Params& p){
+    const sms::SerReader reader(source.toStdWString(),nullptr,sms::SequenceMetadata::Preview);
+    if(reader.info.frames<2||reader.imagePath(0).empty())
+        throw std::runtime_error("请选择至少两幅带 UTC 的静态叠加图（目录或 .smslist）");
+    const auto calibrationPath=p.value("calibrations");
+    const auto saved=calibrationPath.isEmpty()?QJsonObject{}:loadCalibrationJson(calibrationPath);
+    const auto records=saved["frames"].toArray();
+    if(!saved.isEmpty()&&records.size()!=reader.info.frames)throw std::runtime_error("定标记录的帧数和输入不同");
+    const auto target=p.value("target","auto");
+    QString body=target=="auto"?saved["body"].toString():target;
+    const bool mirrored=p.value("mirrored","0")=="1";
+    if(!saved.isEmpty()&&(mirrored!=saved["mirrored"].toBool()||body!=saved["body"].toString()))
+        throw std::runtime_error("定标记录与目标天体或镜像设置不一致");
+    static const QStringList supported{"Jupiter","Mars","Saturn","Uranus","Neptune"};
+    std::vector<RotationInput> inputs;
+    inputs.reserve(reader.info.frames);
+    int channels=0;
+    pp::workProgress("读取观测时间与盘面定标",0,reader.info.frames);
+    for(uint32_t i=0;i<reader.info.frames;++i){
+        const auto path=QString::fromStdWString(reader.imagePath(i).wstring());
+        const QFileInfo file(path);
+        try{
+            const auto stamp=imageStamp(path);
+            const auto raster=sms::inspectRaster(path.toStdWString());
+            auto observation=stackObservation(path,sms::readObservation(path.toStdWString()));
+            if(channels&&channels!=raster.channels)throw std::runtime_error("请使用通道一致的图像");
+            channels=raster.channels;
+            auto identified=observationBody(QString::fromStdString(observation.object));
+            if(identified.isEmpty())identified=observationBody(file.fileName());
+            if(body.isEmpty())body=identified.isEmpty()?observationBody(source):identified;
+            if(!supported.contains(body))throw std::runtime_error("请选择目标天体（木星、火星、土星、天王星或海王星）");
+            if(!identified.isEmpty()&&identified!=body)throw std::runtime_error("输入中包含另一个天体");
+            const auto ticks=QString::number(observation.ticks);
+            QJsonObject calibration;
+            if(!saved.isEmpty()){
+                calibration=records[i].toObject();
+                if(QFileInfo(calibration["file"].toString())!=file||calibration["file_size"].toInteger(-1)!=file.size()||
+                   calibration["file_stamp"]!=stamp||calibration["utc_ticks"]!=ticks||
+                   calibration["width"]!=raster.w||calibration["height"]!=raster.h)
+                    throw std::runtime_error("定标记录对应的图像已更改或顺序不一致");
+                const auto shape=calibratedShape(calibration,body);
+                if(shape.cx<0||shape.cx>=raster.w||shape.cy<0||shape.cy>=raster.h||shape.rx<1||shape.ry<=0||
+                   !calibration["cx"].isDouble()||!calibration["cy"].isDouble()||
+                   !calibration["central_meridian_west_deg"].isDouble())
+                    throw std::runtime_error("已保存的盘面定标无效");
+            }else{
+                auto image=sms::readImage(path.toStdWString());
+                auto settings=p;
+                settings["target"]=body;settings["source-file"]=path;settings["grid"]="0";
+                settings.remove("utc");
+                if(p.value("use-measurements","1")=="1"){
+                    auto xml=path+".ims.xml";
+                    if(!QFileInfo::exists(xml))xml=file.dir().filePath(file.completeBaseName()+".ims.xml");
+                    if(QFileInfo::exists(xml)){settings["preset"]=xml;settings=measurementGeometry(path,settings);}
+                }
+                observingOverlay(image,settings,observation,calibration,false);
+                if(!calibration["central_meridian_west_deg"].isDouble())throw std::runtime_error("计算不到行星中央经线");
+                if(settings.contains("preset"))calibration["measurement"]=settings.value("preset");
+                calibration["file"]=file.absoluteFilePath();calibration["file_size"]=file.size();
+                calibration["file_stamp"]=stamp;calibration["utc_ticks"]=ticks;
+                calibration["time_source"]=QString::fromStdString(observation.basis);
+            }
+            if(imageStamp(path)!=stamp)throw std::runtime_error("读取定标期间图像已更改");
+            inputs.push_back({path,raster,std::move(observation),std::move(calibration)});
+        }catch(const std::exception& error){
+            throw std::runtime_error(QString("%1：%2").arg(file.fileName(),QString::fromUtf8(error.what())).toStdString());
+        }
+        if(pp::progressSample(i+1,reader.info.frames))pp::workProgress("读取观测时间与盘面定标",i+1,reader.info.frames);
+    }
+    return inputs;
+}
+
+std::vector<double> frameWeights(const Params& p,size_t count){
+    const auto text=p.value("weights").trimmed();
+    if(text.isEmpty())return std::vector<double>(count,1);
+    const auto fields=text.split(QRegularExpression("[,，;\\s]+"),Qt::SkipEmptyParts);
+    if(size_t(fields.size())!=count)throw std::runtime_error("帧权重数量须与图像数一致");
+    std::vector<double> weights;
+    for(const auto& field:fields){
+        bool ok=false;const auto weight=field.toDouble(&ok);
+        if(!ok||!std::isfinite(weight)||weight<0||weight>1e9)throw std::runtime_error("帧权重须在 0 到 10⁹ 之间");
+        weights.push_back(weight);
+    }
+    if(std::count_if(weights.begin(),weights.end(),[](double v){return v>0;})<2)
+        throw std::runtime_error("至少两幅图像的权重须大于零");
+    return weights;
+}
+
+uint64_t observationBoundary(const sms::Observation& observation,std::string_view key){
+    for(const auto& card:observation.cards)if(card.starts_with(key)){
+        const auto begin=card.find('\'');
+        const auto end=begin==std::string::npos?begin:card.find('\'',begin+1);
+        if(end!=std::string::npos){
+            const auto ticks=sms::parseUtc(card.substr(begin+1,end-begin-1));
+            if(sms::validUtcTicks(ticks))return ticks;
+        }
+    }
+    return observation.ticks;
+}
+
+sms::Image readCalibratedImage(const RotationInput& input){
+    const QFileInfo file(input.path);
+    const auto path=input.path.toStdWString();
+    auto checkSource=[&]{
+        if(QFileInfo(input.path).size()!=input.calibration["file_size"].toInteger(-1)||
+           imageStamp(input.path)!=input.calibration["file_stamp"].toString())
+            throw std::runtime_error(("投影期间图像已更改："+file.fileName()).toStdString());
+    };
+    checkSource();
+    auto image=sms::readImage(path);
+    checkSource();
+    if(image.w!=input.raster.w||image.h!=input.raster.h||image.c!=input.raster.channels)
+        throw std::runtime_error(("图像尺寸或通道数与定标不一致："+file.fileName()).toStdString());
+    return image;
+}
+
+sms::Image streamCalibrated(const std::vector<RotationInput>& inputs,std::span<const double> weights,
+                            const QString& body,const Disk& canvas,size_t anchor,double meridian,
+                            double direction,double limbDarkening,size_t count){
+    const auto reference=readCalibratedImage(inputs[anchor]);
+    const auto ref=calibratedShape(inputs[anchor].calibration,body);
+    sms::Image sum(reference.w,reference.h,reference.c);
+#ifdef PP_RUST_SHARPEN
+    const auto rustDisk=[](const Disk& disk){
+        return PpRotationDisk{disk.cx,disk.cy,disk.rx,disk.ry,disk.cosP,disk.sinP,disk.cosB,disk.sinB};
+    };
+    const PpRotationCanvas parameters{rustDisk(canvas),rustDisk(ref),limbDarkening,
+        uint32_t(sum.w),uint32_t(sum.h),uint32_t(sum.c)};
+    const auto maxWeight=*std::max_element(weights.begin(),weights.end());
+    size_t reported=0;
+    pp::workProgress("重投影并加权合成主图",0,count);
+    const auto run=[&](bool cpu){
+        PpRotation* handle=nullptr;
+        const auto opened=pp_rotation_begin(&parameters,count,cpu,&handle);
+        if(opened!=PP_OK)return opened;
+        const std::unique_ptr<PpRotation,decltype(&pp_rotation_free)> stream(handle,&pp_rotation_free);
+        size_t done=0;
+        for(size_t i=0;i<inputs.size();++i){
+            if(weights[i]<=0)continue;
+            const auto& input=inputs[i];
+            sms::Image frame;
+            if(i!=anchor)frame=readCalibratedImage(input);
+            const auto& image=i==anchor?reference:frame;
+            const auto shape=rustDisk(calibratedShape(input.calibration,body));
+            const double angle=direction*std::remainder(meridian-input.calibration["central_meridian_west_deg"].toDouble(),360.)*rad;
+            const auto status=pp_rotation_push(handle,image.p.data(),image.p.size(),image.w,image.h,image.c,
+                &shape,angle,weights[i]/maxWeight);
+            if(status!=PP_OK)return status;
+            if(++done>reported&&pp::progressSample(done,count)){
+                reported=done;
+                pp::workProgress("重投影并加权合成主图",done,count);
+            }
+        }
+        PpComputeResult actual{};
+        const auto status=pp_rotation_finish(handle,reference.p.data(),sum.p.data(),sum.p.size(),&actual);
+        if(status==PP_OK&&qEnvironmentVariable("PP_COMPUTE_LOG")=="1"){
+            std::clog<<"pp_image derotate-combine backend=";
+            if(actual.backend==PP_COMPUTE_GPU)std::clog<<"GPU adapter "<<actual.adapter_index;
+            else std::clog<<"CPU";
+            std::clog<<'\n';
+        }
+        return status;
+    };
+    auto status=run(false);
+    if(status==PP_GPU_ERROR)status=run(true);
+    if(status!=PP_OK)throw std::runtime_error("无法累加去自转图像");
+#else
+    std::vector<float> totals(size_t(sum.w)*sum.h);
+    const double xExtent=std::hypot(canvas.rx*canvas.cosP,canvas.ry*canvas.sinP);
+    const double yExtent=std::hypot(canvas.rx*canvas.sinP,canvas.ry*canvas.cosP);
+    const int left=int(std::clamp(std::floor(canvas.cx-xExtent),0.,double(sum.w-1)));
+    const int top=int(std::clamp(std::floor(canvas.cy-yExtent),0.,double(sum.h-1)));
+    const int right=int(std::clamp(std::ceil(canvas.cx+xExtent),0.,double(sum.w-1)));
+    const int bottom=int(std::clamp(std::ceil(canvas.cy+yExtent),0.,double(sum.h-1)));
+    const auto maxWeight=*std::max_element(weights.begin(),weights.end());
+    const int workers=std::min({8,omp_get_max_threads(),std::max(1,int(sum.p.size()/48000))});
+    size_t done=0;
+    pp::workProgress("重投影并加权合成主图",0,count);
+    for(size_t i=0;i<inputs.size();++i){
+        if(weights[i]<=0)continue;
+        const auto& input=inputs[i];
+        sms::Image frame;
+        if(i!=anchor)frame=readCalibratedImage(input);
+        const auto& image=i==anchor?reference:frame;
+        const auto shape=calibratedShape(input.calibration,body);
+        const Turn turn(direction*std::remainder(meridian-input.calibration["central_meridian_west_deg"].toDouble(),360.)*rad);
+        const double weight=weights[i]/maxWeight;
+        #pragma omp parallel for if(workers>1) num_threads(workers) schedule(static)
+        for(int y=top;y<=bottom;++y)for(int x=left;x<=right;++x){
+            Surface surface;
+            if(!canvas.inverse(x,y,surface))continue;
+            const double dx=x-canvas.cx,dy=y-canvas.cy;
+            const double u=(dx*canvas.cosP+dy*canvas.sinP)/canvas.rx;
+            const double v=(dx*canvas.sinP-dy*canvas.cosP)/canvas.ry;
+            const double level=limbDarkening+(1-limbDarkening)*std::sqrt(std::max(0.,1-u*u-v*v));
+            accumulateProjection(image,shape,turn,surface,level,limbDarkening,weight,&sum.at(x,y),totals[size_t(y)*sum.w+x]);
+        }
+        if(pp::progressSample(++done,count))pp::workProgress("重投影并加权合成主图",done,count);
+    }
+    #pragma omp parallel for if(workers>1) num_threads(workers) schedule(static)
+    for(int y=0;y<sum.h;++y)for(int x=0;x<sum.w;++x){
+        const double dx=x-canvas.cx,dy=y-canvas.cy;
+        const double u=(dx*canvas.cosP+dy*canvas.sinP)/canvas.rx;
+        const double v=(dx*canvas.sinP-dy*canvas.cosP)/canvas.ry;
+        const Point background{ref.cx+u*ref.rx*ref.cosP+v*ref.ry*ref.sinP,
+                               ref.cy+u*ref.rx*ref.sinP-v*ref.ry*ref.cosP};
+        float pixel[3]{};
+        if(inFrame(background,reference))
+            reference.samplePixel(float(background.x),float(background.y),pixel,sms::Resampling::Cubic);
+        const float total=totals[size_t(y)*sum.w+x];
+        auto* output=&sum.at(x,y);
+        if(total>0){
+            const double mix=std::clamp((1-std::hypot(u,v))*canvas.rx/4.,0.,1.);
+            for(int c=0;c<sum.c;++c)output[c]=float((1-mix)*pixel[c]+mix*output[c]/total);
+        }else std::copy_n(pixel,sum.c,output);
+    }
+#endif
+    return sum;
+}
+}
+
+QJsonObject calibrateDerotation(const QString& source,const QString& output,const Params& p){
+    const auto inputs=rotationInputs(source,p);
+    QJsonArray records;
+    for(const auto& input:inputs)records.append(input.calibration);
+    saveCalibrationJson(output,{{"format","planetprocessing-derotation-calibrations/1"},
+        {"body",inputs.front().calibration["body"]},{"mirrored",p.value("mirrored","0")=="1"},{"frames",records}});
+    return {{"file",output},{"frames",records.size()}};
+}
+
+QJsonObject derotateCombine(const QString& source,const QString& output,const Params& p){
+    const auto inputs=rotationInputs(source,p);
+    const auto weights=frameWeights(p,inputs.size());
+    const auto body=inputs.front().calibration["body"].toString();
+    const auto darkening=number(p,"limb-darkening",.9,.01,1);
+    uint64_t first=UINT64_MAX,last=0;
+    std::vector<uint64_t> ticks;
+    ticks.reserve(inputs.size());
+    for(size_t i=0;i<inputs.size();++i){
+        const auto& observation=inputs[i].time;
+        ticks.push_back(observation.ticks);
+        if(weights[i]<=0)continue;
+        first=std::min({first,observation.ticks,observationBoundary(observation,"DATE-BEG")});
+        last=std::max({last,observation.ticks,observationBoundary(observation,"DATE-END")});
+    }
+    const auto utc=p.value("reference-utc").trimmed();
+    const auto reference=derotationReference(ticks,weights,utc);
+    if(!sms::validUtcTicks(reference))throw std::runtime_error("参考 UTC 无效，请用 ISO 8601 时间（例如 2026-11-30T23:40:49Z）");
+    const auto exactTime=QString::fromStdString(sms::utcString(reference));
+    const auto ephemeris=pp::observing::disk(body,QDateTime::fromString(exactTime+'Z',Qt::ISODateWithMs));
+    const auto mirror=p.value("mirrored","0")=="1";
+    const auto distance=[&](uint64_t ticks){return ticks>reference?ticks-reference:reference-ticks;};
+    QJsonArray frames;
+    size_t anchor=0,count=0;
+    for(size_t i=0;i<inputs.size();++i){
+        auto record=inputs[i].calibration;
+        record["weight"]=weights[i];
+        frames.append(record);
+        if(weights[i]<=0)continue;
+        if(!count||distance(ticks[i])<distance(ticks[anchor]))anchor=i;
+        ++count;
+    }
+    auto canvas=calibratedShape(inputs[anchor].calibration,body);
+    const auto b=std::atan2(std::sin(ephemeris.latitude*rad),ephemeris.polarRatio*std::cos(ephemeris.latitude*rad));
+    canvas.cosB=std::cos(b);canvas.sinB=std::sin(b);
+    if(p.value("output-orientation")=="north"){canvas.cosP=1;canvas.sinP=0;}
+    auto combined=streamCalibrated(inputs,weights,body,canvas,anchor,ephemeris.west,mirror?-1.:1.,darkening,count);
+    const double protect=number(p,"satellite-radius",0,0,10000);
+    if(protect>0){
+        auto ref=calibratedShape(inputs[anchor].calibration,body);
+        auto anchorImage=readCalibratedImage(inputs[anchor]);
+        double sx=number(p,"satellite-x",0,0,anchorImage.w-1),sy=number(p,"satellite-y",0,0,anchorImage.h-1);
+        for(int y=0;y<combined.h;++y)for(int x=0;x<combined.w;++x){
+            double dx=x-canvas.cx,dy=y-canvas.cy;
+            double u=(dx*canvas.cosP+dy*canvas.sinP)/canvas.rx,v=(dx*canvas.sinP-dy*canvas.cosP)/canvas.ry;
+            Point pos{ref.cx+u*ref.rx*ref.cosP+v*ref.ry*ref.sinP,ref.cy+u*ref.rx*ref.sinP-v*ref.ry*ref.cosP};
+            double mix=std::clamp((protect-std::hypot(pos.x-sx,pos.y-sy))/std::max(1.,protect*.2),0.,1.);
+            if(mix<=0||!inFrame(pos,anchorImage))continue;
+            float pixel[3];anchorImage.samplePixel(float(pos.x),float(pos.y),pixel,sms::Resampling::Cubic);
+            for(int c=0;c<combined.c;++c)combined.at(x,y,c)=float(std::lerp(double(combined.at(x,y,c)),double(pixel[c]),mix));
+        }
+    }
+    auto identity=inputs[anchor].time;
+    identity.object=body.toStdString();
+    std::erase_if(identity.cards,[](const auto& card){return card.starts_with("OBJECT  ");});
+    auto object="OBJECT  = '"+identity.object+"'";object.resize(80,' ');
+    identity.cards.push_back(std::move(object));
+    const auto basis=utc.isEmpty()?"weighted exposure midpoint":"user-selected derotation reference UTC";
+    const auto observation=sms::spanObservation(identity,first,last,reference,basis);
+    const QFileInfo destination(output);
+    const auto reportPath=destination.dir().filePath("derotation_combine.json");
+    if(QFileInfo::exists(reportPath))throw std::runtime_error("输出目录中已存在 derotation_combine.json");
+    QTemporaryDir stage(destination.dir().filePath("fusion-XXXXXX"));
+    if(!stage.isValid())throw std::runtime_error("无法创建合成临时目录");
+    QJsonObject report{{"format","planetprocessing-derotation-combine/1"},{"source",source},{"file",output},
+        {"body",body},{"frames",frames},{"combined_frames",qint64(count)},{"limb_darkening",darkening},
+        {"reference_utc",exactTime},{"reference_utc_ticks",QString::number(reference)},
+        {"reference_time_source",basis},{"central_meridian_west_deg",ephemeris.west},
+        {"date_begin",QString::fromStdString(sms::utcString(first))},{"date_end",QString::fromStdString(sms::utcString(last))}};
+    const auto raster=stage.filePath("combined.fits"),sidecar=stage.filePath("report.json");
+    report["anchor_index"]=int(anchor+1);
+    if(protect>0)report["satellite_protection"]=QJsonObject{{"radius",protect},{"x",p.value("satellite-x").toDouble()},{"y",p.value("satellite-y").toDouble()}};
+    QStringList maps;
+    if(p.value("contribution")=="1"){
+        // Recompute only geometry (no source reads), using the same projection and z² weight as the fusion.
+        sms::Image n(combined.w,combined.h),total(n.w,n.h),dominant(n.w,n.h),peak(n.w,n.h);
+        const double maximum=*std::max_element(weights.begin(),weights.end());
+        for(size_t i=0;i<inputs.size();++i){
+            if(weights[i]<=0)continue;
+            const auto& frame=inputs[i];
+            const auto shape=calibratedShape(frame.calibration,body);
+            const Turn turn((mirror?-1.:1.)*std::remainder(ephemeris.west-frame.calibration["central_meridian_west_deg"].toDouble(),360.)*rad);
+            #pragma omp parallel for if(n.w*n.h>262144)
+            for(int y=0;y<n.h;++y)for(int x=0;x<n.w;++x){
+                Surface s;if(!canvas.inverse(x,y,s))continue;
+                double z;auto q=shape.project(turn.source(s),z);
+                if(z<=0||q.x<0||q.y<0||q.x>frame.raster.w-1||q.y>frame.raster.h-1)continue;
+                const float k=float(weights[i]/maximum*z*z);
+                n.at(x,y)+=1;total.at(x,y)+=k;
+                if(k>peak.at(x,y)){peak.at(x,y)=k;dominant.at(x,y)=float(i+1);}
+            }
+        }
+        auto saveMap=[&](QString kind,const sms::Image& map){
+            auto name=destination.completeBaseName()+"_"+kind+".fits";
+            if(QFileInfo::exists(destination.dir().filePath(name)))throw std::runtime_error("贡献图已存在，请更换结果目录");
+            sms::writeFits(stage.filePath(name).toStdWString(),map,observation);
+            report[kind]=name;maps<<name;
+        };
+        saveMap("count",n);saveMap("weight",total);saveMap("dominant",dominant);
+        report["map_scope"]="geometric projection before limb feather and satellite protection, maximum frame weight normalized to 1";
+    }
+    sms::writeFits(raster.toStdWString(),combined,observation);
+    saveCalibrationJson(sidecar,report);
+    for(auto name:maps)if(!QFile::rename(stage.filePath(name),destination.dir().filePath(name)))
+        throw std::runtime_error("无法保存贡献图，请检查结果目录");
+    if(!QFile::rename(raster,output))throw std::runtime_error("无法发布合成 FITS");
+    if(!QFile::rename(sidecar,reportPath)){
+        QFile::remove(output);
+        throw std::runtime_error("无法发布合成记录");
+    }
+    return {{"file",output},{"report",reportPath},{"frames",qint64(count)},{"reference_utc",exactTime}};
+}
+
+LimbProtection resolvePlanetLimb(const sms::Image& input,const Params& p,const sms::Observation& observation){
+    Params outline;
+    for(const auto& key:{"cx","cy","radius","ratio","pa"})
+        if(p.contains(QString("edge-")+key))outline[key]=p.value(QString("edge-")+key);
+    auto body=observationBody(QString::fromStdString(observation.object));
+    if(body.isEmpty())body=observationBody(p.value("source-file"));
+    const auto disk=geometry(input,outline,body=="Saturn");
+    return {disk.cx,disk.cy,disk.rx,disk.ry,std::atan2(disk.sinP,disk.cosP),
+        number(p,"edge-inset",1,0,256),number(p,"edge-feather",8,.1,256)};
+}
+
+void protectPlanetLimb(const sms::Image& input,sms::Image& result,const Params& p,const sms::Observation& observation){
+    const auto disk=resolvePlanetLimb(input,p,observation);
+    const auto cpa=std::cos(disk.angle),spa=std::sin(disk.angle);
+    const auto minor=std::min(disk.rx,disk.ry);
+    #pragma omp parallel for if(input.p.size()>200000)
+    for(int y=0;y<input.h;++y)for(int x=0;x<input.w;++x){
+        const double dx=x-disk.cx,dy=y-disk.cy;
+        const auto rho=std::hypot((dx*cpa+dy*spa)/disk.rx,(dx*spa-dy*cpa)/disk.ry);
+        const auto t=std::clamp(((1-rho)*minor-disk.inset)/disk.feather,0.,1.);
+        const auto blend=float(t*t*(3-2*t));
+        if(blend==1)continue;
+        for(int c=0;c<input.c;++c)result.at(x,y,c)=std::lerp(input.at(x,y,c),result.at(x,y,c),blend);
     }
 }

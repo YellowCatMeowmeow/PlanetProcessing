@@ -1,0 +1,15 @@
+[package]
+name = "pp-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pp-core.workspace = true
+pp-compute.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

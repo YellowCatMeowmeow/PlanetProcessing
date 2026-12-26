@@ -7,9 +7,12 @@
 #include <intrin.h>
 namespace sms {
 static std::string trim(std::string s){auto first=s.find_first_not_of(' '),last=s.find_last_not_of(' ');return first==s.npos?"":s.substr(first,last-first+1);}
-static std::map<std::string,std::string> readHeader(std::ifstream& file,uint64_t& cards,Observation* observation){
+static std::map<std::string,std::string> readHeader(std::ifstream& file,uint64_t& cards,Observation* observation,
+                                                   std::vector<std::string>* allCards=nullptr){
     std::map<std::string,std::string> values;std::vector<std::string> observedCards;bool ended=false;char card[80];
-    while(cards<100000&&file.read(card,80)){++cards;std::string line(card,80),key=trim(line.substr(0,8));if(key=="END"){ended=true;break;}
+    while(cards<100000&&file.read(card,80)){++cards;std::string line(card,80),key=trim(line.substr(0,8));
+        if(allCards)allCards->push_back(line);
+        if(key=="END"){ended=true;break;}
         if(line[8]=='='){
             auto value=trim(line.substr(10));
             if(!value.empty()&&value.front()!='\''){auto comment=value.find('/');if(comment!=value.npos)value.resize(comment);}
@@ -19,6 +22,13 @@ static std::map<std::string,std::string> readHeader(std::ifstream& file,uint64_t
     if(!ended||values["SIMPLE"]!="T")throw std::runtime_error("FITS primary image header is missing or invalid");
     if(observation)*observation=observationFromCards(values,std::move(observedCards));
     return values;
+}
+std::vector<std::string> readFitsHeaderCards(const fs::path& path){
+    std::ifstream file(path,std::ios::binary);
+    if(!file)throw std::runtime_error("Cannot read FITS header");
+    std::vector<std::string> result;uint64_t cards=0;
+    readHeader(file,cards,nullptr,&result);
+    return result;
 }
 Observation readObservation(const fs::path& path){
     if(!isFitsPath(path))return {};

@@ -74,7 +74,9 @@ QMdiSubWindow* Workspace::openEphemeris(const QVariantMap& preset,bool timeline)
     const auto& tool=timeline?ephemerisTableTool():ephemerisTool();
     auto* pane=new QWidget;auto* box=new QVBoxLayout(pane);auto* form=new QFormLayout;box->addLayout(form);
     auto* mode=new QComboBox;mode->setObjectName("processMode");
-    mode->addItems({"单时刻星历","星历时间表"});mode->setCurrentIndex(preset.value("timeline",timeline).toBool()?1:0);
+    mode->addItem("单时刻星历",ephemerisTool().id);
+    mode->addItem(ephemerisTableTool().name,ephemerisTableTool().id);
+    mode->setCurrentIndex(preset.value("timeline",timeline).toBool()?1:0);
     form->addRow("计算模式",mode);
     auto* body=new QComboBox;body->setObjectName("wjBody");
     const QStringList names{"木星","土星","火星","天王星","海王星","金星","水星","月球","太阳"};
@@ -87,8 +89,8 @@ QMdiSubWindow* Workspace::openEphemeris(const QVariantMap& preset,bool timeline)
     utc->setDateTime(time.isValid()?time.toUTC():QDateTime::currentDateTimeUtc());
     utc->setDisplayFormat("yyyy-MM-dd HH:mm:ss");utc->setCalendarPopup(true);form->addRow("观测时刻 UTC",utc);
     Field longitude{"longitude","地理经度（东经为正）",0.,-180,180,3},latitude{"latitude","地理纬度（北纬为正）",0.,-90,90,3};
-    auto* lon=new ParameterControl(longitude,preset.value("longitude",0),pane);
-    auto* lat=new ParameterControl(latitude,preset.value("latitude",0),pane);
+    auto* lon=new ParameterControl(longitude,preset.value("longitude",settings.value("observing/longitude",0)),pane);
+    auto* lat=new ParameterControl(latitude,preset.value("latitude",settings.value("observing/latitude",0)),pane);
     form->addRow(longitude.label,lon);form->addRow(latitude.label,lat);
     auto* count=new ParameterControl({"rows","时刻数量",12.,1,1440},preset.value("rows",12),pane);
     auto* seconds=new ParameterControl({"cadence","相邻时刻间隔（秒）",60.,1,86400},preset.value("cadence",60),pane);
@@ -110,9 +112,10 @@ QMdiSubWindow* Workspace::openEphemeris(const QVariantMap& preset,bool timeline)
     auto* stop=new QPushButton("停止");stop->setObjectName("wjStop");stop->setEnabled(false);
     row->addWidget(stop);
     auto* run=new QPushButton;run->setObjectName("wjRun");row->addWidget(run);
-    auto* w=addWorkspaceWindow(pane);w->setAttribute(Qt::WA_DeleteOnClose);w->setWindowTitle(ephemerisTool().name);
+    auto* w=addWorkspaceWindow(pane);w->setAttribute(Qt::WA_DeleteOnClose);
     auto updateMode=[=](int index){
         const bool multiple=index==1;
+        w->setWindowTitle(multiple?ephemerisTableTool().name:ephemerisTool().name);
         form->setRowVisible(count,multiple);form->setRowVisible(seconds,multiple);
         table->setVisible(multiple);csv->setVisible(multiple);stop->setVisible(multiple);
         result->setMaximumHeight(multiple?108:QWIDGETSIZE_MAX);run->setText(multiple?"预览时间表":"预览星历");

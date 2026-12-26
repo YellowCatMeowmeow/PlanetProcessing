@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "processing_queue.h"
 #include "job_progress.h"
 #include <QtWidgets>
 #include <QJsonArray>
@@ -8,8 +9,8 @@
 
 void Workspace::solarTransitReview(const QString& path){
     const QString absolute=QFileInfo(path).absoluteFilePath();
-    for(auto* window:area->subWindowList())if(window->property("solarTransitRecord")==absolute){
-        revealWindow(window);area->setActiveSubWindow(window);return;
+    for(auto* window:workspaceWindows())if(window->property("solarTransitRecord")==absolute){
+        activateDocument(window);return;
     }
     QFile file(absolute);
     if(!file.open(QIODevice::ReadOnly)||file.size()>64*1024*1024){note("无法打开凌日记录");return;}
@@ -58,11 +59,12 @@ void Workspace::solarTransitReview(const QString& path){
     auto* process=new QProcess(pane);ProgressStream::enable(*process);
     auto stream=std::make_shared<ProgressStream>();
     auto canceled=std::make_shared<bool>(false);
+    auto saving=std::make_shared<bool>(false);
     auto current=[=]{return events.at(table->currentRow()).toObject();};
     auto update=[=]{
         const bool selected=sourceAvailable&&table->currentRow()>=0;
         for(auto* button:{start,peak,end})button->setEnabled(selected);
-        const bool busy=process->state()!=QProcess::NotRunning;
+        const bool busy=*saving;
         save->setEnabled(selected&&!busy);stop->setEnabled(busy);
     };
     auto view=[=,this](const char* key){
@@ -99,23 +101,31 @@ void Workspace::solarTransitReview(const QString& path){
                                                             "SER (*.ser)",nullptr,QFileDialog::DontConfirmOverwrite);
         if(destination.isEmpty())return;
         if(QFileInfo::exists(destination)){status->setText("导出文件已存在，请选择新文件名");return;}
-        *pending=destination;*canceled=false;stream->clear();progress->start();
+        *pending=destination;*canceled=false;*saving=true;stream->clear();progress->start();
         const auto event=current();
-        process->start(QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe"),{"solar-transit-clip",source,destination,
-            "source-stamp",stamp,"first",QString::number(event["clip_first"].toInt()),"last",QString::number(event["clip_last"].toInt())});
-        status->setText("正在导出凌日片段…");update();
+        const auto cancel=[stop]{stop->click();};
+        const bool delayed=queueProcessing(*process,QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe"),{"solar-transit-clip",source,destination,
+            "source-stamp",stamp,"first",QString::number(event["clip_first"].toInt()),"last",QString::number(event["clip_last"].toInt())},
+            {"导出凌日片段",destination,cancel,cancel});
+        status->setText(delayed?"正在排队…":"正在导出凌日片段…");update();
     });
     connect(process,&QProcess::readyReadStandardError,pane,[=]{
         stream->append(process->readAllStandardError(),[=](const JobProgress& p){progress->updateProgress(p);});
     });
     connect(process,&QProcess::errorOccurred,pane,[=](QProcess::ProcessError error){
-        if(error==QProcess::FailedToStart){status->setText(process->errorString());progress->finish(false);update();}
+        if(error==QProcess::FailedToStart){*saving=false;status->setText(process->errorString());progress->finish(false);update();}
     });
-    connect(stop,&QPushButton::clicked,pane,[=]{*canceled=true;process->kill();});
+    connect(process,&QProcess::started,pane,[=]{if(*canceled)process->kill();else status->setText("正在导出凌日片段…");});
+    connect(stop,&QPushButton::clicked,pane,[=]{
+        *canceled=true;
+        if(cancelQueuedProcessing(*process)){
+            *saving=false;status->setText("已取消排队。");progress->finish(false,true);update();
+        }else process->kill();
+    });
     connect(process,&QProcess::finished,pane,[=,this](int code,QProcess::ExitStatus exit){
         stream->append(process->readAllStandardError(),[=](const JobProgress& p){progress->updateProgress(p);},true);
         const bool ok=exit==QProcess::NormalExit&&code==0&&!*canceled;
-        progress->finish(ok,*canceled);update();
+        *saving=false;progress->finish(ok,*canceled);update();
         if(ok){status->setText("已导出 "+QFileInfo(*pending).fileName());openAsset(*pending);}
         else status->setText(*canceled?QString("已停止导出"):stream->lastMessage());
     });

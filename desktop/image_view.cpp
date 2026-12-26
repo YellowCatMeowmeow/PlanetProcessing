@@ -6,9 +6,11 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 ImageView::ImageView(){
     setFocusPolicy(Qt::StrongFocus);
+    setMouseTracking(true);
     setMinimumSize(160,110);
 }
 
@@ -49,6 +51,14 @@ void ImageView::setComparison(QImage original,double fraction){
 }
 void ImageView::setInspectionRegion(QRect value){region=value;selecting=false;update();}
 void ImageView::setLandmarks(QVector<QRect> boxes,bool compact){landmarks=std::move(boxes);compactLandmarks=compact;update();}
+void ImageView::setLandmarkFocus(QRect box,bool prospective){
+    if(focusBox==box&&prospective==prospectiveBox)return;
+    focusBox=box;prospectiveBox=prospective;update();
+}
+void ImageView::cancelPointerAction(){
+    pointArmed=draggingPoint=selecting=middlePan=false;
+    region={};focusBox={};refresh();
+}
 void ImageView::clearPointInteraction(){
     pointPicked={};beginPointDrag={};movePointDrag={};pointArmed=draggingPoint=false;
 }
@@ -114,6 +124,7 @@ void ImageView::paintEvent(QPaintEvent*){
             p.setPen(QPen(QColor("#f4d399"),1));p.drawLine(QPointF(x,visible.top()),QPointF(x,visible.bottom()));
         }
     }
+    if(overlayHidden)return;
     if(!region.isEmpty()){
         const double scale=bounds.width()/sourceSize.width();
         const QRectF marker(bounds.x()+region.x()*scale,bounds.y()+region.y()*scale,region.width()*scale,region.height()*scale);
@@ -121,15 +132,43 @@ void ImageView::paintEvent(QPaintEvent*){
         p.setPen(QPen(QColor("#ffe586"),1,Qt::DashLine));p.drawRect(marker);
     }
     const auto scale=bounds.width()/sourceSize.width();
-    const double marker=compactLandmarks?std::clamp(3*scale,1.,3.):5.;
+    for(const auto& area:uncovered){
+        p.fillRect(QRectF(bounds.left()+area.x()*scale,bounds.top()+area.y()*scale,area.width()*scale,area.height()*scale),QColor(237,94,68,75));
+    }
+    auto project=[&](const QRect& box){
+        return QRectF(bounds.left()+box.x()*scale,bounds.top()+box.y()*scale,box.width()*scale,box.height()*scale);
+    };
+    if(compactLandmarks){
+        // Draw the footprint before the handles. Overlapping boxes should
+        // not obscure the edit handles on a dense two-scale AP grid.
+        for(const auto& box:landmarks){
+            if(box.width()<=1)continue;
+            const auto target=project(box);
+            if(!target.intersects(rect()))continue;
+            const bool dense=target.width()<12;
+            if(!dense){p.setPen(QPen(QColor(0,12,22,82),2));p.drawRect(target);}
+            p.setPen(QPen(QColor(87,231,216,dense?85:160),1));
+            p.drawRect(target);
+        }
+    }
+    const double marker=compactLandmarks?std::clamp(2.5*scale,1.,2.5):5.;
     for(const auto& box:landmarks){
-        const QRectF mapped(bounds.left()+box.x()*scale,bounds.top()+box.y()*scale,box.width()*scale,box.height()*scale);
+        const QRectF mapped=project(box);
         if(!mapped.adjusted(-9,-9,9,9).intersects(rect()))continue;
         const QPointF center(bounds.left()+(box.x()+box.width()/2+.5)*scale,bounds.top()+(box.y()+box.height()/2+.5)*scale);
         for(auto pen:{QPen(Qt::black,3),QPen(QColor("#77f1d6"),1)}){
-            p.setPen(pen);if(box.width()>1)p.drawRect(mapped);
+            p.setPen(pen);if(!compactLandmarks&&box.width()>1)p.drawRect(mapped);
             p.drawLine(center-QPointF(marker,0),center+QPointF(marker,0));p.drawLine(center-QPointF(0,marker),center+QPointF(0,marker));
         }
+    }
+    if(!focusBox.isEmpty()){
+        const auto target=project(focusBox);
+        const auto center=project(QRect(focusBox.topLeft()+QPoint(focusBox.width()/2,focusBox.height()/2),QSize(1,1))).center();
+        p.setPen(QPen(QColor(20,13,4,170),3));p.drawRect(target);
+        p.setPen(QPen(QColor("#ffcf64"),prospectiveBox?1:2,prospectiveBox?Qt::DashLine:Qt::SolidLine));
+        if(!prospectiveBox)p.setBrush(QColor(255,192,65,35));
+        p.drawRect(target);
+        p.setBrush(QColor("#ffcf64"));p.setPen(QPen(Qt::black,1));p.drawEllipse(center,3.,3.);
     }
 }
 
@@ -140,16 +179,32 @@ void ImageView::wheelEvent(QWheelEvent* e){
     if(!steps||image.isNull()){e->ignore();return;}
     zoomBy(std::pow(1.25,std::clamp(steps,-24.,24.)),e->position());e->accept();
 }
+bool ImageView::nearSplitDivider(QPointF position) const{
+    if(comparison.isNull()||comparison.size()!=image.size()||holdOriginal)return false;
+    const QRectF visible=imageRect().intersected(QRectF(rect()));
+    if(visible.width()<=0||!visible.contains(position))return false;
+    const double x=visible.left()+split*visible.width();
+    return std::abs(position.x()-x)<=7.;
+}
 void ImageView::mousePressEvent(QMouseEvent* e){
+    if(e->button()==Qt::MiddleButton&&!image.isNull()){
+        middlePan=true;press=e->position();setCursor(Qt::ClosedHandCursor);setFocus(Qt::MouseFocusReason);e->accept();return;
+    }
     if(e->button()==Qt::RightButton&&pointPicked&&!image.isNull()&&imageRect().contains(e->position())){
         const auto picked=pointPicked;picked(sourcePixel(e->position()),e->button());e->accept();return;
     }
     if(e->button()==Qt::LeftButton){
-        if(regionSelected && e->modifiers().testFlag(Qt::ShiftModifier) && !image.isNull() && imageRect().contains(e->position())){
+        if(nearSplitDivider(e->position())){
+            draggingSplit=true;setFocus(Qt::MouseFocusReason);setCursor(Qt::SplitHCursor);e->accept();return;
+        }
+        if(regionSelected && !image.isNull() && imageRect().contains(e->position()) &&
+           (startRegion?startRegion(e->modifiers()):e->modifiers().testFlag(Qt::ShiftModifier))){
+            setFocus(Qt::MouseFocusReason);
             regionStart=sourcePixel(e->position());region=QRect(regionStart,QSize(1,1));selecting=true;
             setCursor(Qt::CrossCursor);update();e->accept();return;
         }
         press=e->position();setFocus(Qt::MouseFocusReason);
+        if(panOnly&&panOnly()){pointArmed=false;setCursor(Qt::ClosedHandCursor);e->accept();return;}
         if(beginPointDrag&&!image.isNull()&&imageRect().contains(press)&&beginPointDrag(sourcePixel(press))){
             draggingPoint=true;setCursor(Qt::SizeAllCursor);e->accept();return;
         }
@@ -160,7 +215,30 @@ void ImageView::mousePressEvent(QMouseEvent* e){
     QWidget::mousePressEvent(e);
 }
 void ImageView::mouseMoveEvent(QMouseEvent* e){
-    if(!(e->buttons()&Qt::LeftButton))return;
+    if(middlePan&&(e->buttons()&Qt::MiddleButton)){
+        pan+=e->position()-press;press=e->position();constrainPan();update();e->accept();return;
+    }
+    if(!(e->buttons()&Qt::LeftButton)){
+        if(nearSplitDivider(e->position()))setCursor(Qt::SplitHCursor);
+        else{
+            const auto bounds=imageRect();
+            const bool canPan=bounds.width()>width()+.01 || bounds.height()>height()+.01;
+            setCursor(canPan?Qt::OpenHandCursor:Qt::ArrowCursor);
+        }
+        if(!image.isNull()&&imageRect().contains(e->position())){
+            if(pointerMoved)pointerMoved(sourcePixel(e->position()));
+        }else if(pointerLeft)pointerLeft();
+        return;
+    }
+    if(draggingSplit){
+        const QRectF visible=imageRect().intersected(QRectF(rect()));
+        if(visible.width()>0){
+            split=std::clamp((e->position().x()-visible.left())/visible.width(),0.,1.);
+            update();
+            if(splitChanged)splitChanged(split);
+        }
+        e->accept();return;
+    }
     if(draggingPoint&&movePointDrag){movePointDrag(sourcePixel(e->position()),false);e->accept();return;}
     if(selecting){region=QRect(regionStart,sourcePixel(e->position())).normalized();update();e->accept();return;}
     if(pointArmed){
@@ -170,7 +248,11 @@ void ImageView::mouseMoveEvent(QMouseEvent* e){
     pan+=e->position()-press;press=e->position();constrainPan();update();e->accept();
 }
 void ImageView::mouseReleaseEvent(QMouseEvent* e){
+    if(e->button()==Qt::MiddleButton&&middlePan){middlePan=false;refresh();e->accept();return;}
     if(e->button()==Qt::LeftButton){
+        if(draggingSplit){
+            draggingSplit=false;refresh();e->accept();return;
+        }
         if(draggingPoint&&movePointDrag){
             draggingPoint=false;movePointDrag(sourcePixel(e->position()),true);
         }else if(selecting){
@@ -190,6 +272,10 @@ void ImageView::mouseDoubleClickEvent(QMouseEvent* e){
     if(e->button()==Qt::LeftButton){fit();e->accept();}
     else QWidget::mouseDoubleClickEvent(e);
 }
+void ImageView::leaveEvent(QEvent* e){
+    if(pointerLeft)pointerLeft();
+    QWidget::leaveEvent(e);
+}
 void ImageView::keyPressEvent(QKeyEvent* e){
     if(e->modifiers().testFlag(Qt::AltModifier) || e->modifiers().testFlag(Qt::MetaModifier)){
         QWidget::keyPressEvent(e);return;
@@ -197,8 +283,23 @@ void ImageView::keyPressEvent(QKeyEvent* e){
     const QPointF center(width()/2.,height()/2.);
     switch(e->key()){
     case Qt::Key_Space:
-        if(comparison.isNull()||e->modifiers()!=Qt::NoModifier){QWidget::keyPressEvent(e);return;}
-        holdOriginal=true;update();break;
+        if(!comparison.isNull()&&e->modifiers()==Qt::NoModifier){
+            holdOriginal=true;update();break;
+        }
+        if(togglePlay&&e->modifiers()==Qt::NoModifier&&!e->isAutoRepeat()){togglePlay();break;}
+        QWidget::keyPressEvent(e);return;
+    case Qt::Key_Left:
+        if(!stepFrame){QWidget::keyPressEvent(e);return;}
+        stepFrame(e->modifiers().testFlag(Qt::ShiftModifier)?-10:-1);break;
+    case Qt::Key_Right:
+        if(!stepFrame){QWidget::keyPressEvent(e);return;}
+        stepFrame(e->modifiers().testFlag(Qt::ShiftModifier)?10:1);break;
+    case Qt::Key_Home:
+        if(!stepFrame){QWidget::keyPressEvent(e);return;}
+        stepFrame(std::numeric_limits<int>::min());break;
+    case Qt::Key_End:
+        if(!stepFrame){QWidget::keyPressEvent(e);return;}
+        stepFrame(std::numeric_limits<int>::max());break;
     case Qt::Key_Plus: case Qt::Key_Equal: zoomBy(1.25,center);break;
     case Qt::Key_Minus: zoomBy(.8,center);break;
     case Qt::Key_1: actualSize();break;

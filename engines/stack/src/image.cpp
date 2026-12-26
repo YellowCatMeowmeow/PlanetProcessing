@@ -162,7 +162,9 @@ void prefilterChroma(Image& a,float sigma){
     chroma=blur(chroma,sigma);
     for(size_t i=0;i<luminance.p.size();++i){float y=luminance.p[i],r=chroma.p[2*i],b=chroma.p[2*i+1];a.p[3*i]=y+r;a.p[3*i+2]=y+b;a.p[3*i+1]=y-(.2126f*r+.0722f*b)/.7152f;}
 }
-void alignRGB(Image& a,Resampling resampling,bool coupled,bool correctScale){
+void alignRGB(Image& a,Resampling resampling,bool coupled,bool correctScale,
+              std::array<std::optional<ChannelAlignment>,2>* measured){
+    if(measured)*measured={};
     if(a.c!=3)return;
     Image green(a.w,a.h);
     for(size_t i=0;i<green.p.size();++i)green.p[i]=a.p[i*3+1];
@@ -170,11 +172,12 @@ void alignRGB(Image& a,Resampling resampling,bool coupled,bool correctScale){
     for(int c:{0,2}){
         Image channel(a.w,a.h);
         for(size_t i=0;i<channel.p.size();++i)channel.p[i]=a.p[i*3+c];
-        if(correctScale&&channel.p==green.p)continue;
+        if(correctScale&&channel.p==green.p){if(measured)(*measured)[c/2]=ChannelAlignment{};continue;}
         const Shift shift=matcher.match(channel);
         if(!(std::hypot(shift.x,shift.y)<12))continue;
         auto alignment=correctScale?refineChannelAlignment(green,channel,shift,coupled):ChannelAlignment{shift};
         if(!(std::hypot(alignment.shift.x,alignment.shift.y)<12))alignment={shift};
+        if(measured)(*measured)[c/2]=alignment;
         channel=warpChannel(channel,alignment,resampling);
         for(size_t i=0;i<channel.p.size();++i)a.p[i*3+c]=channel.p[i];
     }

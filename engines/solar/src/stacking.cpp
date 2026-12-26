@@ -109,7 +109,7 @@ float stackSamples(std::span<const float> values,const StackOptions& o){
 StackResult stackSequence(const Sequence& sequence,const Settings& settings,const std::vector<size_t>& indices,const StackOptions& options,Progress progress,const std::atomic_bool* cancel){
     validate(options);if(indices.empty()||sequence.frames.empty()||sequence.reference>=sequence.frames.size())throw std::runtime_error("Select at least one stack frame");
     std::set<size_t> unique;for(size_t i:indices)if(i>=sequence.frames.size()||!unique.insert(i).second)throw std::runtime_error("Invalid or duplicate stack frame index");
-    checkCancel(cancel);StackResult result;result.options=options;result.referencePath=sequence.frames[sequence.reference].path;result.reference=readImage(result.referencePath);result.referenceProfile=profile(result.reference,settings.black,settings.white);
+    checkCancel(cancel);StackResult result;result.options=options;result.referencePath=sequence.frames[sequence.reference].path;result.reference=readFrame(sequence,sequence.reference);result.referenceProfile=profile(result.reference,settings.black,settings.white);
     auto& ref=result.reference;auto& p=result.referenceProfile;double span=std::max(1e-8,p.high-p.low);
     if(options.alignment==StackAlignment::Disk&&!p.disk.valid)throw std::runtime_error("No full reference solar disk detected; select no alignment or the current alignment mode");
     Sequence analyzed;const Sequence* aligned=&sequence;
@@ -123,7 +123,7 @@ StackResult stackSequence(const Sequence& sequence,const Settings& settings,cons
     for(size_t ordinal=0;ordinal<indices.size();++ordinal){
         checkCancel(cancel);size_t index=indices[ordinal];const auto& f=sequence.frames[index];std::error_code ec;
         StackSource record;record.index=index;record.path=f.path;record.bytes=fs::file_size(f.path);record.writeTicks=fs::last_write_time(f.path).time_since_epoch().count();
-        Image source;bool isReference=index==sequence.reference;if(!isReference)source=readImage(f.path);const Image& input=isReference?ref:source;
+        Image source;bool isReference=index==sequence.reference;if(!isReference)source=readFrame(sequence,index);const Image& input=isReference?ref:source;
         if(input.color()!=ref.color())throw std::runtime_error("叠加帧与参考帧须同为彩色或同为灰度，请分别叠加");
         Profile current;
         if(isReference)current=p;

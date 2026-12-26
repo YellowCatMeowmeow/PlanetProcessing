@@ -14,6 +14,15 @@ QString localPath(const QMimeData* mime){
     if(urls.size()!=1||!urls.front().isLocalFile())return {};
     return QFileInfo(urls.front().toLocalFile()).absoluteFilePath();
 }
+
+// A file input stores a reference. Acknowledging MoveAction can make Qt
+// remove the original item from a list that also supports internal sorting.
+bool acceptReference(QDropEvent* event,const QString& path){
+    const auto actions=event->possibleActions();
+    if(path.isEmpty()||!(actions&(Qt::CopyAction|Qt::LinkAction))){event->ignore();return false;}
+    event->setDropAction(actions.testFlag(Qt::CopyAction)?Qt::CopyAction:Qt::LinkAction);
+    event->accept();return true;
+}
 }
 
 AssetInput::AssetInput(const Tool& tool,std::function<QString(const QString&)> name):tool(tool),displayName(std::move(name)){
@@ -32,7 +41,7 @@ AssetInput::AssetInput(const Tool& tool,std::function<QString(const QString&)> n
     });
     connect(this,&QComboBox::activated,this,[this](int row){
         const auto value=itemData(row).toString();
-        held=!value.isEmpty();populate(held?value:active);
+        held=!value.isEmpty();document=held&&resolveDocument?resolveDocument(value):nullptr;populate(held?value:active);
     });
     connect(this,&QComboBox::currentIndexChanged,this,[this]{
         setToolTip(path());emit pathChanged(path());
@@ -55,27 +64,27 @@ void AssetInput::populate(const QString& selected){
     if(before!=path())emit pathChanged(path());
 }
 void AssetInput::setPath(const QString& path,bool hold){
-    held=hold;populate(path);
+    held=hold;document=hold&&resolveDocument?resolveDocument(path):nullptr;populate(path);
 }
 void AssetInput::updateAssets(const QStringList& open,const QString& selected){
     paths.clear();for(const auto& path:open)if(accepts(tool,path))paths<<path;
     active=accepts(tool,selected)?selected:QString();
     const auto current=path();
-    populate(held?current:active.isEmpty()&&tool.id=="analyze"&&accepts(tool,current)?current:active);
+    const auto bound=document?document->property("asset").toString():QString();
+    populate(held?(bound.isEmpty()?current:bound):active.isEmpty()&&tool.id=="analyze"&&accepts(tool,current)?current:active);
 }
 QString AssetInput::droppedPath(const QMimeData* mime) const{
     const auto path=localPath(mime);return !path.isEmpty()&&accepts(tool,path)?path:QString();
 }
 void AssetInput::dragEnterEvent(QDragEnterEvent* event){
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void AssetInput::dragMoveEvent(QDragMoveEvent* event){
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void AssetInput::dropEvent(QDropEvent* event){
     const auto path=droppedPath(event->mimeData());
-    if(path.isEmpty()){event->ignore();return;}
-    setPath(path,true);event->acceptProposedAction();
+    if(acceptReference(event,path))setPath(path,true);
 }
 
 FileParameter::FileParameter(const Field& spec,std::function<QString(const QString&)> name):field(spec),displayName(std::move(name)){
@@ -102,15 +111,14 @@ QString FileParameter::droppedPath(const QMimeData* mime) const{
 }
 void FileParameter::dragEnterEvent(QDragEnterEvent* event){
     if(!event->mimeData()->hasUrls()){QLineEdit::dragEnterEvent(event);return;}
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void FileParameter::dragMoveEvent(QDragMoveEvent* event){
     if(!event->mimeData()->hasUrls()){QLineEdit::dragMoveEvent(event);return;}
-    if(droppedPath(event->mimeData()).isEmpty())event->ignore();else event->acceptProposedAction();
+    acceptReference(event,droppedPath(event->mimeData()));
 }
 void FileParameter::dropEvent(QDropEvent* event){
     if(!event->mimeData()->hasUrls()){QLineEdit::dropEvent(event);return;}
     const auto path=droppedPath(event->mimeData());
-    if(path.isEmpty()){event->ignore();return;}
-    setPath(path);event->acceptProposedAction();
+    if(acceptReference(event,path))setPath(path);
 }

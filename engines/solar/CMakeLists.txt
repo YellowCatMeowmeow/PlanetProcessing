@@ -1,7 +1,8 @@
-add_library(solar_core src/image.cpp src/processing.cpp src/sequence.cpp src/video.cpp src/enhancement.cpp
-  src/playback.cpp src/solar_tools.cpp src/solar_orientation.cpp src/stacking.cpp)
+add_library(solar_core src/image.cpp src/processing.cpp src/registration.cpp src/temporal_flat.cpp src/sequence.cpp src/video.cpp src/gif_writer.cpp src/enhancement.cpp
+  src/playback.cpp src/solar_tools.cpp src/solar_orientation.cpp src/stacking.cpp src/gradient_json.cpp)
 target_include_directories(solar_core PUBLIC src)
-target_link_libraries(solar_core PUBLIC windowscodecs ole32 shlwapi winhttp)
+target_include_directories(solar_core PRIVATE ../../shared)
+target_link_libraries(solar_core PUBLIC windowscodecs ole32 shlwapi winhttp PRIVATE stack_core Qt6::Core Qt6::Gui)
 add_executable(solar_cli src/cli.cpp)
 target_include_directories(solar_cli PRIVATE ../../shared)
 target_link_libraries(solar_cli PRIVATE solar_core psapi)

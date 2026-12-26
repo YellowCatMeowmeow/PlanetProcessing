@@ -6,6 +6,11 @@
 #include <QtWidgets>
 
 namespace {
+constexpr int commandRole=Qt::UserRole+1,documentRole=Qt::UserRole+2;
+using DocumentRef=QPointer<QMdiSubWindow>;
+bool matchesWords(const QString& text,const QStringList& words){
+    return std::all_of(words.begin(),words.end(),[&](const QString& word){return text.contains(word,Qt::CaseInsensitive);});
+}
 class LibrarySearch final : public QLineEdit {
     QList<bool> expanded;
     QTreeWidgetItem* previous=nullptr;
@@ -119,12 +124,14 @@ void Workspace::setupProgramLibrary(){
     auto* focusSearch=new QShortcut(QKeySequence("Ctrl+K"),this);
     connect(focusSearch,&QShortcut::activated,this,[this,search]{showPanel("program-library");search->setFocus();search->selectAll();});
     auto* matches=new QListWidget;matches->setObjectName("workspaceSearchMatches");matches->hide();column->addWidget(matches,1);
+    matches->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    matches->setTextElideMode(Qt::ElideMiddle);
     auto invoke=[this,search](QListWidgetItem* item){
         if(!item)return;
-        auto path=item->data(Qt::UserRole).toString();
-        QPointer<QAction> command=item->data(Qt::UserRole+1).value<QPointer<QAction>>();
+        const auto document=item->data(documentRole).value<DocumentRef>();
+        const auto command=item->data(commandRole).value<QPointer<QAction>>();
         search->clear();
-        if(!path.isEmpty())openAsset(path);
+        if(document&&!document->property("closingDocument").toBool())activateDocument(document);
         else if(command&&command->isEnabled())command->trigger();
     };
     connect(matches,&QListWidget::itemActivated,this,invoke);
@@ -162,14 +169,52 @@ void Workspace::setupProgramLibrary(){
     };
     connect(library,&QTreeWidget::currentItemChanged,search,updateHint);
     connect(matches,&QListWidget::currentRowChanged,search,updateHint);
-    connect(search,&QLineEdit::textChanged,this,[this,search,matches,updateHint](const QString& value){
+    auto listDocuments=[this,matches,search,updateHint]{
+        const auto query=search->text().simplified();
+        if(!query.startsWith('@'))return;
+        const auto words=query.mid(1).split(' ',Qt::SkipEmptyParts);
+        const auto selected=matches->currentItem()?matches->currentItem()->data(documentRole).value<DocumentRef>():DocumentRef{};
+        const QSignalBlocker block(matches);
+        matches->clear();
+        QList<QMdiSubWindow*> matchingWindows;
+        QHash<QString,int> counts,seen;
+        QHash<QString,QSet<QString>> directories;
+        for(auto* window:workspaceWindows()){
+            const auto path=window->property("asset").toString();
+            if(path.isEmpty()||window->property("closingDocument").toBool())continue;
+            if(!matchesWords(window->windowTitle()+" "+path+" "+QDir::toNativeSeparators(path),words))continue;
+            matchingWindows<<window;
+            ++counts[window->windowTitle()];
+            directories[window->windowTitle()].insert(QFileInfo(path).absolutePath());
+        }
+        int current=0;
+        for(auto* window:matchingWindows){
+            auto name=window->windowTitle();
+            const auto path=window->property("asset").toString();
+            if(counts[name]>1){
+                const auto n=++seen[name];
+                if(directories.value(name).size()>1)name+="  ("+QFileInfo(path).dir().dirName()+")";
+                name=QString::number(n)+" · "+name;
+                if(window==currentDocument())name.prepend("当前 · ");
+            }
+            auto* row=new QListWidgetItem(name,matches);
+            row->setToolTip(QDir::toNativeSeparators(path));row->setData(Qt::UserRole,path);
+            row->setData(documentRole,QVariant::fromValue(DocumentRef(window)));
+            if(selected==window)current=matches->count()-1;
+        }
+        if(matches->count())matches->setCurrentRow(current);
+        updateHint();
+    };
+    connect(this,&Workspace::assetSelectionChanged,search,listDocuments);
+    connect(search,&QLineEdit::textChanged,this,[this,search,matches,updateHint,listDocuments](const QString& value){
         const auto query=value.simplified();
         const bool commands=query.startsWith('>'),media=query.startsWith('@');
         if(!query.isEmpty())search->rememberTree(library);
         search->hits.clear();
         library->setVisible(!commands&&!media);matches->setVisible(commands||media);matches->clear();
         if(commands||media){
-            auto filter=query.mid(1).trimmed();
+            if(media){listDocuments();return;}
+            const auto filter=query.mid(1).split(' ',Qt::SkipEmptyParts);
             if(commands){
                 for(auto* menuAction:menuBar()->actions()){
                     auto* top=menuAction->menu();if(!top)continue;
@@ -178,16 +223,15 @@ void Workspace::setupProgramLibrary(){
                             if(action->isSeparator()||!action->isVisible()||action->text().isEmpty())continue;
                             auto text=caption+"  ›  "+action->text().remove('&');
                             if(action->menu()){add(action->menu(),text);continue;}
-                            if(!action->isEnabled()||!text.contains(filter,Qt::CaseInsensitive))continue;
+                            if(!action->shortcut().isEmpty())text+="  ·  "+action->shortcut().toString(QKeySequence::NativeText);
+                            if(!action->isEnabled()||!matchesWords(text,filter))continue;
                             auto* row=new QListWidgetItem(text,matches);
-                            row->setData(Qt::UserRole+1,QVariant::fromValue(QPointer<QAction>(action)));
+                            row->setToolTip(text);
+                            row->setData(commandRole,QVariant::fromValue(QPointer<QAction>(action)));
                         }
                     };
                     add(top,menuAction->text());
                 }
-            }else for(auto path:assets())if(path.contains(filter,Qt::CaseInsensitive)||assetName(path).contains(filter,Qt::CaseInsensitive)){
-                auto* row=new QListWidgetItem(assetName(path),matches);
-                row->setToolTip(path);row->setData(Qt::UserRole,path);
             }
             if(matches->count())matches->setCurrentRow(0);
             updateHint();
@@ -205,7 +249,7 @@ void Workspace::setupProgramLibrary(){
                 for(const auto& mode:family?family->ids:QStringList{id}){
                     const auto* t=findTool(mode);if(!t)continue;
                     const auto names=entryName+" "+t->name+" "+t->id+" "+t->command+" "+t->group+" "+searchAliases(t->id);
-                    if(std::all_of(words.begin(),words.end(),[&](const auto& word){return names.contains(word,Qt::CaseInsensitive);})){
+                    if(matchesWords(names,words)){
                         const bool exact=query.compare(programBaseName(t->name),Qt::CaseInsensitive)==0||
                             query.compare(t->name,Qt::CaseInsensitive)==0||query.compare(t->id,Qt::CaseInsensitive)==0;
                         const int score=exact?3:(entryMatch?2:1);

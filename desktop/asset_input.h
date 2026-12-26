@@ -15,17 +15,23 @@ public:
     QPointer<QObject> document;
     std::function<QObject*(QString)> resolveDocument;
     bool hasHeldPath() const {return held;}
+    QAction* bindingAction() const {return binding;}
     void setPath(const QString& path,bool hold=false);
     void updateAssets(const QStringList& paths,const QString& selected);
 signals:
     void pathChanged(const QString& path);
 protected:
+    void paintEvent(QPaintEvent*) override;
+    void wheelEvent(QWheelEvent*) override;
+    void changeEvent(QEvent*) override;
     void dragEnterEvent(QDragEnterEvent*) override;
     void dragMoveEvent(QDragMoveEvent*) override;
     void dropEvent(QDropEvent*) override;
 private:
     QString droppedPath(const QMimeData*) const;
     void populate(const QString& selected);
+    void updateBinding();
+    QAction* binding=nullptr;
     const Tool& tool;
     std::function<QString(const QString&)> displayName;
     QStringList paths;

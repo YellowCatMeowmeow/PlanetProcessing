@@ -34,7 +34,8 @@ public:
                     double animationFps=0,const QString& animationRange={});
     void markAnimationStale(QWidget* source);
     void requestAlignmentPoints(const QString& path,const ProcessStep& step,QWidget* source,
-                                std::function<QString(const QVector<QRect>*)> save);
+                                std::function<QString(const QVector<QRect>*)> save,
+                                std::function<void(double)> setCenterThreshold);
     bool followsAlignment(QWidget* source) const {return alignmentPreview&&follows(source);}
     bool follows(QWidget* source) const {return !isHidden() && owner==source;}
     bool rendering() const {return pending||!serviceRequestId.isEmpty()||!serviceBeforeId.isEmpty()||process.state()!=QProcess::NotRunning;}

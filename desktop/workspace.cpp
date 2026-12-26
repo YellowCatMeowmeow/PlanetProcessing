@@ -44,11 +44,14 @@ void showShortcutGuide(QWidget* parent){
     auto* guide=new QTextBrowser(&dialog);guide->setObjectName("shortcutGuideText");
     guide->setHtml(QString::fromUtf8(R"(
 <h3>工作区与处理</h3>
-<p><b>Ctrl+K</b>　搜索程序库<br>
+<p><b>Ctrl+K</b>　搜索程序，输入 @ 检索素材窗口，输入 &gt; 检索菜单命令<br>
+<b>Ctrl+E</b>　当前图像另存为<br>
 <b>Ctrl+S / Ctrl+Shift+S</b>　保存工作区 / 工作区另存为<br>
 <b>Ctrl+Z / Ctrl+Y</b>　撤销 / 重做图像处理<br>
 <b>Ctrl+拖拽桌面图标</b>　将图标拖到图像上并直接执行已保存的参数</p>
-<h3>程序容器与太阳细节列表</h3>
+<h3>容器与脚本</h3>
+<p>图像容器　↑↓ 预览，Enter 打开，Ctrl+Enter 按所选图像打开序列，Ctrl+Z 撤销最近一次移除。<br>
+程序容器与脚本处理列表　Enter 编辑，Ctrl+Enter 预览至选中项。</p>
 <p><b>Space / S</b>　开关单项效果 / 独显或恢复组合<br>
 <b>F2</b>　命名效果　<b>Ctrl+D / Delete</b>　复制到下方 / 移除<br>
 <b>Alt+↑ / Alt+↓</b>　上移 / 下移</p>
@@ -387,7 +390,7 @@ Workspace::Workspace(const QString& settingsPath) : settings(settingsPath,QSetti
         const auto path=QFileDialog::getOpenFileName(this,"打开太阳凌日记录",resultsDir,"凌日候选 (*.pptransits)");
         if(!path.isEmpty())openAsset(path);
     });
-    fileMenu->addAction("图像另存为…",this,&Workspace::exportImage);
+    fileMenu->addAction("图像另存为…",this,&Workspace::exportImage,QKeySequence(Qt::CTRL|Qt::Key_E))->setObjectName("exportCurrentImage");
     fileMenu->addSeparator();
     fileMenu->addAction("选择结果目录…",this,[this]{auto path=QFileDialog::getExistingDirectory(this,"选择结果目录",resultsDir);
         if(!path.isEmpty()){resultsDir=path;settings.setValue("results",path);note("结果目录  "+path);}});
@@ -661,6 +664,10 @@ bool Workspace::preparePreview(QWidget* source,bool debounce){
 void Workspace::bindPreviewButton(QPushButton* button,const Tool& tool,AssetInput* input,std::function<QVariantMap()> values){
     button->setCheckable(true);
     button->setToolTip("按下将此步骤加入预览，再点一次撤去此步骤。多个步骤按加入顺序执行。");
+    // A pin can change channel precedence even when the file has not changed.
+    if(input)connect(input->bindingAction(),&QAction::toggled,button,[this,button]{
+        if(button->isChecked()&&!button->property("jointHidden").toBool())refreshJointPreview();
+    },Qt::QueuedConnection);
     connect(button,&QPushButton::toggled,this,[this,button,&tool,input,values](bool on){
         if(on){button->setProperty("jointHidden",false);previewSteps.push_back({button,input,&tool,values()});refreshJointPreview(true,int(previewSteps.size())-1);}
         else{previewSteps.removeIf([button](const PreviewStep& step){return step.toggle==button;});refreshJointPreview();}
@@ -710,13 +717,14 @@ void Workspace::refreshJointPreview(bool open,int row){
     auto visible=std::find_if(previewSteps.cbegin(),previewSteps.cend(),[](const auto& s){return !s.toggle->property("jointHidden").toBool();});
     const auto& first=visible==previewSteps.cend()?previewSteps.first():*visible;
     const auto active = selectedAsset();
-    auto path = first.input && (!fast || previewSteps.size() == 1 || active.isEmpty()) ? first.input->path() : active;
+    auto path = first.input && (first.input->hasHeldPath() || !fast || previewSteps.size() == 1 || active.isEmpty()) ? first.input->path() : active;
+    bool redSource=false;
     if (fast) {
         // In a direct image pipeline, RGB assembly receives R from the primary
         // input. Use the explicit R selection even when the assembly is a later step.
         for (const auto& step : previewSteps) {
             if (!step.toggle->property("jointHidden").toBool() && step.tool->id == "rgb-combine" && step.input && step.input->hasHeldPath() && !step.input->path().isEmpty()) {
-                path = step.input->path();
+                path = step.input->path();redSource=true;
                 break;
             }
         }
@@ -735,7 +743,11 @@ void Workspace::refreshJointPreview(bool open,int row){
         }
         showPreview(path,findTool("process-container"),{{"steps",effects}},this,!open);
     }
-    if(preview)preview->setJointSteps(names,row);
+    if(preview){
+        preview->setJointSteps(names,row);
+        if(names.size()>1&&(redSource||(first.input&&first.input->hasHeldPath())))
+            preview->setWindowTitle((redSource?"联合预览 · R 红通道 · ":"联合预览 · 已固定 · ")+assetName(path));
+    }
 }
 QSize Workspace::shortcutSize() const{
     const auto& a=appearance->current();

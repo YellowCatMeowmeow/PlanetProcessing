@@ -18,7 +18,54 @@
 #include <memory>
 
 static void require(bool ok,const QString& msg){if(!ok)throw std::runtime_error(msg.toStdString());}
+// Neutral defaults can make an ignored control indistinguishable from a correct operation.
+static QVariantMap effectProbe(const QString& id){
+    static const QMap<QString,QVariantMap> probes{
+        {"panel-swap",{{"order","BGR"}}},
+        {"panel-canvas",{{"left",4},{"bottom",3},{"fill","复制边缘"}}},
+        {"panel-perspective",{{"x1",3},{"y2",2}}},
+        {"panel-clone",{{"x1",36},{"y1",36},{"x2",10},{"y2",8},{"radius",4}}},
+        {"panel-arithmetic",{{"operation","乘"},{"value",.75}}},
+        {"panel-kernel",{{"k22",.5},{"offset",.1}}},
+        {"menu-rotate",{{"angle",90}}},
+        {"menu-translate",{{"x",2},{"y",-1}}},
+        {"menu-rgb-gain",{{"red",1.2},{"green",.85},{"blue",.7}}},
+        {"menu-saturation",{{"saturation",0}}},
+        {"astro-hsl",{{"hue",30},{"sat",12}}}
+    };
+    return probes.value(id);
+}
+static void checkEffect(const QString& id,const sms::Image& src,const sms::Image& dst){
+    for(int y=0;y<src.h;++y)for(int x=0;x<src.w;++x)for(int c=0;c<src.c;++c){
+        const float v=src.at(x,y,c);
+        double expected;
+        if(id=="panel-swap")expected=src.at(x,y,2-c);
+        else if(id=="panel-canvas")expected=src.at(std::max(0,x-4),y,c);
+        else if(id=="panel-arithmetic")expected=.75*v;
+        else if(id=="panel-kernel")expected=.5*v+.1;
+        else if(id=="menu-rotate")expected=src.at(y,src.h-1-x,c);
+        else if(id=="menu-translate"&&x>=2&&y+1<src.h)expected=src.at(x-2,y+1,c);
+        else if(id=="menu-rgb-gain")expected=v*(c==0?1.2:c==1?.85:.7);
+        else if(id=="menu-saturation")expected=.2126*src.at(x,y,0)+.7152*src.at(x,y,1)+.0722*src.at(x,y,2);
+        else if(id=="panel-clone"&&x==10&&y==8)expected=src.at(36,36,c);
+        else continue;
+        if(std::abs(dst.at(x,y,c)-expected)>1e-5)
+            throw std::runtime_error(QString("%1 wrong pixel (%2,%3,%4): expected %5 got %6")
+                .arg(id).arg(x).arg(y).arg(c).arg(expected).arg(dst.at(x,y,c)).toStdString());
+    }
+}
+static void checkFilterEdges(const QDir& root,const QString& directory);
 static void checkScriptEffects(){
+    auto stackArgs=[](const QString& id,const QVariantMap& values){
+        return argumentsFor(*findTool(id),"capture.ser","out",values);
+    };
+    require(stackArgs("analyze",{}).contains("--global-quality"),"ranking-only analysis computes unused AP scores");
+    for(const auto& id:{"stack","drizzle"}){
+        require(stackArgs(id,{{"percent",100}}).contains("--global-quality"),"whole-stack AP score pass not skipped");
+        require(!stackArgs(id,{{"percent",20}}).contains("--global-quality")&&
+                !stackArgs(id,{{"percent",100},{"extra-percentages","25"}}).contains("--global-quality"),
+                "AP-local frame selection lost for partial stack");
+    }
     auto recipe=storeSteps({{findTool("menu-gaussian"),{{"sigma",1.75},{"sequence-output","浮点 FITS 序列"}}},
                             {findTool("rl"),{{"iterations",33}}},
                             {findTool("menu-median"),{{"radius",2}}}});
@@ -181,6 +228,24 @@ int main(int argc,char** argv){
         const auto rawSer=root.filePath("original.ser"),segmentPlan=root.filePath("test.ppsegments");
         const auto red=root.filePath("red.fits"),green=root.filePath("green.fits"),blue=root.filePath("blue.fits");
         if(!legacy){
+            checkFilterEdges(root,directory);
+            auto balance=[&](QString name,float r,float g,float b,bool unchanged){
+                sms::Image source(23,19,3);
+                for(size_t i=0;i<source.p.size();i+=3){
+                    source.p[i]=r;source.p[i+1]=g;source.p[i+2]=b;
+                }
+                const auto in=root.filePath(name+".fits"),out=root.filePath(name+"-balanced.fits");
+                sms::writeFits(in.toStdWString(),source);
+                run(directory,"pp_image",{"imppg-awb",in,out});
+                const auto result=sms::readImage(out.toStdWString());
+                if(unchanged)require(result.p==source.p,name+" auto white balance changed incomplete RGB");
+                else for(auto v:result.p)require(std::abs(v-g)<g*1e-5f,name+" auto white balance changed neutral reference");
+            };
+            balance("absent-green",.25f,0,.1f,true);
+            balance("near-zero-red",1e-10f,.25f,.1f,true);
+            balance("negative-blue",.25f,.13f,-.01f,true);
+            balance("faint-rgb",2e-9f,4e-9f,1e-9f,false);
+            balance("gray-card",.25f,.1f,.4f,false);
             run(directory,"sms_cli",{"export-ser",seq.path(),"--output",rawSer});
             run(directory,"pp_image",{"segment-plan",rawSer,segmentPlan,"seconds","1.5","fps","2"});
             for(auto [name,file]:{std::pair{QString("红"),red},std::pair{QString("绿"),green},std::pair{QString("蓝"),blue}})
@@ -203,14 +268,21 @@ int main(int argc,char** argv){
             sms::SerReader reconstructed(combined.toStdWString());
             require(reconstructed.info.frames==2&&reconstructed.frame(1).p==mixed.p,"matching three channel recordings changed weighted pixels");
         }
-        for(auto& t:catalog()){
+        const bool auditAll=archive&&qEnvironmentVariableIntValue("PP_TEST_CONTINUE")==1;
+        int failures=0;
+        for(auto& t:catalog())try{
             require(engineName(t.engine)!="pp_original"&&std::none_of(t.fields.begin(),t.fields.end(),[](const Field& f){return f.key=="exe";}),"unexpected external engine or executable selector");
             if(t.id=="derotate-windows"||t.id=="derotation-calibrate"||t.id=="derotate-combine")continue; // Timed stills are covered by the planetary tests.
             if(legacy&&(t.id.startsWith("as4-")||t.id.startsWith("imppg-")||t.id.startsWith("astro-")||t.id.startsWith("registax-")||t.id.startsWith("wj-")||t.id.startsWith("pipp-")))continue;
             if(legacy && (t.id=="cfa-drizzle"||t.id=="sigma-stack"||t.id=="multi-stack"||t.id=="as3-stack"))continue;
             if(legacy&&((t.group==findTool("diskgrid")->group||t.id=="wj-macro"||t.id=="panel-polarization")||t.id=="extract-frame"||t.id=="extract-channel"||t.id=="autostf"||t.id=="ranked-export"||t.id=="rgb-shift"||t.id=="lrgb"||t.id=="wavelet-layers"||t.id=="register"||t.id=="rgb-combine"||t.id.startsWith("segment-")))continue;
-            QVariantMap p;auto input=t.input==Input::Image?rgbFile:seq.path();
+            const auto probe=legacy?QVariantMap{}:effectProbe(t.id);
+            QVariantMap p=probe;auto input=t.input==Input::Image?rgbFile:seq.path();
             if(archive&&(t.id=="limb-stabilize"||t.id=="imppg-limb"))input=solarFrames;
+            if(archive&&t.id=="planet-screen"&&qEnvironmentVariableIntValue("PP_TEST_ALLOW_CLIPPED")==1){
+                std::cout<<"TEST OPTION planet-screen max-saturated=-1"<<std::endl;
+                p["max-saturated"]=-1;
+            }
             if(archiveBody=="Saturn"&&t.command.startsWith("derotate"))p["body"]="土星近似";
             if(legacy&&(t.id.startsWith("panel-")||t.id.startsWith("drift-")||t.id=="longitude-rate"||t.id=="intensity-profile"))continue;
             if(t.id=="panel-polarization"){
@@ -342,6 +414,7 @@ int main(int argc,char** argv){
                 digest=QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char*>(result.p.data()),result.p.size()*sizeof(float)),QCryptographicHash::Sha256).toHex();
                 const int edge=t.id=="menu-bin"?36:72;
                 QSize expected(edge,edge);
+                if(t.id=="panel-canvas"&&!legacy)expected={76,75};
                 if(t.id=="diskmap")expected={720,360};
                 if(t.id=="crop")expected={11,13};
                 if(t.id=="panel-spectrum")expected={128,128};
@@ -349,6 +422,11 @@ int main(int argc,char** argv){
                 if(t.id=="drift-chart"||t.id=="drift-track")expected={800,460};
                 require(result.w==expected.width()&&result.h==expected.height(),t.id+" output shape");
                 require(std::all_of(result.p.begin(),result.p.end(),[](float v){return std::isfinite(v);}),t.id+" non-finite pixels");
+                if(!probe.isEmpty())checkEffect(t.id,sms::readImage(input.toStdWString()),result);
+                if(const auto dir=qEnvironmentVariable("PP_EFFECT_SAMPLES");!dir.isEmpty()){
+                    require(QFileInfo(dir).isDir(),"missing sample directory");
+                    sms::writeFits(QDir(dir).filePath(t.id+".fits").toStdWString(),result);
+                }
                 if(t.id=="hotpixels")require(result.c==1&&result.at(20,24)==1&&std::count(result.p.begin(),result.p.end(),1.f)==1,"hot pixel mask");
                 else if(t.id=="menu-threshold")require(result.c==1,"threshold mask must be mono");
                 else if(t.id=="panel-spectrum"||t.id=="panel-psf"||t.id=="panel-polarization")require(result.c==1,"expected a monochrome product");
@@ -428,8 +506,21 @@ int main(int argc,char** argv){
                 if(!legacy&&acceptsStillAndSequence(t)){
                     const auto list=QDir(folder).filePath("input.smslist");
                     QFile sequence(list);require(sequence.open(QIODevice::WriteOnly),"create framewise fixture");
-                    const auto line=input.toUtf8()+'\n';
-                    require(sequence.write(line+line)==line.size()*2,"save framewise fixture");sequence.close();
+                    // A repeated still cannot detect a cached first frame, frame swaps, or dropped frames.
+                    // Preserve a real limb for measurements. For single-frame calibration
+                    // fixtures vary the exposure and retain the correct channel count.
+                    auto second=seq.filePath("1.tif"); // Its parent also identifies the observed planet.
+                    if(input!=rgbFile){
+                        auto next=sms::readImage(input.toStdWString());
+                        for(auto& v:next.p)v=.7f*v+.015f;
+                        second=QDir(folder).filePath("second.fits");
+                        sms::writeFits(second.toStdWString(),next);
+                    }
+                    const auto nextOut=QDir(folder).filePath("next-out.fits");
+                    run(directory,engineName(t.engine),argumentsFor(t,second,nextOut,p));
+                    const auto nextResult=sms::readImage(nextOut.toStdWString());
+                    const auto lines=input.toUtf8()+'\n'+second.toUtf8()+'\n';
+                    require(sequence.write(lines)==lines.size(),"save framewise fixture");sequence.close();
                     require(accepts(t,list),t.id+" did not accept sequence");
                     auto frameParams=p;frameParams["sequence-output"]="浮点 FITS 序列";
                     require(QDir(folder).mkdir("video"),"create framewise outputs");
@@ -437,11 +528,16 @@ int main(int argc,char** argv){
                     run(directory,engineName(t.engine),argumentsFor(t,list,video,frameParams));
                     sms::SerReader frames(video.toStdWString());
                     require(frames.info.frames==2,t.id+" changed frame count");
-                    const auto last=frames.frame(1);
-                    require(last.w==result.w&&last.h==result.h&&last.c==result.c,t.id+" changed output geometry");
-                    for(size_t i=0;i<last.p.size();++i){
-                        if(std::abs(last.p[i]-result.p[i])>1e-5f)
-                            throw std::runtime_error((t.id+" still and framewise pixels differ").toStdString());
+                    for(int k=0;k<2;++k){
+                        const auto actual=frames.frame(k);
+                        const auto& reference=k?nextResult:result;
+                        require(actual.w==reference.w&&actual.h==reference.h&&actual.c==reference.c,t.id+" changed output geometry");
+                        for(size_t i=0;i<actual.p.size();++i){
+                            const auto error=std::abs(actual.p[i]-reference.p[i]);
+                            if(!std::isfinite(error)||error>1e-5f)
+                                throw std::runtime_error(QString("%1 still and framewise pixels differ at frame %2, index %3")
+                                    .arg(t.id).arg(k+1).arg(i).toStdString());
+                        }
                     }
                 }
             }else if(t.id=="disk-atlas"){
@@ -517,7 +613,42 @@ int main(int argc,char** argv){
                 }
             }
             std::cout<<"PASS "<<t.id.toStdString()<<" "<<ms<<" ms "<<digest.constData()<<"\n";
+        }catch(const std::exception& e){
+            if(!auditAll)throw;
+            std::cerr<<"FAIL "<<t.id.toStdString()<<" "<<e.what()<<std::endl;
+            ++failures;
         }
-        return 0;
+        return failures?1:0;
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
+}
+
+static void checkFilterEdges(const QDir& root,const QString& directory){
+    auto apply=[&](const sms::Image& input,QString id,QString tag,QStringList args){
+        auto src=root.filePath(tag+".fits"),dst=root.filePath(tag+"-filtered.fits");
+        sms::writeFits(src.toStdWString(),input);
+        run(directory,"pp_image",QStringList{id,src,dst}+args);
+        return sms::readImage(dst.toStdWString());
+    };
+    sms::Image colors(101,103,3,.25f);
+    colors.at(0,0,0)=1;colors.at(0,0,1)=colors.at(0,0,2)=0;
+    colors.at(1,0,0)=1e-7f;colors.at(1,0,1)=colors.at(1,0,2)=0;
+    colors.at(2,0,0)=1;colors.at(2,0,1)=.75f;colors.at(2,0,2)=0;
+    const auto shifted=apply(colors,"astro-hsl","hsl-test",{"hue","120","sat","25"});
+    require(shifted.at(0,0,1)==1&&shifted.at(0,0,0)==0&&shifted.at(0,0,2)==0,"hue sector mapping");
+    require(std::abs(shifted.at(1,0,1)-1e-7f)<1e-11,"HSL lost faint floating point color");
+    require(shifted.at(2,0,0)==0&&shifted.at(2,0,1)==1&&shifted.at(2,0,2)==.75f,"HSL sector interpolation");
+    for(size_t i=9;i<colors.p.size();++i)require(shifted.p[i]==colors.p[i],"hue or saturation changed a neutral pixel");
+    sms::Image edge(101,103,1,.25f),grid(101,103);
+    for(int y=0;y<edge.h;++y)for(int x=0;x<edge.w;++x){
+        if(x<3)edge.at(x,y)=1;
+        grid.at(x,y)=float(.3+.05*std::cos(sms::pi*x/4.));
+    }
+    const auto deblur=apply(edge,"astro-motion","motion-edge",{});
+    const auto filtered=apply(edge,"panel-notch","notch-edge",{"boundary","reflect"});
+    for(int y=0;y<edge.h;++y)for(int x=edge.w-4;x<edge.w;++x){
+        require(std::abs(deblur.at(x,y)-.25f)<.001,"motion correction wrapped the opposite edge");
+        require(std::abs(filtered.at(x,y)-.25f)<.001,"notch wrapped the opposite edge");
+    }
+    const auto clean=apply(grid,"panel-notch","notch-grid",{"boundary","reflect"});
+    for(float v:clean.p)require(std::abs(v-.3f)<1e-5,"reflected notch did not reject a periodic grid");
 }

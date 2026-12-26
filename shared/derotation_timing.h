@@ -21,7 +21,7 @@ inline sms::Observation derotationObservation(const QString& path,sms::Observati
         const auto first=sms::parseUtc(sms::utf8(metadata.start)),last=sms::parseUtc(sms::utf8(metadata.end));
         if(sms::validUtcTicks(first)&&sms::validUtcTicks(last)&&last>=first){
             if(observation.object.empty())observation.object=sms::utf8(metadata.target);
-            return sms::referenceObservation(observation,first+(last-first)/2,"capture midpoint");
+            return sms::spanObservation(observation,first,last,first+(last-first)/2,"capture midpoint");
         }
     }
     return observation;

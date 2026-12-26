@@ -52,6 +52,39 @@ BeltScore beltScore(const sms::Image& mono,Geometry g,double angle){
     return {power,energy>0?power*chords*length/energy:0,level/(samples*chords),belts};
 }
 
+// Estimate the orientation of the interior texture on a fixed disk grid.
+// Weight the centre to suppress the planetary limb. Only refine a direction
+// already supported by both cloud belts, never infer north from noise alone.
+double refineBeltDirection(const sms::Image& mono,Geometry disk,double coarse){
+    if(disk.r<32)return coarse;
+    constexpr int half=56,step=1,side=2*half+1;
+    constexpr double resolution=56,limit=.62*resolution;
+    sms::Image grid(side,side,1);
+    for(int y=0;y<side;++y)for(int x=0;x<side;++x)
+        grid.at(x,y)=mono.sample(float(disk.x+(x-half)*disk.r/resolution),
+                                  float(disk.y+(y-half)*disk.r/resolution));
+    // Suppress both high-frequency sensor noise and broad illumination
+    // gradients before accumulating the band orientation tensor.
+    auto image=sms::blur(grid,1.6f);
+    const auto background=sms::blur(grid,6.5f);
+    for(size_t i=0;i<image.p.size();++i)image.p[i]-=background.p[i];
+    double xx=0,xy=0,yy=0;
+    for(int y=step;y<side-step;++y)for(int x=step;x<side-step;++x){
+        const double weight=1-((x-half)*(x-half)+(y-half)*(y-half))/(limit*limit);
+        if(weight<=0)continue;
+        const double gx=image.at(x+step,y)-image.at(x-step,y);
+        const double gy=image.at(x,y+step)-image.at(x,y-step);
+        const double w=std::sqrt(weight);
+        xx+=w*gx*gx;xy+=w*gx*gy;yy+=w*gy*gy;
+    }
+    if(xx+yy<1.e-12||std::hypot(xx-yy,2*xy)<.68*(xx+yy))return coarse;
+    const double axis=.5*std::atan2(2*xy,xx-yy)-sms::pi/2;
+    const double delta=std::remainder(axis-coarse,sms::pi);
+    // Keep the chord fit in the estimate. Directional ripples can bias the
+    // texture tensor even when the two dark bands remain well defined.
+    return std::abs(delta)<=7*rad?coarse+.75*delta:coarse;
+}
+
 std::optional<double> jupiterBeltAxis(const sms::Image& mono,Geometry disk,double north){
     if(disk.r<12||std::min({disk.x,disk.y,mono.w-1-disk.x,mono.h-1-disk.y})<.82*disk.r)return {};
     BeltScore best;double angle=0;
@@ -64,7 +97,7 @@ std::optional<double> jupiterBeltAxis(const sms::Image& mono,Geometry disk,doubl
     for(int i=-5;i<=5;++i)test(coarse+i*.5);
     if(!best.bothBelts||best.coherence<.55||std::sqrt(best.power)<.009*best.level||
        best.power<=2*beltScore(mono,disk,(angle+90)*rad).power)return {};
-    return north+std::remainder(angle*rad-north,sms::pi);
+    return north+std::remainder(refineBeltDirection(mono,disk,angle*rad)-north,sms::pi);
 }
 
 struct RingSeed {Geometry center;double angle;};
@@ -123,11 +156,13 @@ std::optional<RingSeed> saturnSeed(const sms::Image& mono,double ratio,double no
 }
 
 enum class Limb { General, RingedSaturn, Jupiter };
-Geometry refine(const sms::Image& source,Geometry seed,double ratio,double pa,Limb limb,bool fixedRadius=false){
+Geometry refine(const sms::Image& source,Geometry seed,double ratio,double pa,Limb limb,bool fixedRadius=false,
+                double* limbResidual=nullptr){
     const auto scale=std::min(1.,900./std::max(source.w,source.h));
     auto image=scale<1?sms::resize(sms::gray(source),qRound(source.w*scale),qRound(source.h*scale)):sms::gray(source);
     if(limb==Limb::Jupiter)image=sms::blur(image,1.3f);
     Geometry fit{seed.x*scale,seed.y*scale,seed.r*scale};
+    double residualPx=-1;
     const double c=std::cos(pa),s=std::sin(pa);
     const double band=std::clamp(fit.r*.16,3.,42.);
     for(int pass=0;pass<4;++pass){
@@ -169,8 +204,19 @@ Geometry refine(const sms::Image& source,Geometry seed,double ratio,double pa,Li
         const double east=1.5*dx/total,north=1.5*dy*ratio/total;
         fit.x+=c*east+s*north;fit.y+=s*east-c*north;
         if(!fixedRadius)fit.r+=dr/total;
+        if(limbResidual){
+            // Include outlying edge samples in the diagnostic, even though
+            // they were excluded from the robust position/scale estimate.
+            for(int i=0;i<edges.size();++i){
+                const double shift=east*std::cos(edges[i].angle)+north*std::sin(edges[i].angle)/ratio;
+                radii[i]=std::abs(edges[i].radius-fit.r-shift);
+            }
+            std::nth_element(radii.begin(),mid,radii.end());
+            residualPx=*mid/scale;
+        }
     }
     if(std::hypot(fit.x-seed.x*scale,fit.y-seed.y*scale)>band||std::abs(fit.r-seed.r*scale)>band)return seed;
+    if(limbResidual)*limbResidual=residualPx;
     return {fit.x/scale,fit.y/scale,fit.r/scale};
 }
 }
@@ -226,6 +272,7 @@ sms::Image observingOverlay(const sms::Image& src,const Params& p,const sms::Obs
     }
     double a=angle*rad;
     bool ringAxis=false;
+    double limbResidual=-1;
     const bool useBelts=id=="Jupiter"&&!manual&&!shared&&p.value("fit-jupiter-axis","1")=="1";
     std::optional<double> beltAxis;
     Geometry g{number(p,"cx",-1,-1,64000),number(p,"cy",-1,-1,64000),number(p,"radius",0,0,64000)};
@@ -252,7 +299,9 @@ sms::Image observingOverlay(const sms::Image& src,const Params& p,const sms::Obs
             scalar.p.swap(mono.p);
             Geometry seed{g.x<0?found.x:g.x,g.y<0?found.y:g.y,g.r<1?found.r/std::sqrt(diskInfo.aspect):g.r};
             if(useBelts)fitBelts(mono,seed);
-            fitted=refine(mono,seed,diskInfo.aspect,a,id=="Jupiter"?Limb::Jupiter:Limb::General,shared!=nullptr);
+            const bool fullAuto=g.x<0&&g.y<0&&g.r<1;
+            fitted=refine(mono,seed,diskInfo.aspect,a,id=="Jupiter"?Limb::Jupiter:Limb::General,
+                          shared!=nullptr,fullAuto&&id=="Jupiter"?&limbResidual:nullptr);
         }
         if(g.x<0)g.x=fitted.x;
         if(g.y<0)g.y=fitted.y;
@@ -272,6 +321,7 @@ sms::Image observingOverlay(const sms::Image& src,const Params& p,const sms::Obs
     }
     if(id=="Jupiter")record["axis_source"]=manual?"manual":beltAxis?"cloud-belts":useBelts?"camera-fallback":"camera";
     if(shared)record["axis_source"]="shared-camera";
+    if(limbResidual>=0)record["limb_residual_px"]=limbResidual;
     if(!render)return {};
     const auto direction=[&](QPointF v){
         const double x=v.x()*g.r*(mirrored?-1:1),y=v.y()*g.r;

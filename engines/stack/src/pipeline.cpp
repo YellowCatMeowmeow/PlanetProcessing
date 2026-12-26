@@ -14,6 +14,15 @@ namespace sms {
 using Clock=std::chrono::steady_clock;
 static double elapsed(Clock::time_point t){return std::chrono::duration<double>(Clock::now()-t).count();}
 static bool reportFrame(int done,int total){return done==1||done==total||done%std::max(8,total/400)==0;}
+// Limit concurrent full-frame decodes separately. Row/AP work within a
+// single image shares its buffers and does not need a second image per worker.
+static int frameWorkers(const SerInfo& info,const Options& opt,int jobs){
+    const int available=std::min(std::max(1,jobs),omp_get_max_threads());
+    if(opt.threads>0)return available;
+    const int color=opt.colorOverride<0?info.color:opt.colorOverride;
+    const uint64_t working=uint64_t(info.w)*info.h*(color==0?1:3)*sizeof(float)*8;
+    return std::clamp(int((1024ull*1024*1024)/std::max<uint64_t>(1,working)),1,available);
+}
 static uint64_t trackingTagFor(const SerInfo& info,const Options& opt,const Image& dark,const Image& flat,const Image& defects){
     // In-process cache identity, including actual calibration pixels rather
     // than filenames. Do not let a changed master or interpolation setting
@@ -38,7 +47,7 @@ Pipeline::Pipeline(const SerReader& s,Options o,Progress p,std::atomic<bool>* c)
         throw std::runtime_error("AP center brightness must be between 0 and 1");
     for(float v:{opt.apMinBrightness,opt.apMinContrast,opt.drizzle,opt.pixfrac,opt.normalizeTo,opt.sharpenAmount,opt.speckleStrength,opt.speckleCutoff,opt.speckleMaxGain,opt.fourierPower,opt.fourierStrength,opt.rotationRate,opt.fps,opt.maxRotation,opt.referencePercent,opt.referenceCenterPercent,opt.keepBestPercent,opt.blurHorizontal,opt.blurVertical,opt.sharpRawBlend,opt.planetThreshold})if(!std::isfinite(v))throw std::runtime_error("Options must be finite numbers");
     if(opt.threads>0)omp_set_num_threads(opt.threads);
-    else {int color=opt.colorOverride<0?s.info.color:opt.colorOverride;uint64_t working=uint64_t(s.info.w)*s.info.h*(color==0?1:3)*4*8;omp_set_num_threads(std::max(1,std::min({16,omp_get_num_procs(),int((1024ull*1024*1024)/std::max<uint64_t>(1,working))})));}
+    else omp_set_num_threads(std::clamp(omp_get_num_procs(),1,16));
     omp_set_nested(0);
     if(opt.step<1||opt.first<0||opt.first>=int(s.info.frames)||opt.last<-1||opt.last>=int(s.info.frames)||
        (opt.last>=0&&opt.last<opt.first)||opt.maxFrames<0||opt.noiseRobust<0||opt.noiseRobust>10||
@@ -365,7 +374,8 @@ Analysis Pipeline::buildReference(int sampleLimit) const{
     a.effectiveNoise=opt.noiseRobust?opt.noiseRobust:estimateNoise(load(indices[indices.size()/2]));
     int n=int(a.frames.size());int completed=0;std::atomic<bool> failed=false;std::string failure;
     if(progress)progress("Quality analysis",0,n);
-    #pragma omp parallel for schedule(dynamic)
+    const int workers=frameWorkers(ser.info,opt,n);
+    #pragma omp parallel for schedule(dynamic) num_threads(workers)
     for(int i=0;i<n;++i){if(failed.load(std::memory_order_relaxed))continue;try{Image im=load(a.frames[i].index);if(std::max(im.w,im.h)>1200){float s=1200.f/std::max(im.w,im.h);im=resize(im,std::max(8,int(im.w*s)),std::max(8,int(im.h*s)));}a.frames[i].quality=quality(im,a.effectiveNoise,opt.qualityEstimator);
         if(opt.rejectAbrupt)a.frames[i].level=float(mean(im));
         if(opt.transparencyRecovery||opt.drizzleFluxNormalize)a.frames[i].contrast=frameContrast(im);
@@ -421,12 +431,22 @@ Analysis Pipeline::buildReference(int sampleLimit) const{
     a.referenceFramesUsed=refs;
     a.reference=Image(best.w,best.h,best.c);Image weights(best.w,best.h);
     if(progress)progress("Building reference",0,refs);
-    for(int i=0;i<refs;++i){Image im=load(referenceIndices[i]);auto rigid=bestMatcher.match(gray(im),rotationFor(referenceIndices[i],a.referenceIndex));Shift s=rigid.shift;
-        if(opt.planetCentroid&&opt.target==Options::Target::Planet&&rigid.angle==0){Shift cog=centroidShift(bestGray,gray(im),opt.planetThreshold);if(std::hypot(s.x-cog.x,s.y-cog.y)>10)s=cog;}
+    for(int i=0;i<refs;++i){
+        checkCancel();
+        const bool useBest=referenceIndices[i]==a.referenceIndex;
+        Image decoded,mono;
+        const Image& im=useBest?best:(decoded=load(referenceIndices[i]));
+        const Image& matching=useBest?bestGray:im.c==1?im:(mono=gray(im));
+        auto rigid=bestMatcher.match(matching,rotationFor(referenceIndices[i],a.referenceIndex));
+        Shift s=rigid.shift;
+        if(opt.planetCentroid&&opt.target==Options::Target::Planet&&rigid.angle==0){Shift cog=centroidShift(bestGray,matching,opt.planetThreshold);if(std::hypot(s.x-cog.x,s.y-cog.y)>10)s=cog;}
         float cs=float(std::cos(rigid.angle*pi/180)),sn=float(std::sin(rigid.angle*pi/180)),cx=(im.w-1)*.5f,cy=(im.h-1)*.5f;
+        // Preserve the original floating-point order across frames for every pixel.
+        #pragma omp parallel for schedule(static) if(im.w*im.h>200000)
         for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x){float sx=cx+cs*(x-cx)-sn*(y-cy)+s.x,sy=cy+sn*(x-cx)+cs*(y-cy)+s.y;if(sx<0||sy<0||sx>im.w-1||sy>im.h-1)continue;weights.at(x,y)+=1;float values[3];if(im.c==1)values[0]=im.sample(sx,sy,0,opt.resampling);else im.samplePixel(sx,sy,values,opt.resampling);for(int c=0;c<im.c;++c)a.reference.at(x,y,c)+=values[c];}
         if(progress)progress("Building reference",i+1,refs);
     }
+    #pragma omp parallel for schedule(static) if(best.w*best.h>200000)
     for(int y=0;y<best.h;++y)for(int x=0;x<best.w;++x)for(int c=0;c<best.c;++c)a.reference.at(x,y,c)=weights.at(x,y)>0?a.reference.at(x,y,c)/weights.at(x,y):best.at(x,y,c);
     checkCancel();
     return a;
@@ -435,16 +455,21 @@ Analysis Pipeline::analyze(){
     auto start=Clock::now();
     auto a=buildReference();
     const int n=int(a.frames.size());
-    a.aps=opt.local?makeAPs(a.reference,opt):std::vector<AP>{};
-    if(uint64_t(n)*a.aps.size()>200000000)throw std::runtime_error("Too many AP/frame scores; increase AP size or restrict frame range");
-    if(opt.localQuality)a.localScores.resize(size_t(n)*a.aps.size());
-    alignFrames(a);
+    const auto registerReference=[&]{
+        a.aps=opt.local?makeAPs(a.reference,opt):std::vector<AP>{};
+        if(opt.localQuality){
+            if(uint64_t(n)*a.aps.size()>200000000)throw std::runtime_error("Too many AP/frame scores; increase AP size or restrict frame range");
+            a.localScores.assign(size_t(n)*a.aps.size(),0);
+        }
+        alignFrames(a);
+    };
+    registerReference();
     if(opt.doubleReference){
         Options bootstrap=opt;bootstrap.doubleReference=false;bootstrap.drizzle=1;bootstrap.rawCfaDrizzle=false;bootstrap.expand=false;bootstrap.cropValid=false;bootstrap.normalizeTo=0;bootstrap.rgbAlign=false;bootstrap.forceRgb=false;bootstrap.method=Options::Method::Lucky;bootstrap.saveCoverage=false;bootstrap.sharpenFilter.clear();
         bootstrap.drizzleKernel=DrizzleKernel::Legacy;bootstrap.pixfrac=.8f;
         int requested=opt.counts.empty()?opt.percentages.empty()?std::min(n,opt.referenceFrames):std::max(1,int(std::round(n*opt.percentages.front()/100))):opt.counts.front();
         Pipeline initial(ser,bootstrap,progress,cancel);if(progress)progress("First pass reference stack",0,1);auto first=initial.stack(a,requested);a.reference=std::move(first.image);a.bootstrapFrames=first.used;a.referencePasses=2;
-        a.aps=opt.local?makeAPs(a.reference,opt):std::vector<AP>{};if(uint64_t(n)*a.aps.size()>200000000)throw std::runtime_error("Too many AP/frame scores after rebuilding reference");if(opt.localQuality)a.localScores.assign(size_t(n)*a.aps.size(),0);alignFrames(a);
+        registerReference();
     }
     checkCancel();a.seconds=elapsed(start);return a;
 }
@@ -474,7 +499,8 @@ void Pipeline::alignFrames(Analysis& a) const {
     std::sort(sourceOrder.begin(),sourceOrder.end(),[&](int x,int y){return a.frames[x].index<a.frames[y].index;});
     const int jobs=int(sourceOrder.size());
     if(progress)progress("Stabilization and local quality",0,jobs);
-    #pragma omp parallel for schedule(dynamic)
+    const int workers=frameWorkers(ser.info,opt,jobs);
+    #pragma omp parallel for schedule(dynamic) num_threads(workers)
     for(int j=0;j<jobs;++j){if(failed.load(std::memory_order_relaxed))continue;const int i=sourceOrder[j];try{Image g=gray(load(a.frames[i].index));auto rigid=globalMatcher.match(g,rotationFor(a.frames[i].index,a.referenceIndex));Shift s=rigid.shift;a.frames[i].angle=rigid.angle;
         if(opt.planetCentroid&&opt.target==Options::Target::Planet&&rigid.angle==0){Shift cog=centroidShift(refGray,g,opt.planetThreshold);if(std::hypot(s.x-cog.x,s.y-cog.y)>10)s=cog;}
         a.frames[i].shift=s;a.frames[i].valid=std::isfinite(s.x)&&std::isfinite(s.y)&&std::abs(s.x)<refGray.w*.4f&&std::abs(s.y)<refGray.h*.4f;
@@ -647,22 +673,31 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
     if(a.reference.empty()||n==0)throw std::runtime_error("Analysis required");
     result.evaluatedFrames=n;
     result.alignmentPoints=m;
-    count=std::clamp(count,1,n);std::vector<uint8_t> selected(size_t(n)*m,0),global(n,0);int good=0;
+    count=std::clamp(count,1,n);std::vector<uint8_t> global(n,0);int good=0;
     for(int i=0;i<n&&good<count;++i)if(a.frames[i].valid){global[i]=1;++good;}
     if(!good)throw std::runtime_error("No valid stabilized frames");count=good;
     std::vector<int> valid;
     for(int i=0;i<n;++i)if(a.frames[i].valid)valid.push_back(i);
-    for(int j=0;j<m;++j){
-        auto order=valid;
-        if(!a.localScores.empty()&&count<int(order.size())){
+    // With global ranks or 100% selection, the same frames contribute at
+    // every AP. Avoid a full frame x AP matrix and repeated copies of valid.
+    std::vector<uint8_t> selected;
+    std::vector<uint8_t> active=global;
+    if(!a.localScores.empty()&&count<int(valid.size())){
+        selected.resize(size_t(n)*m);
+        std::vector<int> order;
+        for(int j=0;j<m;++j){
+            order=valid;
             // Only membership matters. Global quality rank resolves equal local
             // scores exactly as the original stable full sort did.
             std::nth_element(order.begin(),order.begin()+count,order.end(),[&](int x,int y){
                 const float sx=a.localScores[size_t(x)*m+j],sy=a.localScores[size_t(y)*m+j];
                 return sx==sy?x<y:sx>sy;
             });
+            for(int k=0;k<count;++k){
+                selected[size_t(order[k])*m+j]=1;
+                active[order[k]]=1;
+            }
         }
-        for(int k=0;k<count;++k)selected[size_t(order[k])*m+j]=1;
     }
     int w=a.reference.w,h=a.reference.h,c=a.reference.c,canvasX=0,canvasY=0,canvasW=w,canvasH=h;
     if(opt.expand){float minX=0,minY=0,maxX=float(w-1),maxY=float(h-1),cx=(w-1)*.5f,cy=(h-1)*.5f;
@@ -720,10 +755,7 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
     std::error_code cacheError;auto cacheStamp=fs::last_write_time(ser.info.source,cacheError);
     bool cacheCompatible=!cacheError&&a.trackingCacheTag==trackingTag&&a.trackingCacheStamp==cacheStamp;
     std::vector<int> work;
-    for(auto i:valid){
-        const auto begin=selected.begin()+size_t(i)*m;
-        if(global[i]||std::find(begin,begin+m,uint8_t(1))!=begin+m)work.push_back(i);
-    }
+    for(auto i:valid)if(active[i])work.push_back(i);
     // Speckle/Fourier use an ordered quality-selected burst. Ordinary lucky
     // imaging can stream the very same contributors in source order instead.
     if(opt.method==Options::Method::Lucky)std::sort(work.begin(),work.end(),[&](int x,int y){return a.frames[x].index<a.frames[y].index;});
@@ -770,7 +802,7 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
         for(int job=0;job<jobs;++job){checkCancel();const int i=work[job];
             if(!clipping){
                 ++result.contributingFrames;
-                if(opt.outputFits){
+                if(opt.outputFits||opt.outputTiff){
                     const auto index=a.frames[i].index;uint64_t stamp=0;
                     if(ser.info.hasTimestamps)stamp=ser.timestamp(index);
                     else{
@@ -803,8 +835,9 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
                 else{stabilized=warpRigid(gray(im),frame.shift,frame.angle,opt.resampling);++result.trackingCacheMisses;}
             }
             std::vector<Shift> shifts(m);
+            const auto* membership=selected.empty()?nullptr:selected.data()+size_t(i)*m;
             #pragma omp parallel for schedule(dynamic)
-            for(int j=0;j<m;++j){if(selected[size_t(i)*m+j]||(fourier&&cacheFrame)){shifts[j]=matchers[j].match(*matching);if(shifts[j].confidence<.25f||std::hypot(shifts[j].x,shifts[j].y)>opt.searchRadius*1.4f)shifts[j]={0,0,0};}}
+            for(int j=0;j<m;++j){if(!membership||membership[j]||(fourier&&cacheFrame)){shifts[j]=matchers[j].match(*matching);if(shifts[j].confidence<.25f||std::hypot(shifts[j].x,shifts[j].y)>opt.searchRadius*1.4f)shifts[j]={0,0,0};}}
             result.matchSeconds+=elapsed(stage);stage=Clock::now();
             Shift g=a.frames[i].shift;
             const double frameWeight=qualityWeights.empty()?1.:qualityWeights[job];
@@ -814,7 +847,7 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
             // with displacement numerators, so changing contributors cannot create seams.
             #pragma omp parallel for
             for(int k=0;k<int(grid.size());++k){const auto& ns=grid[k];FlowNode node;
-                if(ns.total>1e-8f){for(auto p:ns.points)if(selected[size_t(i)*m+p.id]){float wt=p.weight/ns.total;node.x+=wt*shifts[p.id].x;node.y+=wt*shifts[p.id].y;node.weight+=wt;}if(global[i])node.weight+=.025f;}
+                if(ns.total>1e-8f){for(auto p:ns.points)if(!membership||membership[p.id]){float wt=p.weight/ns.total;node.x+=wt*shifts[p.id].x;node.y+=wt*shifts[p.id].y;node.weight+=wt;}if(global[i])node.weight+=.025f;}
                 else if(global[i])node.weight=1;nodes[k]=node;
             }
             if(opt.ultraSmooth&&m)smoothFlow(nodes,gw,gh);
@@ -1091,12 +1124,17 @@ std::vector<StackResult> Pipeline::run(const Analysis* existing){
         auto savedOne=[&]{++saved;if(progress)progress(writing,saved,outputs);};
         if(progress)progress(writing,0,outputs);
         fs::create_directories(folder);
+        const bool timed=r.contributingFrames>0&&r.timedFrames==r.contributingFrames;
+        auto saveTiff=[&](const std::wstring& stem,const Image& image){
+            writeTiff(folder/(stem+L".tif"),image,opt.tiffCompression,
+                      timed?r.earliestTicks:0,timed?r.latestTicks:0);
+        };
         auto saveImages=[&](const std::wstring& stem,const Image& image){
-            if(opt.outputTiff){writeTiff(folder/(stem+L".tif"),image,opt.tiffCompression);savedOne();}
+            if(opt.outputTiff){saveTiff(stem,image);savedOne();}
             if(opt.outputPng){writePng(folder/(stem+L".png"),image);savedOne();}
             if(opt.outputFits){writeFits(folder/(stem+L".fits"),image,r.observation);savedOne();}
         };
-        if(opt.outputFits&&r.timedFrames==r.contributingFrames)
+        if((opt.outputFits||opt.outputTiff)&&timed)
             r.observation=spanObservation(r.observation,r.earliestTicks,r.latestTicks);
         r.file=folder/(name+(opt.outputTiff?L".tif":opt.outputPng?L".png":L".fits"));
         saveImages(name,r.image);
@@ -1110,7 +1148,7 @@ std::vector<StackResult> Pipeline::run(const Analysis* existing){
             if(opt.sharpRawBlend>0)for(size_t i=0;i<sharp.p.size();++i)
                 sharp.p[i]=std::lerp(sharp.p[i],r.image.p[i],opt.sharpRawBlend);
             // Legacy settings saved the sharpened TIFF only.
-            if(opt.outputTiff)writeTiff(folder/(sharpened+L".tif"),sharp,opt.tiffCompression);
+            if(opt.outputTiff)saveTiff(sharpened,sharp);
             else if(opt.outputPng)writePng(folder/(sharpened+L".png"),sharp);
             else writeFits(folder/(sharpened+L".fits"),sharp,r.observation);
             savedOne();

@@ -1,6 +1,8 @@
 #include "core.h"
 #include "sequence.h"
 #include "media.h"
+#include "capture_metadata.h"
+#include <bitset>
 #include <windows.h>
 #include <cstring>
 #include <chrono>
@@ -12,6 +14,43 @@ struct SerReader::Mapping {
 };
 static uint32_t u32(const uint8_t* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 static uint64_t u64(const uint8_t* p){return u32(p)|(uint64_t(u32(p+4))<<32);}
+namespace {
+// Some PlanetCapture recordings stored left-aligned 12-bit Bayer data in
+// little-endian words but set the big-endian flag. Never infer byte order
+// from a bright background alone, or alter an unrelated SER producer.
+bool mislabeledCapture(const SerInfo& info,const uint8_t* pixels){
+    if(info.endian!=1||info.bits!=16||info.color<8||info.color>11||
+       info.w<64||info.h<64||info.frames<3)return false;
+    const auto meta=readCaptureMetadata(info.source);
+    if(meta.application!=L"PlanetCapture"||meta.captureFile!=info.source.filename().wstring()||
+       meta.width!=info.w||meta.height!=info.h||meta.frames!=info.frames)return false;
+    for(uint32_t index:{0u,info.frames/2,info.frames-1}){
+        const auto* frame=pixels+uint64_t(index)*info.frameBytes;
+        int valid=0,leAligned=0,beAligned=0;
+        std::bitset<4096> levels;
+        uint64_t leX=0,leY=0,beX=0,beY=0;
+        const auto le=[](const uint8_t* p){return p[0]+256*p[1];};
+        const auto be=[](const uint8_t* p){return p[1]+256*p[0];};
+        for(int tile=0;tile<5;++tile){
+            const int cx=tile==4?info.w/2:(tile&1?3:1)*info.w/4;
+            const int cy=tile==4?info.h/2:(tile&2?3:1)*info.h/4;
+            for(int y=0;y<32;++y)for(int x=0;x<32;++x){
+                const auto* p=frame+2*(size_t(cy+y-16)*info.w+cx+x-16);
+                const int l=le(p),b=be(p);
+                if(l&&l!=65535&&l!=65520&&b!=65520){
+                    ++valid;leAligned+=(l%16==0);beAligned+=(b%16==0);levels.set(l>>4);
+                }
+                // Two pixels apart gives the same colour on the Bayer grid.
+                if(x>=2){leX+=std::abs(l-le(p-4));beX+=std::abs(b-be(p-4));}
+                if(y>=2){leY+=std::abs(l-le(p-4*info.w));beY+=std::abs(b-be(p-4*info.w));}
+            }
+        }
+        if(valid<1024||levels.count()<64||100*leAligned<99*valid||2*beAligned>=valid||
+           beX<=6*leX||beY<=6*leY)return false;
+    }
+    return true;
+}
+}
 static std::string field(const uint8_t* p,int n){std::string s(reinterpret_cast<const char*>(p),n);auto k=s.find('\0');if(k!=s.npos)s.resize(k);return s;}
 SerReader::SerReader(const fs::path& path,std::atomic<bool>* cancel,SequenceMetadata metadata):mapping(std::make_unique<Mapping>()) {
     info.source=fs::absolute(path);
@@ -35,10 +74,19 @@ SerReader::SerReader(const fs::path& path,std::atomic<bool>* cancel,SequenceMeta
     info.frameBytes=uint64_t(info.w)*info.h*info.channels()*(info.bits<=8?1:2);
     uint64_t remaining=info.fileBytes-178;
     if(info.frameBytes>remaining/info.frames)throw std::runtime_error("SER frame data is truncated");
+    info.endianCorrected=mislabeledCapture(info,p+178);
+    // Rankings from a different decoding of the same bytes are incompatible.
+    if(info.endianCorrected)info.sourceStamp^=0x5345524c45ull;
     info.hasTimestamps=remaining-info.frameBytes*info.frames>=uint64_t(info.frames)*8;
     info.observer=field(p+42,40);info.instrument=field(p+82,40);info.telescope=field(p+122,40);info.utcTicks=u64(p+170);
 }
 SerReader::~SerReader()=default;
+std::span<const uint8_t> SerReader::rgb8Frame(uint32_t index) const {
+    if(index>=info.frames)throw std::runtime_error("SER frame index out of range");
+    if(info.bits!=8||info.color!=100)return {};
+    if(sequence)return sequence->rgb8Frame(index);
+    return {mapping->data+178+uint64_t(index)*info.frameBytes,size_t(info.frameBytes)};
+}
 Image SerReader::frame(uint32_t index,int overrideColor,bool raw,bool invertEndian,Rect region) const {
     if(index>=info.frames)throw std::runtime_error("SER frame index out of range");
     int color=overrideColor<0?info.color:overrideColor;
@@ -68,7 +116,7 @@ Image SerReader::frame(uint32_t index,int overrideColor,bool raw,bool invertEndi
     if(info.channels()==1&&(color==100||color==101))throw std::runtime_error("Cannot reinterpret single plane as RGB");
     Image a(region.w,region.h,info.channels());const uint8_t* src=mapping->data+178+uint64_t(index)*info.frameBytes;
     // SER ecosystem convention: 0 = little endian, 1 = big endian (Siril/SER Player).
-    bool big=(info.endian==1)^invertEndian;float scale=info.bits<=8?1.f/255:1.f/float((1u<<info.bits)-1);
+    bool big=info.readBigEndian(invertEndian);float scale=info.bits<=8?1.f/255:1.f/float((1u<<info.bits)-1);
     const size_t count=size_t(region.w)*a.c;
     for(int y=0;y<region.h;++y){
         const size_t first=(size_t(y+region.y)*info.w+region.x)*a.c;
@@ -133,6 +181,7 @@ Image demosaic(const Image& a,int color){
     if(a.c!=1||!isMosaicColor(color))throw std::runtime_error("Demosaic requires a supported mosaic and a single-plane image");
     Image result(a.w,a.h,3);
     auto read=[&](int x,int y){return a.p[size_t(y)*a.w+x];};
+    #pragma omp parallel for schedule(static) if(a.w*a.h>200000)
     for(int y=0;y<a.h;++y){
         const int pattern[]={bayerChannel(color,0,y),bayerChannel(color,1,y)};
         for(int x=0;x<a.w;++x)
@@ -193,7 +242,7 @@ Image SerReader::sampledFrame(uint32_t index,int width,int height) const {
         }
     };
     if(info.bits<=8)sample([&](size_t i){return uint32_t(data[i]);});
-    else if(info.endian)sample([&](size_t i){return uint32_t(data[2*i])*256+data[2*i+1];});
+    else if(info.readBigEndian())sample([&](size_t i){return uint32_t(data[2*i])*256+data[2*i+1];});
     else sample([&](size_t i){return uint32_t(data[2*i+1])*256+data[2*i];});
     if(mosaic&&color>=16)complementaryToRgb(result);
     return result;
@@ -245,6 +294,7 @@ void SerReader::exportSer(const fs::path& destination,const std::vector<uint32_t
     auto header=serHeader(exported);
     if(!sequence){
         std::copy_n(mapping->data,header.size(),header.data());
+        if(info.endianCorrected)header[22]=0; // Only the new file. Source samples remain byte-identical.
         for(int i=0;i<4;++i)header[38+i]=uint8_t(exported.frames>>(8*i));
         if(updateStartTime&&info.hasTimestamps){
             const auto start=timestamp(indices.front()),originalUtc=u64(header.data()+170),originalLocal=u64(header.data()+162);
@@ -290,7 +340,7 @@ void SerReader::exportSer(const fs::path& destination,const std::vector<uint32_t
         stamps.reserve(indices.size());
         for(auto index:indices)stamps.push_back(timestamp(index));
         write(stamps.data(),stamps.size()*sizeof(uint64_t));
-    }else if(sequence&&isFitsPath(imagePath(indices.front()))){
+    }else if(sequence){
         std::vector<uint64_t> stamps;
         stamps.reserve(indices.size());
         for(auto index:indices){

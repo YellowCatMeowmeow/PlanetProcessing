@@ -30,7 +30,7 @@ void sameSize(const sms::Image& a,const sms::Image& b){
     if(a.w!=b.w||a.h!=b.h)throw std::runtime_error("图像尺寸不一致，请先裁切到相同画幅");
 }
 }
-sms::Image registerImage(sms::Image moving,const sms::Image& reference,const Params& p,QJsonObject* record,bool correctScale){
+sms::Image registerImage(sms::Image moving,const sms::Image& reference,const Params& p,QJsonObject* record,bool correctScale,const QString& channel){
     sameSize(moving,reference);
     const auto maximum=number(p,"max-shift",32,0,1024),minimum=number(p,"min-correlation",.25,0,1);
     const auto method=interpolation(p);
@@ -43,9 +43,12 @@ sms::Image registerImage(sms::Image moving,const sms::Image& reference,const Par
     const double scale=1./alignment.scale;
     const double dx=-alignment.shift.x*scale,dy=-alignment.shift.y*scale;
     const auto length=std::hypot(dx,dy);
-    if(!(length<=maximum))throw std::runtime_error(QString("测得位移 %1 px，超过设置的上限").arg(length,0,'f',2).toStdString());
+    const auto label=channel.isEmpty()?QString():channel+" · ";
+    if(!(length<=maximum))throw std::runtime_error((label+QString("测得位移 %1 px，超过允许的最大位移 %2 px。请先核对通道和目标位置。")
+        .arg(length,0,'f',2).arg(maximum,0,'f',2)).toStdString());
     const auto correlation=overlapCorrelation(a,b,alignment);
-    if(correlation<minimum)throw std::runtime_error(QString("交叠区域相关系数 %1 低于阈值 %2").arg(correlation,0,'f',3).toStdString());
+    if(correlation<minimum)throw std::runtime_error((label+QString("交叠区域相关系数 %1 低于阈值 %2")
+        .arg(correlation,0,'f',3).arg(minimum,0,'f',3)).toStdString());
     if(record){
         *record={{"translation_x",dx},{"translation_y",dy},{"correlation",correlation},
             {"units","display pixels, right/down positive"},{"border","zero"}};
@@ -68,8 +71,8 @@ sms::Image combineRgb(sms::Image red,const Params& p,sms::Observation& observati
     const auto mode=p.value("registration","已对齐");QJsonObject r,b;
     const bool correctScale=mode=="平移与微小倍率校正";
     if(mode=="平移到绿色"||correctScale){
-        red=registerImage(std::move(red),green,p,&r,correctScale);
-        blue=registerImage(std::move(blue),green,p,&b,correctScale);
+        red=registerImage(std::move(red),green,p,&r,correctScale,"R → G");
+        blue=registerImage(std::move(blue),green,p,&b,correctScale,"B → G");
     }else if(mode!="已对齐")throw std::runtime_error("未知的通道配准方式");
     if(record)*record={{"reference","green"},{"green",p.value("green")},{"blue",p.value("blue")},{"red_alignment",r},{"blue_alignment",b},
         {"red_utc",QString::fromStdString(sms::utcString(observation.ticks))},{"green_utc",QString::fromStdString(sms::utcString(gt.ticks))},{"blue_utc",QString::fromStdString(sms::utcString(bt.ticks))}};

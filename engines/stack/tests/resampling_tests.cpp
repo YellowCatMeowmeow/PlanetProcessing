@@ -11,6 +11,16 @@ static float scene(float x,float y){return .35f+.08f*float(std::sin(2*pi*(.137*x
 static double mse(const Image& a,const Image& b){double value=0;int n=0;for(int y=12;y<a.h-12;++y)for(int x=12;x<a.w-12;++x){double d=a.at(x,y)-b.at(x,y);value+=d*d;++n;}return value/n;}
 static void saveSer(const fs::path& path,const std::vector<Image>& frames){std::vector<uint8_t> header(178);std::memcpy(header.data(),"LUCAM-RECORDER",14);auto put=[&](int offset,uint32_t n){for(int i=0;i<4;++i)header[offset+i]=uint8_t(n>>(8*i));};put(26,frames[0].w);put(30,frames[0].h);put(34,16);put(38,uint32_t(frames.size()));std::ofstream f(path,std::ios::binary);f.write(reinterpret_cast<char*>(header.data()),header.size());for(auto& frame:frames)for(float v:frame.p){uint16_t n=uint16_t(std::round(std::clamp(v,0.f,1.f)*65535));f.put(char(n));f.put(char(n>>8));}}
 int main(){try{
+    for(int side:{71,72})for(int channels:{1,3})for(auto method:{Resampling::Linear,Resampling::Cubic}){
+        Image square(side,side,channels);
+        for(size_t i=0;i<square.p.size();++i)square.p[i]=float(i+1)/32768;
+        const auto rotated=warpRigid(square,{},90,method);
+        expect(warpRigid(rotated,{},-90,method).p==square.p,"Opposite quarter turns must preserve every border pixel");
+        Image rectangle(side,side+3,channels);
+        for(size_t i=0;i<rectangle.p.size();++i)rectangle.p[i]=float(i+1)/32768;
+        const auto flipped=warpRigid(rectangle,{},180,method);
+        expect(warpRigid(flipped,{},180,method).p==rectangle.p,"Half turns must preserve rectangular images exactly");
+    }
     auto directory=fs::path("test-output")/("sampling-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));fs::create_directories(directory);
     Image truth(96,96);for(int y=0;y<96;++y)for(int x=0;x<96;++x)truth.at(x,y)=scene(float(x),float(y));
     writeTiff(directory/"truth.tif",truth);

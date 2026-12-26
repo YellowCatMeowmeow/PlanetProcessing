@@ -5,7 +5,16 @@
 namespace sms {
 static Image warpSimilarity(const Image& image,Shift shift,float angle,float scale,Resampling resampling){
     if(std::abs(angle)<1e-8f&&scale==1.f){if(shift.x==0&&shift.y==0)return image;if(resampling==Resampling::Linear)return translate(image,shift);}
-    Image out(image.w,image.h,image.c);float cs=scale*float(std::cos(angle*pi/180)),sn=scale*float(std::sin(angle*pi/180)),cx=(image.w-1)*.5f,cy=(image.h-1)*.5f;
+    Image out(image.w,image.h,image.c);
+    const float cx=(image.w-1)*.5f,cy=(image.h-1)*.5f;
+    // At exact quarter turns a tiny nonzero cosine can move an edge pixel
+    // outside the source and turn an otherwise valid row or column black.
+    const float degrees=std::remainder(angle,360.f);
+    float cs,sn;
+    if(degrees==0){cs=scale;sn=0;}
+    else if(std::abs(degrees)==90){cs=0;sn=std::copysign(scale,degrees);}
+    else if(std::abs(degrees)==180){cs=-scale;sn=0;}
+    else{cs=scale*float(std::cos(degrees*pi/180));sn=scale*float(std::sin(degrees*pi/180));}
     #pragma omp parallel for if(image.w*image.h>200000)
     for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x){float sx=cx+cs*(x-cx)-sn*(y-cy)+shift.x,sy=cy+sn*(x-cx)+cs*(y-cy)+shift.y;
         if(sx>=0&&sy>=0&&sx<=image.w-1&&sy<=image.h-1){if(image.c==1)out.at(x,y)=image.sample(sx,sy,0,resampling);else image.samplePixel(sx,sy,out.p.data()+(size_t(y)*image.w+x)*image.c,resampling);}}

@@ -1,6 +1,9 @@
 #include "core.h"
 #include <omp.h>
 #include <array>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 namespace sms {
 int nextPow2(int n){int r=1;while(r<n){if(r>32768)throw std::runtime_error("FFT dimension too large");r<<=1;}return r;}
 void fft1(Complex* a,int n,bool inverse){
@@ -11,11 +14,43 @@ void fft1(Complex* a,int n,bool inverse){
     auto& cached=plans[level];
     if(!cached){cached=std::make_unique<Plan>();cached->reversed.resize(n);cached->roots.resize(n/2);
         for(int i=0;i<n;++i){int bits=i,reversed=0;for(int j=0;j<level;++j){reversed=(reversed<<1)|(bits&1);bits>>=1;}cached->reversed[i]=reversed;}
-        for(int i=0;i<n/2;++i){double angle=-2*pi*i/n;cached->roots[i]={float(std::cos(angle)),float(std::sin(angle))};}}
+        for(int i=0;i<n/2;++i){double angle=-2*pi*i/n;cached->roots[i]={float(std::cos(angle)),float(std::sin(angle))};}
+        // Reuse the same coefficients in their butterfly order. Adjacent
+        // twiddles can then be read together instead of gathering by stride.
+        std::vector<Complex> byStage(n);
+        for(int half=1;half<n;half*=2)
+            for(int j=0;j<half;++j)byStage[half+j]=cached->roots[j*(n/(2*half))];
+        cached->roots=std::move(byStage);
+    }
     const auto& plan=*cached;
     for(int i=1;i<n;++i)if(i<plan.reversed[i])std::swap(a[i],a[plan.reversed[i]]);
-    for(int len=2;len<=n;len<<=1){int rootStep=n/len;
-        for(int i=0;i<n;i+=len)for(int j=0;j<len/2;++j){Complex root=plan.roots[j*rootStep];if(inverse)root=std::conj(root);Complex u=a[i+j],v=a[i+j+len/2]*root;a[i+j]=u+v;a[i+j+len/2]=u-v;}}
+    for(int half=1;half<n;half*=2){
+        const auto* roots=plan.roots.data()+half;
+#if defined(_M_X64) || defined(__SSE2__)
+        if(half>=2){
+            // [re0, im0, re1, im1]. Each lane retains scalar multiply/add
+            // order. Conjugation reverses the two signs on the cross terms.
+            const auto sign=inverse?_mm_setr_ps(0.f,-0.f,0.f,-0.f):_mm_setr_ps(-0.f,0.f,-0.f,0.f);
+            for(int i=0;i<n;i+=2*half)for(int j=0;j<half;j+=2){
+                auto* x=reinterpret_cast<float*>(a+i+j);
+                auto* y=x+2*half;
+                const auto w=_mm_loadu_ps(reinterpret_cast<const float*>(roots+j));
+                const auto re=_mm_shuffle_ps(w,w,_MM_SHUFFLE(2,2,0,0));
+                const auto im=_mm_shuffle_ps(w,w,_MM_SHUFFLE(3,3,1,1));
+                const auto u=_mm_loadu_ps(x),z=_mm_loadu_ps(y);
+                const auto swapped=_mm_shuffle_ps(z,z,_MM_SHUFFLE(2,3,0,1));
+                const auto v=_mm_add_ps(_mm_mul_ps(z,re),_mm_xor_ps(_mm_mul_ps(swapped,im),sign));
+                _mm_storeu_ps(x,_mm_add_ps(u,v));
+                _mm_storeu_ps(y,_mm_sub_ps(u,v));
+            }
+            continue;
+        }
+#endif
+        for(int i=0;i<n;i+=2*half)for(int j=0;j<half;++j){
+            const auto u=a[i+j],v=a[i+j+half]*(inverse?std::conj(roots[j]):roots[j]);
+            a[i+j]=u+v;a[i+j+half]=u-v;
+        }
+    }
     if(inverse)for(int i=0;i<n;++i)a[i]/=float(n);
 }
 void fft2(std::vector<Complex>& a,int w,int h,bool inverse){

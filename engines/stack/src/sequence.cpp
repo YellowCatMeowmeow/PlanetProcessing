@@ -149,6 +149,10 @@ SequenceSource::~SequenceSource()=default;
 fs::path SequenceSource::imagePath(uint32_t index) const {
     return data->paths.empty()?fs::path{}:data->paths.at(index);
 }
+std::span<const uint8_t> SequenceSource::rgb8Frame(uint32_t index) const {
+    if(!data->video)return {};
+    return data->video->reader->rgb8Frame(index);
+}
 Image SequenceSource::frame(uint32_t index) const {
     auto& d=*data;if(index>=info.frames)throw std::runtime_error("Sequence frame index out of range");
     if(d.video)return d.video->reader->frame(index);

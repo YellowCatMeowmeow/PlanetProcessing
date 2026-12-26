@@ -18,6 +18,7 @@
 #include "solar_scan.h"
 #include <QtConcurrentRun>
 #include "asset_input.h"
+#include "process_drag.h"
 #include <QtWidgets>
 #include <QTest>
 #include <iostream>
@@ -28,6 +29,119 @@ void waitStudio(std::function<bool()> fn){
 }
 void shot(QWidget& window,QString name){
     if(auto path=qEnvironmentVariable("PP_UI_ARTIFACTS");!path.isEmpty())window.grab().save(QDir(path).filePath(name+".png"));
+}
+void checkInputSearchExport(Workspace& host,const QDir& dir,QString a,QString b){
+    const auto media=qEnvironmentVariable("PP_UX_MEDIA").split(';',Qt::SkipEmptyParts);
+    if(media.size()==2){a=QDir::fromNativeSeparators(media.first());b=QDir::fromNativeSeparators(media.last());}
+    FileParameter file(Field{"green","绿色",{}},[](QString path){return QFileInfo(path).fileName();});
+    file.setPath(a);file.backspace();file.refreshName();file.undo();
+    verify(file.path()==a&&file.toolTip()==a,"undo lost the full path behind a short file label");
+    const auto quoted='"'+QDir::toNativeSeparators(b)+'"';
+    file.setText(quoted);verify(file.path()==b,"quoted Windows path not recognized");
+    file.setText(QUrl::fromLocalFile(a).toString());verify(file.path()==a,"file URL not recognized");
+
+    host.openAsset(a);auto* original=host.currentDocument();
+    auto* resize=host.openTool(*findTool("menu-resize"));
+    auto* pin=resize->findChild<QToolButton*>("pinAssetInput");
+    auto* input=resize->findChild<AssetInput*>("input");
+    verify(pin&&pin->isVisible()&&pin->isEnabled()&&!pin->isChecked()&&input->path()==a,"initial input binding");
+    pin->click();verify(pin->isChecked()&&input->hasHeldPath(),"pin action failed");
+    auto* modes=resize->findChild<QComboBox*>("processMode");
+    int next=modes->findData("panel-dimensions");verify(next>=0,"dimensions mode missing");
+    modes->setCurrentIndex(next);modes->activated(next);
+    QMdiSubWindow* dimensions=nullptr;
+    for(auto* w:host.workspaceWindows()){
+        auto* selector=w->findChild<AssetInput*>("input");
+        if(selector&&selector->property("tool")=="panel-dimensions")dimensions=w;
+    }
+    verify(dimensions,"mode switch failed");
+    input=dimensions->findChild<AssetInput*>("input");
+    verify(input->hasHeldPath()&&input->document==original,"mode switch lost pinned document");
+    bool retained=false;
+    QTimer::singleShot(30,&host,[&]{
+        auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!dialog)return;
+        auto* edit=dialog->findChild<QLineEdit*>();auto* buttons=dialog->findChild<QDialogButtonBox*>();
+        if(!edit||!buttons){dialog->reject();return;}
+        const auto missing=dir.filePath("missing.tif");
+        edit->setText(missing);buttons->button(QDialogButtonBox::Ok)->click();
+        retained=dialog->isVisible()&&edit->text()==missing;
+        edit->setText(quoted);buttons->button(QDialogButtonBox::Ok)->click();
+        if(dialog->isVisible())dialog->reject();
+    });
+    input->findChild<QAction*>("enterAssetPath")->trigger();
+    verify(retained&&input->path()==b&&input->hasHeldPath(),"path correction did not retain text and bind file");
+    dimensions->close();
+    auto* crop=host.openTool(*findTool("crop"),{{"crop-width",24},{"crop-height",20}});
+    auto* bin=host.openTool(*findTool("menu-bin"),{{"factor",2}});
+    pin=crop->findChild<QToolButton*>("pinAssetInput");pin->click();
+    auto* first=crop->findChild<QPushButton*>("previewButton");
+    auto* second=bin->findChild<QPushButton*>("previewButton");
+    first->click();second->click();
+    auto* preview=host.findChild<QMdiSubWindow*>("sharedPreview");
+    auto ready=[&]{return preview&&preview->property("loaded").toBool()&&preview->property("rasterSize").toSize()==QSize(12,10);};
+    waitStudio(ready);host.openAsset(b);auto* other=host.currentDocument();
+    waitStudio([&]{return ready()&&host.selectedAsset()==b&&bin->findChild<AssetInput*>("input")->path()==b;});
+    verify(preview->property("source")==a&&pin->isChecked(),"joint preview lost pinned input");
+    shot(*crop,"ux-pinned");
+    pin->click();waitStudio([&]{return ready()&&preview->property("source")==b;});
+    first->click();second->click();
+
+    auto* search=host.findChild<QLineEdit*>("processSearch");
+    auto* matches=host.findChild<QListWidget*>("workspaceSearchMatches");
+    auto* tree=host.findChild<QTreeWidget*>("processLibrary");
+    search->setText("derotate-rgb");auto* item=tree->currentItem();
+    verify(item&&item->data(0,Qt::UserRole)=="derotate-rgb","mode search");
+    QTest::keyClick(search,Qt::Key_Escape);
+    verify(search->text().isEmpty()&&item->data(0,Qt::UserRole)==item->data(0,Qt::UserRole+1),"clear search did not reset mode");
+    search->setText("@"+QFileInfo(a).fileName());
+    verify(matches->count()==1,"asset lookup");
+    host.openAsset(a,false,true);auto* copy=host.currentDocument();
+    waitStudio([&]{return matches->count()==2;});
+    verify(copy!=original&&matches->item(0)->text()!=matches->item(1)->text(),"duplicate documents indistinguishable");
+    shot(*host.findChild<QDockWidget*>("programLibraryDock"),"ux-search");
+    const int row=matches->item(0)->data(Qt::UserRole+2).value<QPointer<QMdiSubWindow>>()==original?0:1;
+    matches->setCurrentRow(row);QTest::keyClick(search,Qt::Key_Return);
+    verify(host.currentDocument()==original,"search opened wrong copy");
+    search->setText(">图像 另存");verify(matches->count()==1,"multi-word menu search");
+    search->setText(">Ctrl+E");verify(matches->count()>=1,"shortcut lookup");
+    search->clear();
+    auto* save=host.findChild<QAction*>("exportCurrentImage");
+    verify(save&&save->shortcut()==QKeySequence("Ctrl+E"),"save shortcut");
+    original->setProperty("assetAlias","木星_2.753ms");
+    const auto out=dir.filePath("exports");verify(dir.mkpath(out),"export directory");
+    bool suggested=false,remembered=false;
+    QTimer::singleShot(40,&host,[&]{
+        if(auto* dialog=qobject_cast<QFileDialog*>(QApplication::activeModalWidget())){
+            auto* edit=dialog->findChild<QLineEdit*>("fileNameEdit");
+            suggested=edit&&edit->text().startsWith("木星_2.753ms");
+            dialog->setDirectory(out);dialog->selectNameFilter("16 位 PNG (*.png)");
+            if(edit)edit->setText("木星_2.753ms.v2");
+            QMetaObject::invokeMethod(dialog,"accept");
+            if(dialog->isVisible())dialog->reject();
+        }
+    });
+    save->trigger();verify(suggested,"suggested export name ignored alias");
+    const auto target=QDir(out).filePath("木星_2.753ms.v2.png");
+    waitStudio([&]{return QFileInfo::exists(target);});
+    QImageReader reader(target);verify(reader.format()=="png"&&!reader.read().isNull(),"invalid exported image");
+    QTimer::singleShot(40,&host,[&]{
+        if(auto* dialog=qobject_cast<QFileDialog*>(QApplication::activeModalWidget())){
+            remembered=dialog->directory()==QDir(out)&&dialog->selectedNameFilter().contains("PNG");dialog->reject();
+        }
+    });
+    save->trigger();verify(remembered,"export did not remember last successful settings");
+    verify(QDir(out).entryList(QDir::Files|QDir::Hidden).size()==1,"export left staging files");
+    pin->click();
+    auto* handle=dynamic_cast<ProcessHandle*>(crop->findChild<QToolButton*>("processDrag"));
+    verify(handle&&handle->isEnabled(),"crop drag handle unavailable");
+    std::unique_ptr<ApplyDrop> data(handle->snapshot());
+    auto* drop=dynamic_cast<ProcessDrop*>(data.get());verify(drop&&drop->run,"invalid crop snapshot");
+    drop->run(other,drop->values,true);
+    waitStudio([&]{return crop->property("completed").toBool();});
+    verify(pin->isChecked()&&crop->findChild<AssetInput*>("input")->document==original,"one-off drag rebound pinned input");
+    QFile record(QFileInfo(host.selectedAsset()).dir().filePath("process.json"));
+    verify(record.open(QIODevice::ReadOnly)&&QJsonDocument::fromJson(record.readAll()).object()["input"].toString()==b,
+           "drag processed wrong source");
 }
 QStringList exportReview(QDialog* review,const QString& csv){
     QTimer::singleShot(40,review,[csv]{
@@ -43,6 +157,71 @@ QStringList exportReview(QDialog* review,const QString& csv){
 }
 }
 bool checkStudio(Workspace& host,const QDir& dir,QString mode){
+    if(mode=="--observed-planet-scripts"){
+        // Keep the full capture and stack archive read-only. Run the scripts against
+        // a short SER excerpt and an isolated directory of time-stamped stills.
+        const auto raw=qEnvironmentVariable("PP_PLANET_SER");
+        const auto stills=QDir::fromNativeSeparators(qEnvironmentVariable("PP_PLANET_STACKS"));
+        const auto results=QDir::fromNativeSeparators(qEnvironmentVariable("PP_UI_ARTIFACTS"));
+        verify(QFileInfo(raw).isFile()&&QFileInfo(stills).isDir()&&QFileInfo(results).isDir(),"missing real script inputs");
+        sms::SerReader reader(raw.toStdWString());
+        const auto frameCount=qEnvironmentVariable("PP_PLANET_TEST_FRAMES","24").toUInt();
+        verify(frameCount>=24&&frameCount<=reader.info.frames,"invalid excerpt length");
+        std::vector<uint32_t> frames;for(uint32_t i=0;i<frameCount;++i)frames.push_back(i);
+        const auto clip=dir.filePath("Jupiter.ser");reader.exportSer(clip.toStdWString(),frames);
+        host.resultsDir=results;host.resize(1500,960);host.show();
+        auto run=[&](const QString& id,const QString& input,const QVariantMap& values){
+            auto* panel=host.openTool(*findTool(id),values,input);
+            auto* selector=panel->findChild<AssetInput*>("input");
+            selector->setPath(input,true);
+            QTest::qWait(250);
+            verify(selector->path()==input,"script input drifted before processing");
+            shot(*panel,id);
+            panel->findChild<QPushButton*>("run")->click();
+            QElapsedTimer clock;clock.start();
+            while(!panel->property("completed").toBool()&&clock.elapsed()<(frameCount>128?900000:90000)){
+                QTest::qWait(40);
+                if(clock.elapsed()>1000&&panel->findChild<QPushButton*>("run")->isEnabled())break;
+            }
+            shot(*panel,id+"-done");
+            verify(panel->property("completed").toBool(),qPrintable(id+" did not complete"));
+            auto output=host.selectedAsset();
+            verify(QFileInfo(output).isFile()&&output!=input,"script did not select a product");
+            std::cout<<id.toStdString()<<" "<<clock.elapsed()<<" ms "<<output.toStdString()<<std::endl;
+            panel->close();return output;
+        };
+        const auto prep=run("script-preprocess",clip,{{"screen","关闭"},{"tracking","disk"},{"flip-x","启用"},{"bin-factor",2}});
+        sms::SerReader prepared(prep.toStdWString());
+        verify(prepared.info.frames==frameCount&&prepared.info.w==reader.info.w/2&&prepared.info.h==reader.info.h/2,"preprocessing dimensions or count");
+        if(reader.info.hasTimestamps)for(uint32_t i=0;i<frameCount;++i)
+            verify(prepared.timestamp(i)==reader.timestamp(i),"preprocessing changed UTC or frame order");
+        const auto post=storeSteps({{findTool("unsharp"),{{"amount",.25}}}});
+        const auto stack=run("script-as4",prep,{{"selection","全局排名选帧"},{"percent",25.},{"scale","1"},{"post-steps",post}});
+        sms::Observation processed;
+        const auto result=sms::readImage(stack.toStdWString(),&processed);
+        verify(!result.empty()&&*std::max_element(result.p.begin(),result.p.end())>.01,"blank stack");
+        if(reader.info.hasTimestamps){
+            QDirIterator selected(results,{"*_ranked-export.ser"},QDir::Files,QDirIterator::Subdirectories);
+            verify(selected.hasNext(),"missing ranked SER");
+            sms::SerReader subset(selected.next().toStdWString());
+            uint64_t begin=UINT64_MAX,end=0;
+            for(uint32_t i=0;i<subset.info.frames;++i){
+                const auto stamp=subset.timestamp(i);
+                verify(sms::validUtcTicks(stamp),"selected time lost");
+                begin=std::min(begin,stamp);end=std::max(end,stamp);
+            }
+            verify(processed.ticks==begin+(end-begin)/2,"stack TIFF lost selected UTC during sharpening");
+        }
+        const auto merged=run("script-derotation",stills,{{"target","Jupiter"}});
+        verify(sms::readObservation(merged.toStdWString()).ticks!=0,"missing fusion UTC");
+        const auto image=sms::readImage(merged.toStdWString());
+        verify(image.c==3&&std::all_of(image.p.begin(),image.p.end(),[](float v){return std::isfinite(v);}),"invalid fusion pixels");
+        return true;
+    }
+    if(mode=="--input-search-export"){
+        host.resize(1460,940);host.show();QTest::qWait(15);
+        checkInputSearchExport(host,dir,dir.filePath("A.png"),dir.filePath("B.png"));return true;
+    }
     if(mode=="--solar-raw-check"){
         using namespace SolarScan;
         QStandardPaths::setTestModeEnabled(true);
@@ -98,6 +277,8 @@ bool checkStudio(Workspace& host,const QDir& dir,QString mode){
             {"enable-curve","1"},{"enable-colorize","1"},{"enable-geometry","0"},
             {"export-width",960},{"export-fps",15},{"enable-export","1"}};
         host.resize(1460,940);host.show();
+        const bool haDefault=qEnvironmentVariableIntValue("PP_SOLAR_HA_DEFAULT")==1;
+        if(haDefault)params.clear();
         auto* panel=host.openTool(*findTool("script-solar-timelapse"),params,path);
         auto* run=panel->findChild<QPushButton*>("run");
         verify(run&&run->isEnabled(),"batch run unavailable");
@@ -149,7 +330,18 @@ bool checkStudio(Workspace& host,const QDir& dir,QString mode){
         verify(report["stamp"]==solarSequenceStamp(path),"source changed during batch");
         std::cout<<"Input "<<count<<" exported "<<frames.size()<<" in "<<elapsed.elapsed()<<" ms"<<std::endl;
         std::cout<<QJsonDocument(timings).toJson(QJsonDocument::Compact).constData()<<std::endl;
-        if(host.findChild<QAction*>("calibrateCompute")){
+        if(haDefault){
+            const auto settings=report["parameters"].toObject();
+            verify(settings["export-format"]=="mp4,gif,png"&&settings["export-fps"].toInt()==60&&
+                   settings["export-gif-width"].toInt()==640&&settings["export-gif-mb"].toInt()==20&&
+                   settings["north-mode"]=="gong"&&settings["map-adapt"]=="1","H-alpha defaults changed");
+            const auto folder=QFileInfo(file).dir();
+            verify(folder.exists("timelapse.mp4")&&folder.exists("animation.gif")&&
+                   QFileInfo(folder.filePath("animation.gif")).size()<=20000000,"H-alpha multi-format export missing or over limit");
+            QDirIterator images(folder.path(),{"*.png"},QDir::Files,QDirIterator::Subdirectories);
+            int pngs=0;while(images.hasNext()){images.next();++pngs;}
+            verify(pngs==frames.size(),"H-alpha PNG count differs from selected frames");
+        }else if(host.findChild<QAction*>("calibrateCompute")){
             const auto stats=timings.last().toObject()["sharpening"].toArray();
             verify(stats.size()==1,"missing accelerator counters");
             const auto filterReport=stats.first().toObject();

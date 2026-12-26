@@ -3,6 +3,8 @@
 #include <QListWidget>
 #include <QDragEnterEvent>
 #include <QPainter>
+#include <QStyle>
+#include <QStyleOptionViewItem>
 #include <QMimeData>
 #include <algorithm>
 #include <functional>
@@ -43,7 +45,17 @@ public:
     }
 protected:
     void mousePressEvent(QMouseEvent* event) override {
-        checkboxPress=event->pos().x()<=26;
+        checkboxPress=false;
+        const auto index=indexAt(event->pos());
+        const auto checked=index.data(Qt::CheckStateRole);
+        if(checked.isValid()){
+            QStyleOptionViewItem option;
+            initViewItemOption(&option);
+            option.rect=visualRect(index);
+            option.features|=QStyleOptionViewItem::HasCheckIndicator;
+            option.checkState=static_cast<Qt::CheckState>(checked.toInt());
+            checkboxPress=style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&option,this).contains(event->pos());
+        }
         QListWidget::mousePressEvent(event);
     }
     void mouseReleaseEvent(QMouseEvent* event) override {

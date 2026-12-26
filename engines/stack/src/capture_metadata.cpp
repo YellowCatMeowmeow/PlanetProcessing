@@ -62,6 +62,7 @@ bool readJson(const std::wstring& text,CaptureMetadata& data){
             return {};
         };
         data.target=string(L"target");data.camera=string(L"camera");data.filter=string(L"filter");
+        data.application=string(L"application");data.captureFile=string(L"captureFile");
         data.start=string(L"startedUtc");data.end=string(L"endedUtc");
         data.fps=number(L"requestedFps");data.gain=number(L"gain");
         data.scale=number(L"scientificImageScaleArcsecondsPerPixel");

@@ -30,8 +30,7 @@ std::vector<std::string> readFitsHeaderCards(const fs::path& path){
     readHeader(file,cards,nullptr,&result);
     return result;
 }
-Observation readObservation(const fs::path& path){
-    if(!isFitsPath(path))return {};
+Observation readFitsObservation(const fs::path& path){
     std::ifstream file(path,std::ios::binary);if(!file)throw std::runtime_error("Cannot read FITS time");
     Observation observation;uint64_t cards=0;readHeader(file,cards,&observation);return observation;
 }

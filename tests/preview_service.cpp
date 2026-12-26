@@ -98,6 +98,16 @@ QImage raster(const QJsonObject& result) {
 }
 
 void testBoxFilter() {
+    for(int channels:{1,3}){
+        sms::Image input(513,147,channels);
+        for(size_t i=0;i<input.p.size();++i)input.p[i]=float(i%65536)/65535.f;
+        input.p[0]=std::numeric_limits<float>::quiet_NaN();
+        input.p[1]=-.1f;input.p[2]=1.3f;input.p[3]=.5f;
+        const auto bitmap=previewPixels(input,{input.w,input.h});
+        for(int y=0;y<input.h;++y)for(int x=0;x<input.w;++x)for(int c=0;c<3;++c)
+            require(bitmap.constScanLine(y)[3*x+c]==PreviewStf{}.byte(input.at(x,y,channels==1?0:c)),
+                    "Default 1:1 playback differed from full display conversion");
+    }
     sms::Image mono(3,2);
     mono.p={0,1,0, 0,1,0};
     const auto reduced=previewPixels(mono,{2,1});

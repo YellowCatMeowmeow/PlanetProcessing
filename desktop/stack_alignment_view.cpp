@@ -133,6 +133,15 @@ StackAlignmentView::StackAlignmentView(QWidget* parent,QWidget* previewHost):QWi
     auto* header=new QHBoxLayout;layout->addLayout(header);
     count=new QLabel("AP 对齐点");count->setObjectName(host?"automaticApCount":"stackApCount");
     count->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);header->addWidget(count,1);
+    background=new QPushButton; background->setObjectName(host?"apFilterSky":"stackApFilterSky");
+    background->hide();header->addWidget(background);
+    connect(background,&QPushButton::clicked,this,[this]{
+        const auto apply=setCenterThreshold;
+        if(!apply||!reference||!property("loaded").toBool()||!dragged.isEmpty()||
+           !parameters.value("aps").toString().isEmpty())return;
+        const auto threshold=background->property("threshold").toDouble();
+        if(threshold>0)apply(threshold);
+    });
     reset=new QPushButton("恢复自动打点");reset->setObjectName(host?"resetAutomaticAp":"stackApReset");
     reset->setEnabled(false);header->addWidget(reset);
     retry=new QPushButton("重试");retry->hide();header->addWidget(retry);
@@ -215,6 +224,14 @@ StackAlignmentView::StackAlignmentView(QWidget* parent,QWidget* previewHost):QWi
                 boxes=std::move(result.boxes);uncovered=std::move(result.uncovered);
                 setMetric("apCoverage",result.coverage);
                 setMetric("loaded",true);
+                if(setCenterThreshold&&result.error.isEmpty()&&result.suggestedCount>0){
+                    background->setText(QString("滤除背景点 %1 → %2").arg(boxes.size()).arg(result.suggestedCount));
+                    background->setToolTip(QString("按参考图边缘噪声估计，将 AP 中心最低亮度改为 %1。点击后生效，可在参数栏微调以保留暗环或卫星。")
+                        .arg(result.suggestedThreshold,0,'f',3));
+                    background->setProperty("threshold",result.suggestedThreshold);
+                    background->setProperty("kept",result.suggestedCount);
+                    background->show();
+                }else background->hide();
                 showMarkers();
                 if(!result.error.isEmpty())hint->setText("无法载入 AP · "+result.error);
             }
@@ -327,7 +344,7 @@ void StackAlignmentView::releaseReference(){
     setMetric("loaded",false);
     for(const auto* key:{"apCount","apCoverage","apReference","sampledFrames","samplingDescription","rasterSize"})
         setMetric(key,{});
-    hint->clear();sampling->clear();retry->hide();
+    hint->clear();sampling->clear();retry->hide();background->hide();
     count->setText("AP 对齐点");showMessage("正在准备参考图…");
 }
 
@@ -342,6 +359,7 @@ void StackAlignmentView::setRequest(const QString& source,ProcessStep step,bool 
     QVariantMap ap;
     for(const auto* key:{"ap-size","ap-brightness","ap-contrast","ap-center-brightness","edge-aps","aps"})
         if(step.values.contains(key))ap.insert(key,step.values.take(key));
+    ap["target"]=step.values.value("target","planet");
     // Only inputs to the initial reference matter. Post-processing must not
     // turn a later filter into the reference-preview stage of a container.
     for(const auto* key:{"post-steps","stack-output","drizzle-kernel","pixfrac","drizzle-sigma","drizzle-quality-weights",
@@ -363,6 +381,7 @@ void StackAlignmentView::setRequest(const QString& source,ProcessStep step,bool 
         if(!accepts(*recipe.tool,path)){showMessage("请选择录像或图像序列");return;}
         if(isVisible())debounce.start();
     }else if(rescan){
+        background->hide();
         if(!saving){cancelEdit();setMetric("loaded",false);}
         scheduleScan();
     }
@@ -430,7 +449,11 @@ void StackAlignmentView::scanPoints(){
                 options.manualAPMode=true;
                 options.manualAPs=sms::readAPs(pointsFile.toStdWString());
             }
-            const auto points=sms::makeAPs(*image,options);
+            options.target=params.value("target")=="surface"?sms::Options::Target::Surface:sms::Options::Target::Planet;
+            sms::APBackgroundHint suggestion;
+            const auto points=sms::makeAPs(*image,options,&suggestion);
+            result.suggestedThreshold=suggestion.centerThreshold;
+            result.suggestedCount=suggestion.kept;
             const QRect bounds(0,0,image->w,image->h);
             result.boxes.reserve(qsizetype(points.size()));
             QRegion footprint;

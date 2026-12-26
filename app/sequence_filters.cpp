@@ -59,8 +59,8 @@ QJsonObject writeProcessedSer(const sms::SerReader& reader,const QString& output
     QVector<quint64> times;quint32 count=0;
     std::vector<quint16> samples;
     // SER has no absolute timestamps for ordinary videos. Preserve the
-    // original trailer, or use FITS UTC only when all retained frames have it.
-    bool hasFitsTimes=!info.hasTimestamps&&sms::isFitsPath(reader.imagePath(0));
+    // original trailer, or use embedded image UTC only when all retained frames have it.
+    bool hasImageTimes=!info.hasTimestamps&&!reader.imagePath(0).empty();
     auto write=[&](const void* ptr,qint64 bytes){if(out.write(static_cast<const char*>(ptr),bytes)!=bytes)throw std::runtime_error("无法写入 SER");};
     for(uint32_t i=0;i<reader.info.frames;++i){
         if(pp::progressSample(i,reader.info.frames))pp::workProgress(phase,i,reader.info.frames);
@@ -75,20 +75,22 @@ QJsonObject writeProcessedSer(const sms::SerReader& reader,const QString& output
         samples.resize(frame.p.size());
         for(size_t j=0;j<samples.size();++j){
             const auto value=std::isfinite(frame.p[j])?std::clamp(frame.p[j],0.f,1.f):0.f;
-            samples[j]=qToLittleEndian(quint16(std::lround(65535.*value)));
+            // Non-negative, bounded input. Use double precision for the
+            // product to preserve ties without a per-sample call to lround.
+            samples[j]=qToLittleEndian(quint16(65535.*value+.5));
         }
         write(samples.data(),samples.size()*2);
         if(info.hasTimestamps)times<<qToLittleEndian(quint64(reader.timestamp(i)));
-        if(hasFitsTimes){
+        if(hasImageTimes){
             const auto ticks=sms::readObservation(reader.imagePath(i)).ticks;
             if(sms::validUtcTicks(ticks))times<<qToLittleEndian(quint64(ticks));
-            else{hasFitsTimes=false;times.clear();}
+            else{hasImageTimes=false;times.clear();}
         }
         ++count;
     }
     if(!count)throw std::runtime_error("当前条件剔除了所有帧");
     if(!times.empty())write(times.constData(),times.size()*8);
-    if(hasFitsTimes)info.utcTicks=qFromLittleEndian(times.front());
+    if(hasImageTimes)info.utcTicks=qFromLittleEndian(times.front());
     if(!out.seek(0))throw std::runtime_error("无法更新 SER 文件头");
     info.frames=count;const auto header=sms::serHeader(info);write(header.data(),header.size());
     if(!out.commit())throw std::runtime_error(out.errorString().toStdString());

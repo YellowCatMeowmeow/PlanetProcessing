@@ -1,8 +1,7 @@
-"""Exercise the 0.14 menu entries through the shipped workers on read-only SharpCap inputs."""
+"""Exercise the image and stack modes through the shipped workbench workers."""
 import argparse
 import json
 from pathlib import Path
-import re
 import subprocess
 import uuid
 
@@ -21,7 +20,7 @@ def main(args):
     session = next(jup.parent.glob("AS_P20/*.as3"))
 
     def run(exe, *command, reject=False):
-        timeout=330 if exe=="pp_original" and str(command[0]).startswith("as4-") else 240
+        timeout=330 if exe=="sms_cli" else 240
         result = subprocess.run([args.release.resolve() / (exe + ".exe"), *map(str, command)],
                                 capture_output=True, timeout=timeout)
         err = result.stderr.decode("utf8", "replace")
@@ -38,12 +37,15 @@ def main(args):
         run("pp_image", op, source, dest, *fields)
         return fits_data(dest)[1]
 
-    def original(op, source, *fields):
-        dest = job / (op + "-" + uuid.uuid4().hex[:8])
-        if op.startswith("astro-") and args.astro_exe:
-            fields += ("exe", args.astro_exe.resolve())
-        result = run("pp_original", op, source, dest, *fields)
-        return dest, render("convert", result["products"][0])
+    def stack(source, *fields):
+        dest = job / ("stack-" + uuid.uuid4().hex[:8])
+        run("sms_cli", "stack", source, "--as3", session, "--output", dest,
+            "--fits", "--no-tiff", "--no-png", "--sharpen", 0, "--percent", 25, *fields)
+        report = json.loads((dest / "analysis.json").read_text(encoding="utf8"))
+        assert len(report["frames"]) == 24 and report["alignment_points"]
+        paths = sorted(p for p in dest.rglob("*.fits") if not p.stem.endswith("_conv"))
+        assert len(paths)==1, paths
+        return report, fits_data(paths[0])[1]
 
     def check(op, source, fn):
         try:
@@ -205,7 +207,7 @@ def main(args):
 
     if not args.only or args.only == "image":
         def multiply():
-            _, out = original("imppg-exposure", sat, "factor", .65)
+            out = render("imppg-exposure", sat, "factor", .65)
             close(out, .65*base)
             return {"factor": .65, "max_error": float(abs(out-.65*base).max())}
         check("imppg-exposure", sat, multiply)
@@ -213,7 +215,7 @@ def main(args):
         def split():
             errors = []
             for i,c in enumerate("RGB"):
-                _, out = original("imppg-channel", sat, "channel", c)
+                out = render("imppg-channel", sat, "channel", c)
                 assert out.shape == base[i:i+1].shape
                 close(out[0], base[i])
                 errors.append(float(abs(out[0]-base[i]).max()))
@@ -226,7 +228,7 @@ def main(args):
                            '<unsharp_mask_list><unsharp_mask adaptive="false" sigma="1" amount_min="1" amount_max="1" amount_threshold=".25" amount_width=".25"/></unsharp_mask_list>'
                            '<tone_curve smooth="false" is_gamma="false">0;0.12;1;0.92;</tone_curve>'
                            '<normalization enabled="false" min="0" max="1"/></imppg>',encoding="utf8")
-            _, out=original("imppg-channel-settings", sat, "r", xml)
+            out=render("imppg-channel-settings", sat, "r", xml)
             close(out[0], .12+.8*base[0], .0002)
             close(out[1:], base[1:])
             return {"red_difference": difference(out[0],base[0]), "untouched_channels": ["G","B"]}
@@ -235,8 +237,8 @@ def main(args):
             ("astro-equalize", ("strength",0), ("strength",17)),
             ("astro-hsl", ("hue",0,"sat",0,"light",0), ("hue",70,"sat",22,"light",9))]:
             def astro():
-                _, ref = original(op, sat, *neutral)
-                _, out = original(op, sat, *changed)
+                ref = render(op, sat, *neutral)
+                out = render(op, sat, *changed)
                 close(ref, base, .005)
                 return {"max_change": difference(ref,out,.005), "parameters": list(changed)}
             check(op,sat,astro)
@@ -300,18 +302,17 @@ def main(args):
         check("pipp-still-and-ordered-sequence",sat,still_and_list)
 
         def drizzle():
-            _, base_stack=original("as4-drizzle",series,"session",session,"mode","None")
+            _, base_stack=stack(series,"--drizzle",1)
             shapes={}
             for mode,scale in [("Drizzle 1.5x",1.5),("Drizzle 3.0x",3)]:
-                folder,out=original("as4-drizzle",series,"session",session,"mode",mode)
-                assert re.search(r"(?m)^\s*_advanced_drizzle_resample\s+"+re.escape(mode)+r"\s*$",(folder/"applied.as3").read_text(encoding="utf-8-sig"))
+                _,out=stack(series,"--drizzle",scale,"--drizzle-kernel","auto-gaussian")
                 assert max(abs(np.array(out.shape[1:])-np.array(base_stack.shape[1:])*scale))<=3,(out.shape,base_stack.shape)
                 assert np.ptp(out)>.03
                 shapes[mode]=list(out.shape)
             mono=job/"mono-jupiter.ser"
             run("pp_image","pipp-mono",series,mono,"channels","G")
-            _,one=original("as4-drizzle",mono,"session",session,"mode","None")
-            _,two=original("as4-drizzle",mono,"session",session,"mode","Resample 2.0x")
+            _,one=stack(mono,"--drizzle",1)
+            _,two=stack(mono,"--drizzle",1,"--resample-2x")
             assert np.max(abs(np.array(two.shape[1:])-np.array(one.shape[1:])*2))<=2,(one.shape,two.shape)
             shapes["Resample 2.0x (mono)"]=list(two.shape)
             return {"native": list(base_stack.shape),"outputs":shapes}
@@ -319,26 +320,23 @@ def main(args):
 
         def quality():
             outputs=[]
-            prefixes=[]
+            used=[]
             for noise,local in [(2,"局部"),(8,"全局")]:
-                folder,out=original("as4-quality",series,"session",session,"noise",noise,"local",local)
-                recipe=(folder/"applied.as3").read_text(encoding="utf-8-sig")
-                for key,val in [("auto","False"),("gradient_noise_robust",noise),("gradient_local","True" if local=="局部" else "False")]:
-                    assert re.search(r"(?m)^\s*_quality_"+key+r"\s+"+str(val)+r"\s*$",recipe)
-                actual=json.loads((folder/"original-result.json").read_text(encoding="utf8"))["products"][0]
-                assert f"lapl{noise}_" in Path(actual).name.lower(),actual
-                prefixes.append(Path(actual).name)
+                report,out=stack(series,"--noise",noise,"--local-quality" if local=="局部" else "--global-quality")
+                assert report["options"]["noise_robust"] == report["as4_workflow"]["noise_used"] == noise
+                assert report["options"]["local_quality"] == (local=="局部")
+                used.append([noise,local])
                 assert np.ptp(out)>.05
                 outputs.append(out)
-            return {"max_change":difference(*outputs),"frames":24,"original_names":prefixes}
+            return {"max_change":difference(*outputs),"frames":24,"settings":used}
         check("as4-quality",jup,quality)
 
         def reference():
-            _,auto=original("as4-reference",series,"session",session,"ref-mode","自动")
-            folder,manual=original("as4-reference",series,"session",session,"ref-mode","手动","frames",10,"midpoint",75,"double","启用")
-            recipe=(folder/"applied.as3").read_text(encoding="utf-8-sig")
-            for key,val in [("size_manual","True"),("size_auto","False"),("last_stack","True"),("num_frames",10),("midpoint_percentage",75)]:
-                assert re.search(r"(?m)^\s*_reference_"+key+r"\s+"+str(val)+r"(?:\.0+)?\s*$",recipe)
+            _,auto=stack(series,"--reference-auto","--single-reference")
+            report,manual=stack(series,"--reference",10,"--reference-center",75,"--double-reference")
+            assert report["as4_workflow"]["reference_frames_used"]==10
+            assert report["as4_workflow"]["reference_center_percent"]==75
+            assert report["geometry"]["double_reference"]
             assert auto.shape==manual.shape
             return {"manual_frames":10,"central_portion":75,"double_reference":True,"max_change":difference(auto,manual)}
         check("as4-reference",jup,reference)
@@ -350,6 +348,5 @@ if __name__ == "__main__":
     p.add_argument("--archive",type=Path,default=Path("E:/SharpCap"))
     p.add_argument("--release",type=Path,required=True)
     p.add_argument("--out",type=Path,required=True)
-    p.add_argument("--astro-exe",type=Path)
     p.add_argument("--only",choices=("native","image","sequence"))
     raise SystemExit(0 if main(p.parse_args()) else 1)

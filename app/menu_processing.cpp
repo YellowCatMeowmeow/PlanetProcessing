@@ -60,16 +60,36 @@ void importMeasurementTime(const QString& input,const QString& xml,sms::Observat
         (*record)["body"]=values.value("Body");(*record)["julian_date_ut"]=values.value("JulianDateUT");(*record)["utc"]=QString::fromStdString(sms::utcString(ticks));}
 }
 namespace {
-sms::Image reorient(const sms::Image& im,const QString& mode){
+sms::Image reorient(sms::Image im,const QString& mode){
     const bool right=mode=="右转 90°",left=mode=="左转 90°",half=mode=="旋转 180°";
     const bool flipX=mode=="水平镜像",flipY=mode=="垂直镜像";
     if(!right&&!left&&!half&&!flipX&&!flipY)throw std::runtime_error("无效的图像方向");
-    sms::Image out(right||left?im.h:im.w,right||left?im.w:im.h,im.c);
+    // Mirrors and half turns keep the original buffer. Swap whole pixels
+    // so a reversal never reverses the order of their colour channels.
+    if(half||flipX||flipY){
+        const auto stride=size_t(im.w)*im.c;
+        if(flipY){
+            for(int y=0;y<im.h/2;++y){
+                auto first=im.p.begin()+y*stride;
+                std::swap_ranges(first,first+stride,im.p.begin()+(im.h-1-y)*stride);
+            }
+        }else{
+            const int rows=half?1:im.h;
+            const auto pixels=half?size_t(im.w)*im.h:size_t(im.w);
+            for(int y=0;y<rows;++y){
+                auto* row=im.p.data()+y*stride;
+                for(size_t x=0;x<pixels/2;++x){
+                    auto* leftPixel=row+x*im.c;
+                    auto* rightPixel=row+(pixels-1-x)*im.c;
+                    for(int c=0;c<im.c;++c)std::swap(leftPixel[c],rightPixel[c]);
+                }
+            }
+        }
+        return im;
+    }
+    sms::Image out(im.h,im.w,im.c);
     for(int y=0;y<out.h;++y)for(int x=0;x<out.w;++x){
-        int sx=x,sy=y;
-        if(right){sx=y;sy=im.h-1-x;}
-        else if(left){sx=im.w-1-y;sy=x;}
-        else{if(flipX||half)sx=im.w-1-x;if(flipY||half)sy=im.h-1-y;}
+        const int sx=right?y:im.w-1-y,sy=right?im.h-1-x:x;
         std::copy_n(&im.p[(size_t(sy)*im.w+sx)*im.c],im.c,&out.at(x,y));
     }
     return out;
@@ -159,7 +179,7 @@ sms::Image bilateral(sms::Image image,const Params& p){
 }
 
 sms::Image menuImage(sms::Image im,const QString& op,const Params& p){
-    if(op=="menu-orient")return reorient(im,p.value("orientation","水平镜像"));
+    if(op=="menu-orient")return reorient(std::move(im),p.value("orientation","水平镜像"));
     if(op=="menu-bin")return bin(im,p);
     if(op=="menu-resize"){
         const double scale=number(p,"scale",100,1,800)/100;

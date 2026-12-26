@@ -49,7 +49,14 @@ def main():
     header = b"LUCAM-RECORDER" + struct.pack("<7I", 0, 0, 0, 90, 80, 16, len(frames)) + bytes(136)
     ser.write_bytes(header + b"".join(f.tobytes() for f in frames) + struct.pack("<5Q", *ticks))
     screened = root / "accepted.ser"
-    run("pp_image", "planet-screen", ser, screened, "max-saturated", 5)
+    summary = run("pp_image", "planet-screen", ser, screened, "max-saturated", 5)
+    assert [summary[k] for k in ("missing_or_small", "edge", "overexposed")] == [1, 1, 1]
+    none = root / "none.ser"
+    reason = subprocess.run([release / "pp_image.exe", "planet-screen", ser, none, "saturation", ".4",
+                             "max-saturated", "0"], capture_output=True, timeout=120)
+    assert reason.returncode and not none.exists()
+    message = reason.stderr.decode("utf-8", "replace")
+    assert "全部 5 帧" in message and "过曝 3 帧" in message and "上限 0" in message
     decisions = [json.loads(line) for line in Path(str(screened) + ".frames.jsonl").read_bytes().splitlines()]
     assert [r["reason"] for r in decisions] == ["", "edge", "overexposed", "missing-or-small", ""]
     assert screened.read_bytes()[178:] == frames[0].tobytes() + frames[4].tobytes() + struct.pack("<2Q", ticks[0], ticks[4])

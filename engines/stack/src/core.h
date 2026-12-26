@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -73,7 +74,11 @@ struct SerInfo {
     uint64_t sourceStamp=0;
     double nominalFps=0;
     bool hasTimestamps=false;
+    bool endianCorrected=false;
     std::string observer,instrument,telescope;
+    // An explicit inversion is relative to the on-disk flag, even if the
+    // automatic decoder independently detected the same reversed flag.
+    bool readBigEndian(bool invert=false) const {return bool(endian)!=(invert||endianCorrected);}
     int channels() const { return color==100||color==101 ? 3:1; }
 };
 class SequenceSource;
@@ -89,6 +94,9 @@ public:
     SerReader(const SerReader&)=delete;
     Image frame(uint32_t index,int colorOverride=-1,bool raw=false,bool invertEndian=false,Rect region={}) const;
     Image sampledFrame(uint32_t index,int width,int height) const;
+    // Packed display RGB, valid only for the lifetime of this reader. Empty
+    // if the source needs demosaicing, channel conversion or higher precision.
+    std::span<const uint8_t> rgb8Frame(uint32_t index) const;
     uint64_t timestamp(uint32_t index) const;
     fs::path imagePath(uint32_t index) const;
     void exportSer(const fs::path&,const std::vector<uint32_t>&,std::atomic<bool>* cancel=nullptr,bool updateStartTime=false,
@@ -260,7 +268,11 @@ public:
     static Image makeMaster(const SerReader&,const Options&,bool subtractDark,Progress={},std::atomic<bool>* cancel=nullptr);
     void checkCancel() const;
 };
-std::vector<AP> makeAPs(const Image&,const Options&);
+struct APBackgroundHint {
+    float centerThreshold=0;
+    int kept=0;
+};
+std::vector<AP> makeAPs(const Image&,const Options&,APBackgroundHint* hint=nullptr);
 std::vector<AP> readAPs(const fs::path&);
 Image speckleReconstruct(const std::vector<Image>&,const Options&,Progress={},std::atomic<bool>* cancel=nullptr);
 Image fourierReconstruct(const std::vector<Image>&,const Options&,Progress={},std::atomic<bool>* cancel=nullptr);
@@ -284,7 +296,8 @@ RasterInfo inspectFits(const fs::path&);
 Image readFits(const fs::path&);
 Image readFits(const fs::path&,Observation*);
 Image readFitsSampled(const fs::path&,Observation*,RasterSize limit,RasterSize& original);
-void writeTiff(const fs::path&,const Image&,TiffCompression=TiffCompression::None);
+void writeTiff(const fs::path&,const Image&,TiffCompression=TiffCompression::None,
+               uint64_t firstUtc=0,uint64_t lastUtc=0);
 void writePng(const fs::path&,const Image&);
 void writeFitsRows(const fs::path&,int w,int h,int channels,const Observation&,
                    const std::function<void(int channel,int y,float* pixels)>&);

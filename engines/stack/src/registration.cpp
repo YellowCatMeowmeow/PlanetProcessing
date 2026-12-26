@@ -213,7 +213,47 @@ std::vector<AP> readAPs(const fs::path& path){
     }
     return points;
 }
-std::vector<AP> makeAPs(const Image& im,const Options& opt){
+static double apCenterMean(const Image& g,int x,int y){
+    double sum=0;
+    int n=0;
+    for(int yy=std::max(0,y-1);yy<=std::min(g.h-1,y+1);++yy)
+        for(int xx=std::max(0,x-1);xx<=std::min(g.w-1,x+1);++xx){
+            sum+=g.at(xx,yy);++n;
+        }
+    return sum/n;
+}
+
+// Sample the outer eighth using the exact same 3x3 statistic as AP placement.
+// Suggest only a stricter, representable setting that still leaves usable APs.
+// No frame or saved preset is silently modified by the estimate.
+static APBackgroundHint estimateBackground(const Image& g,float current,const std::vector<AP>& points){
+    if(current<=0||points.size()<2||g.w<24||g.h<24)return {};
+    std::vector<double> samples;
+    for(int y=1;y<g.h-1;y+=std::max(1,g.h/96))
+        for(int x=1;x<g.w-1;x+=std::max(1,g.w/96)){
+            if(x>=g.w/8&&x<g.w-g.w/8&&y>=g.h/8&&y<g.h-g.h/8)continue;
+            const auto value=apCenterMean(g,x,y);
+            if(std::isfinite(value))samples.push_back(value);
+        }
+    if(samples.size()<32)return {};
+    auto median=[&]{
+        auto mid=samples.begin()+samples.size()/2;
+        std::nth_element(samples.begin(),mid,samples.end());
+        return samples.size()%2?*mid:(*mid+*std::max_element(samples.begin(),mid))*.5;
+    };
+    const auto sky=median();
+    for(auto& v:samples)v=std::abs(v-sky);
+    const auto threshold=float(std::ceil(1000*(sky+std::max(.005,5*1.4826*median())))/1000);
+    if(!(threshold>current&&threshold<=1))return {};
+    const int kept=int(std::count_if(points.begin(),points.end(),[&](const AP& p){
+        return apCenterMean(g,p.x,p.y)>=threshold;
+    }));
+    if(kept==0||size_t(kept)==points.size())return {};
+    return {threshold,kept};
+}
+
+std::vector<AP> makeAPs(const Image& im,const Options& opt,APBackgroundHint* hint){
+    if(hint)*hint={};
     if(opt.manualAPMode||!opt.manualAPs.empty()){
         for(auto ap:opt.manualAPs){
             if(ap.size<8||ap.size>1024||ap.x<0||ap.x>=im.w||ap.y<0||ap.y>=im.h)
@@ -236,16 +276,7 @@ std::vector<AP> makeAPs(const Image& im,const Options& opt){
         const auto xs = apCenters(g.w, radius, spacing, opt.apCloseToEdge);
         const auto ys = apCenters(g.h, radius, spacing, opt.apCloseToEdge);
         for (int y : ys) for (int x : xs) {
-            if (opt.apMinCenterBrightness > 0) {
-                double centerSum = 0;
-                int centerSamples = 0;
-                for (int yy = std::max(0, y - 1); yy <= std::min(g.h - 1, y + 1); ++yy)
-                    for (int xx = std::max(0, x - 1); xx <= std::min(g.w - 1, x + 1); ++xx) {
-                        centerSum += g.at(xx, yy);
-                        ++centerSamples;
-                    }
-                if (centerSum / centerSamples < opt.apMinCenterBrightness) continue;
-            }
+            if(opt.apMinCenterBrightness>0&&apCenterMean(g,x,y)<opt.apMinCenterBrightness)continue;
             double sum = 0, squares = 0;
             int samples = 0;
             for (int yy = std::max(0, y - radius); yy < std::min(g.h, y + radius); yy += 3) {
@@ -262,6 +293,7 @@ std::vector<AP> makeAPs(const Image& im,const Options& opt){
         }
         if (!opt.multiScale || size == largeSize) break;
     }
+    if(hint&&opt.target==Options::Target::Planet)*hint=estimateBackground(g,opt.apMinCenterBrightness,out);
     return out;
 }
 }

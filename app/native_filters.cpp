@@ -1,7 +1,6 @@
 #include "native_filters.h"
 #include "panel_filters.h"
 #include "rust_post.h"
-#include <QColor>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSettings>
@@ -67,7 +66,10 @@ sms::Image curve(sms::Image image,const QJsonArray& points,bool smooth){
 }
 
 sms::Image motion(sms::Image image,double length,double angle,double noise){
-    const int padding=int(std::ceil(length)),w=sms::nextPow2(image.w+2*padding),h=sms::nextPow2(image.h+2*padding);
+    // The inverse filter extends well beyond the length of the original trail.
+    // Keep the periodic seam away from both edges of the returned image.
+    const int padding=std::max(24,int(std::ceil(length*3))),w=sms::nextPow2(image.w+2*padding),h=sms::nextPow2(image.h+2*padding);
+    const int left=(w-image.w)/2,top=(h-image.h)/2;
     const double dx=length*std::cos(angle*sms::pi/180),dy=length*std::sin(angle*sms::pi/180),k=noise/10000.;
     std::vector<float> inverse(size_t(w)*h);
     for(int y=0;y<h;++y)for(int x=0;x<w;++x){
@@ -78,10 +80,10 @@ sms::Image motion(sms::Image image,double length,double angle,double noise){
     std::vector<sms::Complex> spectrum(inverse.size());
     for(int c=0;c<image.c;++c){
         for(int y=0;y<h;++y)for(int x=0;x<w;++x)
-            spectrum[size_t(y)*w+x]=image.at(std::clamp(x-padding,0,image.w-1),std::clamp(y-padding,0,image.h-1),c);
+            spectrum[size_t(y)*w+x]=image.at(std::clamp(x-left,0,image.w-1),std::clamp(y-top,0,image.h-1),c);
         sms::fft2(spectrum,w,h);for(size_t i=0;i<spectrum.size();++i)spectrum[i]*=inverse[i];
         sms::fft2(spectrum,w,h,true);
-        for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x)image.at(x,y,c)=spectrum[size_t(y+padding)*w+x+padding].real();
+        for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x)image.at(x,y,c)=spectrum[size_t(y+top)*w+x+left].real();
     }
     return image;
 }
@@ -95,9 +97,25 @@ sms::Image nativeFilter(sms::Image im,const QString& id,const Params& p){
         if(im.c!=3)throw std::runtime_error("色相与饱和度需要 RGB 图像");
         const double hue=n("hue",0,-180,180)/360,sat=n("sat",0,-50,50)/100,light=n("light",0,-50,50)/100;
         if(hue||sat||light)for(size_t i=0;i<im.p.size();i+=3){
-            QColor c=QColor::fromRgbF(unit(im.p[i]),unit(im.p[i+1]),unit(im.p[i+2]));
-            c=QColor::fromHslF(float(std::fmod(std::max(0.f,c.hslHueF())+hue+1.,1.)),unit(c.hslSaturationF()*(1+sat)),unit(c.lightnessF()+light));
-            im.p[i]=c.redF();im.p[i+1]=c.greenF();im.p[i+2]=c.blueF();
+            // Keep the HSL round trip in floating point, including faint FITS values.
+            const double r=unit(im.p[i]),g=unit(im.p[i+1]),b=unit(im.p[i+2]);
+            const double hi=std::max({r,g,b}),lo=std::min({r,g,b}),chroma=hi-lo;
+            if(chroma==0){
+                if(light)im.p[i]=im.p[i+1]=im.p[i+2]=unit(r+light);
+                continue;
+            }
+            const double l=(hi+lo)*.5;
+            const double h=hi==r?(g-b)/chroma:hi==g?2+(b-r)/chroma:4+(r-g)/chroma;
+            const double s=std::clamp((1+sat)*chroma/(l<=.5?hi+lo:2-hi-lo),0.,1.);
+            const double level=std::clamp(l+light,0.,1.);
+            const double amplitude=s*std::min(level,1-level);
+            auto component=[&](double offset){
+                const double k=std::fmod(h+6*hue+offset+6.,6.);
+                // k is measured in six hue sectors. Only one channel changes
+                // within each sector, the other two stay at high and low.
+                return unit(level-amplitude*std::clamp(std::min(2*k-3.,9.-2*k),-1.,1.));
+            };
+            im.p[i]=component(0);im.p[i+1]=component(4);im.p[i+2]=component(2);
         }
     }else if(id=="astro-noise"||id=="astro-local"||id=="astro-hdr"){
         const bool chroma=id=="astro-noise",hdr=id=="astro-hdr";
@@ -125,8 +143,17 @@ sms::Image nativeFilter(sms::Image im,const QString& id,const Params& p){
     }else if(id=="imppg-exposure"){const float gain=float(n("factor",1.25,0,64));for(auto& x:im.p)x*=gain;}
     else if(id=="imppg-awb"){
         if(im.c==3){
-            double mean[3]{};for(size_t i=0;i<im.p.size();++i)mean[i%3]+=im.p[i];
-            for(int c=0;c<3;++c)if(mean[c]>0)for(size_t i=c;i<im.p.size();i+=3)im.p[i]*=float(mean[1]/mean[c]);
+            double red=0,green=0,blue=0;
+            for(size_t i=0;i<im.p.size();i+=3){
+                red+=im.p[i];green+=im.p[i+1];blue+=im.p[i+2];
+            }
+            // Gray-world estimation is undefined for an absent channel. A missing
+            // green reference used to erase both remaining planes. Use a relative
+            // floor so faint exposures with three usable channels still balance.
+            const double floor=std::max({red,green,blue})*1e-6;
+            if(!(red>floor&&green>floor&&blue>floor))return im;
+            const auto r=float(green/red),b=float(green/blue);
+            for(size_t i=0;i<im.p.size();i+=3){im.p[i]*=r;im.p[i+2]*=b;}
         }
     }else if(id=="imppg-align-rgb"){if(im.c!=3)throw std::runtime_error("RGB 对齐需要彩色图像");sms::alignRGB(im,sms::Resampling::Cubic);}
     else if(id=="imppg-channel"){

@@ -237,6 +237,7 @@ static void preview(const QString& source, const QString& output, const Params& 
     uint32_t frames=1;
     int sourceChannels=0;
     bool hasFrameUtc=false;
+    bool endianCorrected=false;
     const auto metadata=p.contains("source-stamp")?sms::SequenceMetadata::Full:sms::SequenceMetadata::Preview;
     auto validateStamp=[&](const sms::SerReader& reader){
         if(p.contains("source-stamp")&&p.value("source-stamp").toULongLong()!=reader.info.sourceStamp)
@@ -266,6 +267,7 @@ static void preview(const QString& source, const QString& output, const Params& 
         sms::SerReader reader(path,nullptr,metadata);
         validateStamp(reader);
         frames=reader.info.frames;sourceChannels=reader.info.channels();hasFrameUtc=reader.info.hasTimestamps;
+        endianCorrected=reader.info.endianCorrected;
         const auto index=uint32_t(number(p,"frame",0,0,frames-1));
         original={reader.info.w,reader.info.h};
         const auto target=previewSize(original,p);
@@ -298,10 +300,12 @@ static void preview(const QString& source, const QString& output, const Params& 
             renderPreview(before,frames,beforePath,beforeParams,beforeObs);
         }
         auto view=result;
+        view["endian_corrected"]=endianCorrected;
         view["has_frame_utc"]=hasFrameUtc;view["source_channels"]=sourceChannels;report(view);
         return;
     }
     auto view=renderPreview(input,frames,output,p,obs,original);
+    view["endian_corrected"]=endianCorrected;
     view["has_frame_utc"]=hasFrameUtc;view["source_channels"]=sourceChannels;report(view);
 }
 
@@ -400,8 +404,6 @@ static sms::Image luminanceFilter(sms::Image image, const QString& op, const Par
     } else if (op == "wavelet") {
         filtered = solar::waveletSharpen(luminance, number(p,"hfSize",1,.25,64), number(p,"hfGain",80,0,400),
             number(p,"lfSize",12,.25,64), number(p,"lfGain",0,0,400), number(p,"noise",0,0,100));
-        if(p.value("edge-rind")!="1")
-            protectDerotatedLimb(p.value("source-file"),image.w,image.h,number(p,"limb-protection",8,0,64),luminance.p,filtered.p);
     } else if (op == "rl") {
         std::function<void(int,int)> progress;
         const bool reportIterations=p.value("report-iterations")=="1";
@@ -439,6 +441,8 @@ static sms::Image luminanceFilter(sms::Image image, const QString& op, const Par
         filtered = luminance;
         for (auto& v : filtered.p) v = float(solar::stfTransfer(v, s));
     }
+    if((op=="wavelet"||op=="wavelet-layers")&&p.value("edge-rind")!="1")
+        protectDerotatedLimb(p.value("source-file"),image.w,image.h,number(p,"limb-protection",8,0,64),luminance.p,filtered.p);
     sms::Image result = std::move(image);
     if (result.c == 1) result.p = std::move(filtered.p);
     else {
@@ -497,7 +501,7 @@ static sms::Image composeLrgb(sms::Image image,const Params& params,QJsonObject*
     if(blend==0)return image;
     const auto registration=params.value("registration","已对齐");
     if(registration=="平移到 RGB"){
-        luma=registerImage(std::move(luma),image,params,alignment);
+        luma=registerImage(std::move(luma),image,params,alignment,false,"L → RGB");
         if(alignment)(*alignment)["luminance_image"]=path;
     }else if(registration!="已对齐")throw std::runtime_error("未知的亮度图配准方式");
     const bool ratio=model=="保留通道比例";
@@ -1147,8 +1151,7 @@ int main(int argc, char** argv) {
             result=reader.frame(index);
             observation=frameObservation(reader,index);
         }else if(op=="derotate-stack"){
-            result=derotateStack(input,measurementGeometry(input,params),measurement);
-            observation=sms::referenceObservation({},measurement["reference_utc_ticks"].toString().toULongLong(),"stack reference");
+            result=derotateStack(input,measurementGeometry(input,params),measurement,observation);
         }else{
             auto image=sms::readImage(input.toStdWString(),&observation);
             if(op=="extract-channel"){

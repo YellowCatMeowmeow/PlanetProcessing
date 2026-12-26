@@ -156,6 +156,7 @@ struct SourceFrame {
     qint64 frames=1;
     int sourceChannels=0,sourceBits=0;
     bool hasFrameUtc=false;
+    bool endianCorrected=false;
 };
 
 SourceFrame decode(const SourceReference& source) {
@@ -175,6 +176,7 @@ SourceFrame decode(const SourceReference& source) {
         result.frames=reader.info.frames;result.sourceBits=reader.info.bits;
         result.sourceChannels=reader.info.channels();
         result.hasFrameUtc=reader.info.hasTimestamps;
+        result.endianCorrected=reader.info.endianCorrected;
         result.state.image=reader.frame(source.frame);
         if(result.hasFrameUtc)
             result.state.observation=sms::referenceObservation({},reader.timestamp(source.frame),"SER UTC");
@@ -222,10 +224,15 @@ QString limbReport(const QString& source) {
     return image.dir().filePath("derotation.json");
 }
 
+bool usesWindowLimb(const PreviewStep& step){
+    return (step.id=="wavelet"||step.id=="wavelet-layers")&&step.values.value("edge-rind")!="1"
+        &&step.values.value("limb-protection","8")!="0";
+}
+
 bool canCropBefore(const PreviewStep& step,const QString& source) {
     if(step.id=="solar-colorize"&&step.values.value("map-adapt")=="1")return false;
     static const QSet<QString> local{"convert","unsharp","rl","wiener","wavelet","wavelet-layers","rwv-wavelets","solar-colorize"};
-    return step.values.value("edge-rind")!="1"&&local.contains(step.id)&&(step.id!="wavelet"||limbReport(source).isEmpty());
+    return step.values.value("edge-rind")!="1"&&local.contains(step.id)&&(!usesWindowLimb(step)||limbReport(source).isEmpty());
 }
 
 QByteArray stepKey(const QByteArray& previous,const PreviewStep& step,const QString& source) {
@@ -247,7 +254,7 @@ QByteArray stepKey(const QByteArray& previous,const PreviewStep& step,const QStr
         files.append(fileStamp(path));
         if(path.endsWith(".ims",Qt::CaseInsensitive))files.append(fileStamp(path+".xml"));
     }
-    if(step.id=="wavelet"){
+    if(usesWindowLimb(step)){
         const auto report=limbReport(source);
         if(!report.isEmpty())files.append(fileStamp(report));
     }
@@ -344,7 +351,13 @@ class PreviewSession {
         if(!file.exists())throw std::runtime_error("Cannot find preview source");
         const auto frame=request.contains("frame")?uint32_t(integer(request["frame"],"frame",0,UINT32_MAX)):0;
         SourceReference result{path,{},frame,{},{},nullptr};
-        const auto rootStamp=fileStamp(path);
+        auto rootStamp=fileStamp(path);
+        // A matching capture record can change the interpretation of a
+        // reversed SER flag. Invalidate both decoded frames and open readers.
+        if(file.suffix().compare("ser",Qt::CaseInsensitive)==0){
+            rootStamp.append(fileStamp(path+".json"));
+            rootStamp.append(fileStamp(file.dir().filePath(file.completeBaseName()+".json")));
+        }
         QJsonArray stamp{rootStamp,qint64(frame)};
         if(file.isFile()&&sms::isImagePath(path.toStdWString())){
             if(frame!=0)throw std::runtime_error("Still images only have frame 0");
@@ -558,6 +571,7 @@ public:
         const auto& obs=state->observation;
         QJsonObject result{{"width",image.w},{"height",image.h},{"channels",image.c},{"frames",input->frames},
             {"source_channels",input->sourceChannels},{"source_bits",input->sourceBits},{"has_frame_utc",input->hasFrameUtc},
+            {"endian_corrected",input->endianCorrected},
             {"frame",qint64(source.frame)},{"preview_width",size.width()},{"preview_height",size.height()},
             {"full_width",fullSize.width()},{"full_height",fullSize.height()},
             {"source_cache_hit",hit},{"reused_steps",reused},{"format","bmp"},

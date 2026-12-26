@@ -285,7 +285,7 @@ QMdiSubWindow* Workspace::openObserving(const Tool& tool,const QVariantMap& pres
         right->addWidget(table,1);split->addWidget(information);split->setStretchFactor(0,2);split->setStretchFactor(1,3);
         auto* overlay=new QCheckBox("经纬网");overlay->setChecked(seed.value("grid",true).toBool());
         auto* regions=new QPushButton("导入 NOAA 活动区…");
-        auto* stepBack=new QPushButton("−1 小时");auto* stepForward=new QPushButton("+1 小时");
+        auto* stepBack=new QPushButton("-1 小时");auto* stepForward=new QPushButton("+1 小时");
         buttons->addWidget(overlay);buttons->addWidget(regions);buttons->addStretch();
         buttons->addWidget(stepBack);buttons->addWidget(stepForward);buttons->addWidget(csv);
         const auto solar=std::make_shared<QVector<Feature>>();

@@ -53,6 +53,7 @@ public:
     std::function<void(const QString&)> progress;
     std::function<bool(const QString&)> retainCache;
     std::function<void(const QString& source,const QString& report)> rankingReady;
+    std::function<void(const Tool&,const QStringList&,const QByteArray&)> stageCompleted;
     std::function<void(const QString& source,const QString& report,int pending)> solarReportSaved;
     QString cleanupNotice;
     std::function<void(const JobTarget&,const Tool&,const QString&,const QByteArray&,bool)> publish;

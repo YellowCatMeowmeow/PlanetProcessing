@@ -61,13 +61,19 @@ def fits_data(path):
         return cards, pixels[:, ::-1, :]
 
 
-def test_case(path, folder, candidate, reference, rng, compare, iteration, record, detailed):
+def test_case(path, folder, candidate, reference, rng, compare, iteration, record, detailed,
+              mislabeled_ser=frozenset()):
     t0 = time.perf_counter()
     worker = candidate / "pp_image.exe"
     frame = 0
     record["stage"] = "inspect"
     if path.suffix.lower() in {".ser", ".avi"}:
         info = run(candidate / "sms_cli.exe", ["inspect", path])
+        if path.suffix.lower() == ".ser":
+            # The expected byte order comes from the independently checked
+            # input list, never from the reader that is under test.
+            record["mislabeled_ser"] = path.resolve() in mislabeled_ser
+            assert bool(info.get("endian_corrected")) == record["mislabeled_ser"], "unexpected SER byte order correction"
         frame = rng.randrange(info["frames"])
     record.update(frame_zero_based=frame, stage="candidate preview")
     opts = ["preview", path, folder / "view.bmp", "frame", frame]
@@ -105,6 +111,9 @@ def test_case(path, folder, candidate, reference, rng, compare, iteration, recor
             with path.open("rb") as f:
                 hdr = f.read(178)
                 color, big, w, h, bits, n = struct.unpack_from("<6I", hdr, 18)
+                if record["mislabeled_ser"]:
+                    assert big == 1 and bits == 16, "unexpected reference SER header"
+                    big = 0
                 c = 3 if color in (100, 101) else 1
                 stride = c * (1 if bits <= 8 else 2)
                 x, y = rng.randrange(w), rng.randrange(h)
@@ -130,12 +139,15 @@ def main():
     ap.add_argument("--reference", type=Path, required=True)
     ap.add_argument("--avi-reference", type=Path, help="Validated OpenDML reference for multi-RIFF recordings")
     ap.add_argument("--statistics", action="store_true", help="Cross-check linear statistics against full-resolution FITS")
+    ap.add_argument("--mislabeled-ser", type=Path, action="append", default=[],
+                    help="Known little-endian SER whose header incorrectly declares big endian. Repeat per file.")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--until", type=float, required=True, help="Unix UTC deadline")
     ap.add_argument("--seed", type=int, default=71029)
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     groups = source_groups(args.inventory)
+    mislabeled_ser = {path.resolve() for path in args.mislabeled_ser}
     if not groups:
         raise ValueError("Empty inventory")
     rng = random.Random(args.seed)
@@ -156,7 +168,8 @@ def main():
             with tempfile.TemporaryDirectory(dir=args.output) as tmp:
                 try:
                     reference=args.avi_reference if args.avi_reference and path.suffix.lower()==".avi" else args.reference
-                    row.update(test_case(path, Path(tmp), candidate, reference, rng, iteration%11==0, iteration,row,args.statistics))
+                    row.update(test_case(path, Path(tmp), candidate, reference, rng, iteration%11==0, iteration,
+                                         row, args.statistics, mislabeled_ser))
                     row.pop("stage",None)
                     row["status"] = "pass"
                 except Exception as exc:

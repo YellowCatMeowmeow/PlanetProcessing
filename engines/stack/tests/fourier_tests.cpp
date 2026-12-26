@@ -12,6 +12,36 @@ static double mse(const Image& a,const Image& b,int border=16){double s=0;size_t
 static Image average(const std::vector<Image>& frames){Image out(frames[0].w,frames[0].h,frames[0].c);for(const auto& f:frames)for(size_t i=0;i<out.p.size();++i)out.p[i]+=f.p[i]/float(frames.size());return out;}
 static void writeSer(const fs::path& path,const std::vector<Image>& frames){std::vector<uint8_t> header(178);std::memcpy(header.data(),"LUCAM-RECORDER",14);auto put=[&](int offset,uint32_t v){for(int k=0;k<4;++k)header[offset+k]=uint8_t(v>>(8*k));};put(26,frames[0].w);put(30,frames[0].h);put(34,16);put(38,uint32_t(frames.size()));std::ofstream file(path,std::ios::binary);file.write(reinterpret_cast<char*>(header.data()),header.size());for(const auto& f:frames)for(float v:f.p){uint16_t q=uint16_t(std::round(std::clamp(v,0.f,1.f)*65535));file.put(char(q));file.put(char(q>>8));}}
 int main(){try{
+    {
+        // Scalar radix-2 reference, using the original twiddle lookup.
+        std::mt19937 engine(274);
+        std::uniform_real_distribution<float> sample(-1,1);
+        for(int n=1;n<=4096;n*=2)for(bool inverse:{false,true}){
+            std::vector<Complex> data(n);
+            for(auto& value:data)value={sample(engine),sample(engine)};
+            auto expected=data;
+            for(int i=1,j=0;i<n;++i){
+                int bit=n/2;
+                while(j&bit){j^=bit;bit>>=1;}
+                j^=bit;
+                if(i<j)std::swap(expected[i],expected[j]);
+            }
+            for(int len=2;len<=n;len*=2){
+                for(int k=0;k<len/2;++k){
+                    const auto angle=-2*pi*(k*(n/len))/n;
+                    Complex root{float(std::cos(angle)),float(std::sin(angle))};
+                    if(inverse)root=std::conj(root);
+                    for(int i=k;i<n;i+=len){
+                        const auto x=expected[i],y=expected[i+len/2]*root;
+                        expected[i]=x+y;expected[i+len/2]=x-y;
+                    }
+                }
+            }
+            if(inverse)for(auto& value:expected)value/=float(n);
+            fft1(data.data(),n,inverse);
+            expect(data==expected,"FFT differs from scalar reference");
+        }
+    }
     omp_set_num_threads(4);Options opt;
     Image constant(161,137,3);for(int y=0;y<constant.h;++y)for(int x=0;x<constant.w;++x)for(int c=0;c<3;++c)constant.at(x,y,c)=.2f+.25f*c;
     auto same=fourierReconstruct({constant,constant,constant},opt);float worst=0;for(size_t i=0;i<same.p.size();++i)worst=std::max(worst,std::abs(same.p[i]-constant.p[i]));expect(worst<2e-6f,"RGB constants and odd-size image borders preserve photometry");

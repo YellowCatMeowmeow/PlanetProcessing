@@ -7,6 +7,16 @@
 
 namespace {
 void check(bool ok,const char* what){if(!ok)throw std::runtime_error(what);}
+void checkSpan(const QString& path,uint64_t first,uint64_t last,uint64_t reference){
+    const auto obs=sms::readObservation(path.toStdWString());
+    auto has=[&](const std::string& key,uint64_t ticks){
+        return std::count_if(obs.cards.begin(),obs.cards.end(),[&](const auto& c){
+            return c.starts_with(key)&&c.find(sms::utcString(ticks))!=std::string::npos;
+        })==1;
+    };
+    check(obs.ticks==reference&&has("DATE-BEG",first)&&has("DATE-END",last)&&
+          has("DATE-OBS",first)&&has("DATE-AVG",reference),"wrong exposure span or reference epoch");
+}
 QJsonObject run(QString op,QString in,QString out,QStringList fields={},bool fail=false){
     QProcess p;p.start(QDir(QCoreApplication::applicationDirPath()).filePath("pp_image.exe"),
         QStringList{op,in,out}+fields);
@@ -53,6 +63,32 @@ int main(int argc,char** argv){
         auto measured=run("diskgrid",g,path("grid.fits"));
         check(std::abs(measured["cx"].toDouble()-48)<1 && std::abs(measured["equatorial_radius_px"].toDouble()-32)<2,"disk fit");
         check(QFileInfo::exists(path("grid.fits.geometry.json")),"measurement record");
+        auto small=[&](int cx,int radius,bool pair=false){
+            sms::Image src(260,276,1,.01f);
+            for(int y=0;y<src.h;++y)for(int x=0;x<src.w;++x)
+                if(std::hypot(x-cx,y-125)<=radius||(pair&&std::hypot(x-202,y-130)<=radius))src.at(x,y)=.9f;
+            const auto file=path(QString("small-%1-%2-%3.fits").arg(cx).arg(radius).arg(pair));
+            sms::writeFits(file.toStdWString(),src);
+            return file;
+        };
+        auto tiny=run("diskgrid",small(73,18),path("small-grid.fits"),{"body","海王星"});
+        check(tiny["small_disk_fit"].toBool()&&std::abs(tiny["cx"].toDouble()-73)<.5&&
+              std::abs(tiny["cy"].toDouble()-125)<.5&&std::abs(tiny["equatorial_radius_px"].toDouble()-18)<1.5,
+              "isolated small disk in a wide field");
+        const auto pair=small(73,18,true);
+        for(const QString& invalid:{small(90,2),small(13,18),pair})
+            run("diskgrid",invalid,path("invalid-grid.fits"),{},true);
+        auto manualGrid=run("diskgrid",pair,path("manual-grid.fits"),{"cx","202","cy","130","radius","17"});
+        check(manualGrid["cx"].toDouble()==202&&manualGrid["equatorial_radius_px"].toDouble()==17&&!manualGrid.contains("small_disk_fit"),
+              "manual disk must take precedence");
+        sms::Image nearby(135,140,1,.01f);
+        for(int y=0;y<nearby.h;++y)for(int x=0;x<nearby.w;++x)
+            if(std::hypot(x-61,y-77)<=7)nearby.at(x,y)=.84f;
+        nearby.at(69,77)=1.f;
+        sms::writeFits(path("nearby.fits").toStdWString(),nearby);
+        const auto resolved=run("diskgrid",path("nearby.fits"),path("nearby-grid.fits"));
+        check(resolved["small_disk_fit"].toBool()&&std::abs(resolved["cx"].toDouble()-61)<.5&&
+              std::abs(resolved["equatorial_radius_px"].toDouble()-7)<1.25,"nearby bright point shifted small disk fit");
         run("derotate",r,path("turned.fits"),geom+QStringList{"minutes","20"});
         auto turned=result("turned.fits");check(error(turned,mid)<.0015 && error(turned,mid)<error(early,mid)*.12,"feature longitude after rotation");
         run("derotate",r,path("identity.fits"),geom);check(result("identity.fits").p==early.p,"zero rotation must preserve pixels");
@@ -77,11 +113,23 @@ int main(int argc,char** argv){
         check(header.contains("DATE-OBS")&&header.contains(expectedUtc.toString("yyyy-MM-dd'T'HH:mm:ss").toLatin1())&&header.contains("TIMESYS"),"extracted UTC");
         run("extract-frame",ser,path("outside.fits"),{"number","4"},true);
         auto stats=run("derotate-stack",ser,path("stack.fits"),geom);
+        checkSpan(path("stack.fits"),original.timestamp(0),original.timestamp(2),original.timestamp(1));
         check(stats["time_source"]=="SER UTC" && stats["reference_frame_zero_based"]==1 && error(result("stack.fits"),mid)<.001,"unequal SER timestamps / reference");
         const auto timed=path("time-FITS");QDir().mkpath(timed);
         auto band=[&](int frame){return QDir(timed).filePath(QString("%1.fits").arg(frame));};
         for(int i=0;i<3;++i)run("extract-frame",ser,band(i),{"number",QString::number(i+1)});
         auto fs=run("derotate-stack",timed,path("fits-stack.fits"),geom);
+        checkSpan(path("fits-stack.fits"),original.timestamp(0),original.timestamp(2),original.timestamp(1));
+        // An interior exposure spans midnight. The last image was projected
+        // to a later reference epoch, outside the true capture interval.
+        const auto overlap=path("overlapping");QDir().mkpath(overlap);
+        const uint64_t epoch=sms::parseUtc("2026-11-29T00:00:00.1234567Z"),sec=10000000;
+        const auto inputPath=[&](int n){return QDir(overlap).filePath(QString("%1.fits").arg(n)).toStdWString();};
+        sms::writeFits(inputPath(1),early,sms::referenceObservation({},epoch-10*sec,"instant"));
+        sms::writeFits(inputPath(2),mid,sms::spanObservation({},epoch-90*sec,epoch+70*sec,epoch,"long exposure"));
+        sms::writeFits(inputPath(3),late,sms::spanObservation({},epoch+5*sec,epoch+6*sec,epoch+150*sec,"projected"));
+        run("derotate-stack",overlap,path("overlap.fits"),geom);
+        checkSpan(path("overlap.fits"),epoch-90*sec,epoch+70*sec,epoch);
         check(fs["time_source"]=="FITS UTC" && fs["reference_utc_ticks"]==stats["reference_utc_ticks"] &&
               result("fits-stack.fits").p==result("stack.fits").p,"nonuniform FITS stack matches SER");
         const auto calibration=path("calibrations.json");
@@ -141,6 +189,8 @@ int main(int argc,char** argv){
         check(sms::utcString(offset.ticks)=="2026-09-09T06:22:29.0160000","explicit-offset FITS from capture archive");
         writeSer(path("sparse.ser"),{early,early,mid,mid,late,late},{0,1,1200,1201,1680,1681});
         auto subset=run("derotate-stack",path("sparse.ser"),path("subset.fits"),geom+QStringList{"first","1","last","5","step","2"});
+        const sms::SerReader sparse(path("sparse.ser").toStdWString());
+        checkSpan(path("subset.fits"),sparse.timestamp(1),sparse.timestamp(5),sparse.timestamp(3));
         check(subset["reference_frame_zero_based"]==3 && subset["frames"]==3 && subset["source_frames"]==6 && result("subset.fits").p==result("stack.fits").p,"sparse times and selected frames");
         run("derotate-stack",ser,path("only-one.fits"),geom+QStringList{"first","2"},true);
         writeSer(path("bad.ser"),{early,mid,late},{0,1200,600});run("derotate-stack",path("bad.ser"),path("bad.fits"),geom,true);
@@ -148,6 +198,10 @@ int main(int argc,char** argv){
         run("derotate-stack",path("untimed.ser"),path("missing-time.fits"),geom,true);
         auto fallback=run("derotate-stack",path("untimed.ser"),path("interval.fits"),geom+QStringList{"interval","120"});
         check(fallback["time_source"]=="user interval" && fallback["interval_seconds"].toDouble()==120,"explicit frame cadence");
+        const auto manual=sms::readObservation(path("interval.fits").toStdWString());
+        check(!manual.ticks&&std::none_of(manual.cards.begin(),manual.cards.end(),[](const auto& c){
+            return c.starts_with("DATE-");
+        }),"manual cadence invented absolute timestamps");
         sms::Image blank(side,side);sms::writeFits(path("blank.fits").toStdWString(),blank);run("diskgrid",path("blank.fits"),path("bad-grid.fits"),{},true);
         run("autostf",path("blank.fits"),path("flat-stretch.fits"));check(result("flat-stretch.fits").p==blank.p,"uniform background");
         run("autostf",g,path("unmixed.fits"),{"blend","0"});check(result("unmixed.fits").p==mid.p,"zero stretch strength");

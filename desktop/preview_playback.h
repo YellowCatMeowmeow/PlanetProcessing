@@ -55,8 +55,8 @@ private:
     std::shared_ptr<Session> session;
     quint64 generation=0;
     std::optional<Request> presented;
-    int desired=0,count=0,delayMs=67;
-    double animationFps=0;
+    int desired=0,count=0;
+    double animationFps=0,delayMs=67,nextDueMs=0;
     bool playing=false,busy=false,inspect=false,native=false;
     QRect region;
 };

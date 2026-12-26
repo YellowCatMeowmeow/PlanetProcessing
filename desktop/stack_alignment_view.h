@@ -30,6 +30,7 @@ public:
     void setRequest(const QString& source,ProcessStep step,bool available=true);
     void setHistory(QUndoStack* history);
     std::function<QString(const QVector<QRect>*)> saveAlignment;
+    std::function<void(double)> setCenterThreshold;
     void clear();
 protected:
     void showEvent(QShowEvent*) override;
@@ -42,6 +43,8 @@ private:
         QVector<QRect> boxes;
         QRegion uncovered;
         double coverage=0;
+        double suggestedThreshold=0;
+        int suggestedCount=0;
         QString error;
     };
     void prepareReference();
@@ -65,7 +68,7 @@ private:
     QStackedWidget* pages;
     ImageView* view;
     QLabel *message,*count,*hint,*sampling;
-    QPushButton *reset,*retry;
+    QPushButton *reset,*retry,*background;
     QCheckBox *outlines,*gaps;
     QComboBox* mode;
     QToolButton *undo,*redo,*original;

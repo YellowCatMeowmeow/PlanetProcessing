@@ -3,12 +3,22 @@
 #include <QDir>
 #include <QDropEvent>
 #include <QFileInfo>
-#include <QInputDialog>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QLabel>
 #include <QMimeData>
 #include <QSignalBlocker>
-#include <QToolTip>
+#include <QStylePainter>
+#include <QVBoxLayout>
+#include <QWheelEvent>
 
 namespace {
+QString pastedPath(QString path){
+    path=path.trimmed();
+    if(path.size()>=2&&path.startsWith('"')&&path.endsWith('"'))path=path.mid(1,path.size()-2);
+    if(path.startsWith("file:",Qt::CaseInsensitive)&&QUrl(path).isLocalFile())path=QUrl(path).toLocalFile();
+    return QDir::fromNativeSeparators(path);
+}
 QString localPath(const QMimeData* mime){
     const auto urls=mime->urls();
     if(urls.size()!=1||!urls.front().isLocalFile())return {};
@@ -29,23 +39,65 @@ AssetInput::AssetInput(const Tool& tool,std::function<QString(const QString&)> n
     setObjectName("input");setProperty("tool",tool.id);setAcceptDrops(true);
     setPlaceholderText("选择或拖入素材");setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     setMinimumContentsLength(16);
+    setFocusPolicy(Qt::StrongFocus);
     setContextMenuPolicy(Qt::ActionsContextMenu);
-    auto* byPath=new QAction("输入素材路径…",this);addAction(byPath);
+    binding=new QAction(this);binding->setCheckable(true);
+    connect(binding,&QAction::triggered,this,[this](bool on){setPath(on?path():active,on);});
+    updateBinding();
+    auto* byPath=new QAction("输入素材路径…",this);byPath->setObjectName("enterAssetPath");addAction(byPath);
     connect(byPath,&QAction::triggered,this,[this]{
-        bool accepted=false;
-        const auto value=QInputDialog::getText(this,"输入素材路径","图像、录像或序列目录",QLineEdit::Normal,path(),&accepted).trimmed();
-        if(!accepted||value.isEmpty())return;
-        const auto absolute=QFileInfo(value).absoluteFilePath();
-        if(accepts(this->tool,absolute))setPath(absolute,true);
-        else QToolTip::showText(mapToGlobal(rect().bottomLeft()),"路径无效或素材类型不兼容",this);
+        QDialog dialog(this);dialog.setWindowTitle("输入素材路径");dialog.setMinimumWidth(420);
+        auto* layout=new QVBoxLayout(&dialog);
+        layout->addWidget(new QLabel("图像、录像或序列目录"));
+        auto* edit=new QLineEdit(QDir::toNativeSeparators(path()));edit->selectAll();layout->addWidget(edit);
+        auto* message=new QLabel;message->setWordWrap(true);layout->addWidget(message);
+        auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);layout->addWidget(buttons);
+        connect(edit,&QLineEdit::textChanged,message,&QLabel::clear);
+        connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+            const auto file=pastedPath(edit->text());
+            if(file.isEmpty()||!QFileInfo::exists(file))message->setText("找不到文件或目录，请检查路径。");
+            else if(!accepts(this->tool,QFileInfo(file).absoluteFilePath()))message->setText("素材类型与当前程序不兼容，请选择其他素材。");
+            else{dialog.accept();return;}
+            edit->setFocus();
+        });
+        if(dialog.exec()==QDialog::Accepted)setPath(QFileInfo(pastedPath(edit->text())).absoluteFilePath(),true);
     });
     connect(this,&QComboBox::activated,this,[this](int row){
         const auto value=itemData(row).toString();
-        held=!value.isEmpty();document=held&&resolveDocument?resolveDocument(value):nullptr;populate(held?value:active);
+        setPath(value.isEmpty()?active:value,!value.isEmpty());
     });
     connect(this,&QComboBox::currentIndexChanged,this,[this]{
-        setToolTip(path());emit pathChanged(path());
+        updateBinding();emit pathChanged(path());
     });
+}
+void AssetInput::paintEvent(QPaintEvent* event){
+    if(currentIndex()<0||isEditable()){QComboBox::paintEvent(event);return;}
+    QStyleOptionComboBox option;initStyleOption(&option);
+    const int width=style()->subControlRect(QStyle::CC_ComboBox,&option,QStyle::SC_ComboBoxEditField,this).width();
+    // Keep both the observation date and the output/channel suffix visible.
+    // Only elide the painted label, never the value, popup rows or accessibility text.
+    option.currentText=option.fontMetrics.elidedText(option.currentText,Qt::ElideMiddle,qMax(0,width-8));
+    QStylePainter painter(this);
+    painter.drawComplexControl(QStyle::CC_ComboBox,option);
+    painter.drawControl(QStyle::CE_ComboBoxLabel,option);
+}
+void AssetInput::wheelEvent(QWheelEvent* event){
+    if(!hasFocus()){event->ignore();return;}
+    QComboBox::wheelEvent(event);
+}
+void AssetInput::changeEvent(QEvent* event){
+    QComboBox::changeEvent(event);
+    if(binding&&event->type()==QEvent::EnabledChange)updateBinding();
+}
+void AssetInput::updateBinding(){
+    binding->setText(held?"已固定":"跟随");
+    binding->setChecked(held);
+    binding->setEnabled(isEnabled()&&(held||!path().isEmpty()));
+    const QString hint=held?"已固定输入，切换窗口不会更换素材。点击恢复跟随。":
+        "跟随当前选中的兼容素材。点击固定当前输入。";
+    binding->setToolTip(hint);
+    setToolTip(path().isEmpty()?hint:hint+"\n"+QDir::toNativeSeparators(path()));
 }
 void AssetInput::populate(const QString& selected){
     const auto before=path();
@@ -54,12 +106,14 @@ void AssetInput::populate(const QString& selected){
         clear();
         if(held)addItem("跟随当前素材");
         auto add=[this](const QString& path){
-            addItem(displayName(path),path);setItemData(count()-1,path,Qt::ToolTipRole);
+            const auto title=held&&document&&document->property("asset").toString()==path?
+                document->property("windowTitle").toString():QString();
+            addItem(title.isEmpty()?displayName(path):title,path);setItemData(count()-1,path,Qt::ToolTipRole);
         };
         for(const auto& path:paths)add(path);
         if(!selected.isEmpty()&&findData(selected)<0)add(selected);
         setCurrentIndex(selected.isEmpty()?-1:findData(selected));
-        setToolTip(selected);
+        updateBinding();
     }
     if(before!=path())emit pathChanged(path());
 }
@@ -91,11 +145,12 @@ FileParameter::FileParameter(const Field& spec,std::function<QString(const QStri
     setAcceptDrops(true);setClearButtonEnabled(true);setObjectName("file_"+field.key);
     setPlaceholderText(field.fileFilter.isEmpty()?(field.sequenceFile?"拖入图像或录像":"拖入图像或选择文件"):"拖入记录或选择文件");
     connect(this,&QLineEdit::textChanged,this,[this]{
-        if(text()!=boundLabel){boundLabel.clear();boundPath.clear();setToolTip({});}
+        // Qt undo restores the short label, so keep its path until a new file is bound.
+        setToolTip(text()==boundLabel?boundPath:QString());
         emit pathChanged();
     });
 }
-QString FileParameter::path() const{return text()==boundLabel?boundPath:text().trimmed();}
+QString FileParameter::path() const{return text()==boundLabel?boundPath:pastedPath(text());}
 void FileParameter::setPath(const QString& path){
     const auto before=this->path();
     boundPath=path.trimmed();boundLabel=boundPath.isEmpty()?QString():displayName(boundPath);
@@ -103,7 +158,9 @@ void FileParameter::setPath(const QString& path){
     setToolTip(boundPath);
     if(before!=boundPath)emit pathChanged();
 }
-void FileParameter::refreshName(){if(!boundPath.isEmpty())setPath(boundPath);}
+void FileParameter::refreshName(){
+    if(!boundPath.isEmpty()&&text()==boundLabel&&displayName(boundPath)!=boundLabel)setPath(boundPath);
+}
 QString FileParameter::droppedPath(const QMimeData* mime) const{
     const auto path=localPath(mime);
     if(path.isEmpty()||!acceptsFile(field,path))return {};

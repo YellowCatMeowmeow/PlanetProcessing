@@ -100,7 +100,7 @@ sms::Image rustSharpen(sms::Image image,const QString& op,const Params& p,const 
     if(p.value("edge-rind")=="1"){
         limb=rustLimb(resolvePlanetLimb(image,p,observation));
         options.limb=&limb;
-    }else if(op=="wavelet"){
+    }else if(op=="wavelet"||op=="wavelet-layers"){
         const auto geometry=resolveDerotatedLimb(p.value("source-file"),image.w,image.h,
             number(p,"limb-protection",8,0,64));
         if(geometry){

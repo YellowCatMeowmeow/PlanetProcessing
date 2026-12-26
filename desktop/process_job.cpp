@@ -390,6 +390,7 @@ ContainerRun::ContainerRun(QWidget* parent):QObject(parent){
             solarCheckpoint->completed.append(QJsonObject{{"input",QDir(solarCheckpoint->folder).relativeFilePath(next)},{"stamp",stamp}});
             if(!solarCheckpoint->save()){nextTarget("无法保存续跑记录，请检查缓存目录的剩余空间和写入权限");return;}
         }
+        if(stageCompleted)stageCompleted(tool,paths,reply);
         if(last)products.push_back({output,reply});
         else for(const auto& path:paths)pending.push_back({path,stepIndex+1,{},tool.id=="extract-channel"?path:channelSource});
         continueBranches();

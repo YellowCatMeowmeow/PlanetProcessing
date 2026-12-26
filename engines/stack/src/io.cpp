@@ -12,6 +12,7 @@
 #include <bit>
 #include <cwctype>
 #include <cerrno>
+#include <string_view>
 namespace sms {
 using Microsoft::WRL::ComPtr;
 static void check(HRESULT hr,const char* what){if(FAILED(hr)){std::ostringstream s;s<<what<<" (0x"<<std::hex<<uint32_t(hr)<<")";throw std::runtime_error(s.str());}}
@@ -68,6 +69,45 @@ static WicFrame openWic(IWICImagingFactory* factory,const fs::path& path,std::ve
     if(!w||!h||w>INT_MAX||h>INT_MAX||uint64_t(w)*h*channels>2000000000ULL)throw std::runtime_error("Invalid or excessively large image");
     return {std::move(frame),w,h,channels,paddedFloat?4:channels,floating};
 }
+namespace {
+// TIFF DateTime has neither a zone nor fractional seconds. Keep our UTC span
+// in the TIFF itself, independently of filenames and neighbouring reports.
+constexpr std::string_view stackTag="PlanetProcessing Stack UTC v1\nDATE-BEG=";
+std::string stackDescription(uint64_t begin,uint64_t end){
+    if(!validUtcTicks(begin)||!validUtcTicks(end)||begin>end)return {};
+    return std::string(stackTag)+utcString(begin)+"Z\nDATE-END="+utcString(end)+
+        "Z\nDATE-AVG="+utcString(begin+(end-begin)/2)+"Z";
+}
+bool isTiff(const fs::path& path){
+    const auto ext=path.extension().wstring();
+    return !_wcsicmp(ext.c_str(),L".tif")||!_wcsicmp(ext.c_str(),L".tiff");
+}
+Observation stackTime(IWICBitmapFrameDecode* frame){
+    ComPtr<IWICMetadataQueryReader> reader;
+    if(FAILED(frame->GetMetadataQueryReader(&reader)))return {};
+    PROPVARIANT value{};
+    const auto hr=reader->GetMetadataByName(L"/ifd/{ushort=270}",&value);
+    std::string tag;
+    if(SUCCEEDED(hr)&&value.vt==VT_LPSTR&&value.pszVal)
+        tag.assign(value.pszVal,strnlen_s(value.pszVal,256));
+    PropVariantClear(&value);
+    if(!tag.starts_with(stackTag))return {};
+    constexpr size_t length=27; // YYYY-MM-DDThh:mm:ss.fffffff
+    constexpr size_t offset=stackTag.size()+length+std::string_view("Z\nDATE-END=").size();
+    if(tag.size()<offset+length)return {};
+    const auto begin=parseUtc(tag.substr(stackTag.size(),length)),end=parseUtc(tag.substr(offset,length));
+    // Only accept a complete, canonical, internally consistent v1 tag.
+    if(tag!=stackDescription(begin,end))return {};
+    return spanObservation({},begin,end);
+}
+}
+Observation readFitsObservation(const fs::path&);
+Observation readObservation(const fs::path& path){
+    if(isFitsPath(path))return readFitsObservation(path);
+    if(!isTiff(path))return {};
+    ImageCodec codec;
+    return stackTime(openWic(codec.factory.Get(),path).frame.Get());
+}
 RasterInfo inspectRaster(const fs::path& path){
     if(isFitsPath(path))return inspectFits(path);
     ImageCodec codec;
@@ -80,6 +120,7 @@ Image readImageSampled(const fs::path& path,Observation* observation,RasterSize 
     std::vector<BYTE> staging;
     const auto [frame,w,h,channels,storageChannels,floating]=openWic(codec.factory.Get(),path,
         limit.w>0&&limit.h>0&&limit.w<=512&&limit.h<=512?&staging:nullptr);
+    if(observation&&isTiff(path))*observation=stackTime(frame.Get());
     original={int(w),int(h)};const auto size=original.fit(limit);Image image(size.w,size.h,channels);
     const uint64_t stride64=uint64_t(w)*storageChannels*(floating?sizeof(float):sizeof(uint16_t));
     if(stride64>UINT_MAX)throw std::runtime_error("Image row exceeds WIC size limit");
@@ -127,7 +168,8 @@ Image readImageSampled(const fs::path& path,Observation* observation,RasterSize 
     }
     return image;
 }
-static void writeWic(const fs::path& path,const Image& im,bool png,TiffCompression compression=TiffCompression::None){
+static void writeWic(const fs::path& path,const Image& im,bool png,TiffCompression compression=TiffCompression::None,
+                     const std::string& description={}){
     if(im.empty())throw std::runtime_error("Cannot save empty image");if(!path.parent_path().empty())fs::create_directories(path.parent_path());
     ImageCodec codec;
     auto* factory=codec.factory.Get();
@@ -141,6 +183,12 @@ static void writeWic(const fs::path& path,const Image& im,bool png,TiffCompressi
         if(!png){PROPBAG2 option{};option.pstrName=const_cast<wchar_t*>(L"TiffCompressionMethod");VARIANT v;VariantInit(&v);v.vt=VT_UI1;v.bVal=compression==TiffCompression::Lzw?WICTiffCompressionLZW:compression==TiffCompression::Zip?WICTiffCompressionZIP:WICTiffCompressionNone;check(props->Write(1,&option,&v),"Set TIFF compression");}
         check(frame->Initialize(props.Get()),"Initialize frame");check(frame->SetSize(im.w,im.h),"Set size");WICPixelFormatGUID fmt=im.c==1?GUID_WICPixelFormat16bppGray:GUID_WICPixelFormat48bppRGB;auto requested=fmt;check(frame->SetPixelFormat(&fmt),"Set 16-bit format");
         if(!IsEqualGUID(requested,fmt))throw std::runtime_error("Encoder does not support requested 16-bit format");
+        if(!description.empty()){
+            ComPtr<IWICMetadataQueryWriter> metadata;
+            check(frame->GetMetadataQueryWriter(&metadata),"Open TIFF stack metadata");
+            PROPVARIANT tag{};tag.vt=VT_LPSTR;tag.pszVal=const_cast<char*>(description.c_str());
+            check(metadata->SetMetadataByName(L"/ifd/{ushort=270}",&tag),"Write TIFF stack UTC");
+        }
         const size_t stride=size_t(im.w)*im.c;
         const int block=std::min(im.h,std::max(1,int(524288/stride)));
         std::vector<uint16_t> bytes(stride*block);
@@ -152,7 +200,9 @@ static void writeWic(const fs::path& path,const Image& im,bool png,TiffCompressi
         check(frame->Commit(),"Commit frame");check(encoder->Commit(),"Commit image");
     }catch(...){DeleteFileW(path.c_str());throw;}
 }
-void writeTiff(const fs::path& p,const Image& a,TiffCompression compression){writeWic(p,a,false,compression);}
+void writeTiff(const fs::path& p,const Image& a,TiffCompression compression,uint64_t firstUtc,uint64_t lastUtc){
+    writeWic(p,a,false,compression,stackDescription(firstUtc,lastUtc));
+}
 void writePng(const fs::path& p,const Image& a){writeWic(p,a,true);}
 void writeFits(const fs::path& path,const Image& im){
     writeFits(path,im,Observation{});
@@ -230,6 +280,7 @@ void writeAnalysis(const fs::path& path,const Analysis& a,const Options& o,const
     std::ofstream f(temp);if(!f)throw std::runtime_error("Cannot write analysis report");
     f<<std::setprecision(9)<<"{\n\"version\":\""<<version<<"\",\"source\":\""<<jsonEscape(utf8(s.source.wstring()))<<"\",\"width\":"<<s.w<<",\"height\":"<<s.h<<",\"bits\":"<<s.bits<<",\"color\":"<<s.color<<",\"source_frames\":"<<s.frames<<",\"analysis_seconds\":"<<a.seconds<<",\n";
     f<<"\"source_stamp\":\""<<s.sourceStamp<<"\",\n";
+    if(s.format=="SER")f<<"\"endian_corrected\":"<<(s.endianCorrected?"true":"false")<<",\n";
     f<<"\"prestack_filter\":{\"chroma_sigma_input_pixels\":"<<o.chromaPrefilter<<",\"cubic_supersampling\":"<<(o.cubicSupersampling?"true":"false")<<"},\n";
     f<<"\"capture_metadata\":"<<captureMetadataJson(readCaptureMetadata(s.source))<<",\n";
     auto boolean=[](bool value){return value?"true":"false";};

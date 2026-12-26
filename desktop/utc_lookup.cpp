@@ -22,7 +22,7 @@ void Workspace::locateByUtc(QMdiSubWindow* document){
     auto* status=new QLabel(QFileInfo(path).fileName());status->setTextFormat(Qt::PlainText);status->setWordWrap(true);status->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(status);
     auto* actions=new QHBoxLayout;layout->addLayout(actions);
     auto* refresh=new QPushButton("重读时间并跳帧");refresh->setObjectName("lookupRefresh");actions->addWidget(refresh);
-    refresh->setToolTip("如已修改 FITS 文件的时间信息，重新读取各帧的文件头");
+    refresh->setToolTip("外部修改过图像的拍摄时间时，重新读取各帧的文件头");
     refresh->setVisible(QFileInfo(path).suffix().compare("ser",Qt::CaseInsensitive)!=0);
     auto* search=new QPushButton("跳到匹配帧");search->setObjectName("lookupRun");actions->addWidget(search);
     auto* w=addWorkspaceWindow(pane);w->setAttribute(Qt::WA_DeleteOnClose);w->setProperty("utcLookupSource",path);

@@ -387,7 +387,8 @@ void PreviewWindow::markAnimationStale(QWidget* source){
     if(animationFps>0&&follows(source))setWindowTitle("预览 · 动态效果（参数已更改）");
 }
 void PreviewWindow::requestAlignmentPoints(const QString& path,const ProcessStep& step,QWidget* source,
-                                           std::function<QString(const QVector<QRect>*)> save){
+                                           std::function<QString(const QVector<QRect>*)> save,
+                                           std::function<void(double)> setCenterThreshold){
     if(!followsAlignment(source)||property("source").toString()!=path){
         requestJob(path,{step},source,false,true);
         if(!alignmentEditor){
@@ -403,6 +404,7 @@ void PreviewWindow::requestAlignmentPoints(const QString& path,const ProcessStep
     }
     alignmentEditor->setHistory(source->findChild<QUndoStack*>("alignmentHistory"));
     alignmentEditor->saveAlignment=std::move(save);
+    alignmentEditor->setCenterThreshold=std::move(setCenterThreshold);
     alignmentEditor->setRequest(path,step);
 }
 void PreviewWindow::resetAlignment(){

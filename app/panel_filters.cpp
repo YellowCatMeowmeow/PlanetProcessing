@@ -231,7 +231,7 @@ sms::Image polarization(sms::Image first,const Params& p){
     return out;
 }
 int fftSize(int n){return int(std::bit_ceil(unsigned(n)));}
-int reflect(int x,int n){if(n==1)return 0;const int period=2*n-2;x%=period;return x<n?x:period-x;}
+int reflect(int x,int n){if(n==1)return 0;const int period=2*n-2;x%=period;if(x<0)x+=period;return x<n?x:period-x;}
 sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
     if(spectrum)im=sms::gray(std::move(im));
     const double fx=number(p,"fx",.125,-.5,.5),fy=number(p,"fy",0,-.5,.5);
@@ -266,7 +266,16 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
             return im;
         }
     }
-    const int w=fftSize(im.w),h=fftSize(im.h);
+    // Preserve the existing frequency grid for saved recipes. With reflection
+    // enabled, extend both sides by about three spatial standard deviations.
+    const auto boundary=p.value("boundary","native");
+    if(boundary!="native"&&boundary!="reflect")throw std::runtime_error("未知傅里叶边界处理方式");
+    int margin=0;
+    if(!spectrum&&boundary=="reflect"){
+        for(const auto& peak:peaks)margin=std::max(margin,std::clamp(int(std::ceil(.48/peak.sigma)),8,128));
+    }
+    const int w=fftSize(im.w+2*margin),h=fftSize(im.h+2*margin);
+    const int left=margin?(w-im.w)/2:0,top=margin?(h-im.h)/2:0;
     std::vector<solar::Complex> bins(size_t(w)*h);
     std::vector<float> gain;
     if(!spectrum){
@@ -299,7 +308,7 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
         gain[0]=1;
     }
     for(int c=0;c<im.c;++c){
-        for(int y=0;y<h;++y)for(int x=0;x<w;++x)bins[size_t(y)*w+x]=im.at(reflect(x,im.w),reflect(y,im.h),c);
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x)bins[size_t(y)*w+x]=im.at(reflect(x-left,im.w),reflect(y-top,im.h),c);
         solar::fft2(bins,w,h,false);
         if(spectrum){
             sms::Image out(w,h,1);float peak=0;
@@ -311,7 +320,10 @@ sms::Image fourier(sms::Image im,bool spectrum,const Params& p){
         bool residual=p.value("show-removed")=="1";
         for(size_t i=0;i<bins.size();++i)bins[i]*=residual?1-gain[i]:gain[i];
         solar::fft2(bins,w,h,true);
-        for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x)im.at(x,y,c)=residual?.5f+bins[size_t(y)*w+x].real()*4:bins[size_t(y)*w+x].real();
+        for(int y=0;y<im.h;++y)for(int x=0;x<im.w;++x){
+            const auto value=bins[size_t(y+top)*w+x+left].real();
+            im.at(x,y,c)=residual?.5f+value*4:value;
+        }
     }
     return im;
 }

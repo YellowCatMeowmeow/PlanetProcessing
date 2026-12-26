@@ -1,6 +1,26 @@
 #include "effect_controls.h"
+#include "catalog.h"
 #include "container_drop_list.h"
 #include <QtWidgets>
+
+void describeEffectStep(QListWidgetItem* item,const Tool& tool,const QVariantMap& values,bool includeOutput){
+    QStringList edits;
+    for(const auto& field:tool.fields){
+        if((!includeOutput&&field.key=="sequence-output")||field.label.isEmpty()||!values.contains(field.key))continue;
+        auto value=values.value(field.key).toString();
+        if(value==field.initial.toString())continue;
+        const auto choice=field.choices.indexOf(value);
+        if(choice>=0&&!field.choiceLabels.value(choice).isEmpty())value=field.choiceLabels[choice];
+        if(field.file)value=QFileInfo(value).fileName();
+        if(value.size()>60)value=value.left(58)+"…";
+        edits<<field.label+"  "+(value.isEmpty()?"（空）":value);
+    }
+    QString name=tool.name;
+    if(!edits.isEmpty())name+="    "+edits.first();
+    if(edits.size()>1)name+=QString("  (+%1)").arg(edits.size()-1);
+    item->setText(name);
+    item->setToolTip(tool.name+"\n"+(edits.isEmpty()?QString("默认参数"):edits.join('\n')));
+}
 
 namespace {
 class EffectDelegate final : public QStyledItemDelegate {
@@ -88,11 +108,14 @@ class EffectControls final : public QObject {
     bool eventFilter(QObject* object,QEvent* event)override{
         if(object!=rows||(event->type()!=QEvent::KeyPress&&event->type()!=QEvent::ShortcutOverride))return false;
         auto* key=static_cast<QKeyEvent*>(event);
+        const auto code=key->key();const auto mods=key->modifiers()&~Qt::KeypadModifier;
         if(event->type()==QEvent::ShortcutOverride){
-            if(key->key()!=Qt::Key_F2||key->modifiers()!=Qt::NoModifier)return false;
+            const bool plain=mods==Qt::NoModifier&&(code==Qt::Key_F2||code==Qt::Key_S||code==Qt::Key_Delete||
+                                                   (code==Qt::Key_Escape&&!saved.isEmpty()));
+            const bool reorder=mods==Qt::AltModifier&&(code==Qt::Key_Up||code==Qt::Key_Down);
+            if(!plain&&!reorder&&!(mods==Qt::ControlModifier&&code==Qt::Key_D))return false;
             key->accept();return true;
         }
-        const auto code=key->key();const auto mods=key->modifiers();
         if(mods==Qt::NoModifier&&code==Qt::Key_F2){if(!key->isAutoRepeat())rename();}
         else if(mods==Qt::NoModifier&&code==Qt::Key_S){if(!key->isAutoRepeat())toggle();}
         else if(mods==Qt::ControlModifier&&code==Qt::Key_D){if(!key->isAutoRepeat())duplicate();}

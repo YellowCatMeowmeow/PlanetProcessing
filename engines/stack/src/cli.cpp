@@ -290,7 +290,7 @@ int wmain(int argc,wchar_t** argv){
             }
             return 0;
         }
-        if(command=="inspect"){auto& x=input().info;std::cout<<"{\"width\":"<<x.w<<",\"height\":"<<x.h<<",\"bits\":"<<x.bits<<",\"color\":"<<x.color<<",\"endian\":"<<x.endian<<",\"frames\":"<<x.frames<<",\"bytes\":"<<x.fileBytes<<",\"format\":\""<<jsonEscape(x.format)<<"\",\"nominal_fps\":"<<x.nominalFps<<",\"timestamps\":"<<(x.hasTimestamps?"true":"false")<<",\"observer\":\""<<jsonEscape(x.observer)<<"\",\"instrument\":\""<<jsonEscape(x.instrument)<<"\",\"capture_metadata\":"<<captureMetadataJson(readCaptureMetadata(x.source))<<"}\n";return 0;}
+        if(command=="inspect"){auto& x=input().info;std::cout<<"{\"width\":"<<x.w<<",\"height\":"<<x.h<<",\"bits\":"<<x.bits<<",\"color\":"<<x.color<<",\"endian\":"<<x.endian<<",\"endian_corrected\":"<<(x.endianCorrected?"true":"false")<<",\"frames\":"<<x.frames<<",\"bytes\":"<<x.fileBytes<<",\"format\":\""<<jsonEscape(x.format)<<"\",\"nominal_fps\":"<<x.nominalFps<<",\"timestamps\":"<<(x.hasTimestamps?"true":"false")<<",\"observer\":\""<<jsonEscape(x.observer)<<"\",\"instrument\":\""<<jsonEscape(x.instrument)<<"\",\"capture_metadata\":"<<captureMetadataJson(readCaptureMetadata(x.source))<<"}\n";return 0;}
         if(command=="reference-preview"){
             if(!explicitOutput)throw std::runtime_error("Specify --output for the reference preview");
             auto& s=input();

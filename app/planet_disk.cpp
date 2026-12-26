@@ -42,8 +42,33 @@ struct Disk {
         return {cx+u*cosP+v*sinP,cy+u*sinP-v*cosP};
     }
 };
+// A distant planet can cover less than the normal 3% limb cut. Only accept
+// the small-object fit for a single resolved disk surrounded by dark sky.
+solar::Disk isolatedPlanet(const solar::Image& mono){
+    const auto d=solar::detectDisk(mono,true);
+    if(!d.valid)return {};
+    if(d.r<6)throw std::runtime_error("候选盘面半径不足 6 px，请使用原分辨率图像或手动设置圆心和赤道半径");
+    if(std::min({d.x,d.y,mono.w-1-d.x,mono.h-1-d.y})<d.r*1.25)return {};
+    const double area=sms::pi*d.r*d.r;
+    if(area>mono.p.size()*.035)return {};
+    std::array<float,48> inner{},sky{};
+    for(int i=0;i<int(inner.size());++i){
+        const double angle=2*sms::pi*i/inner.size();
+        auto sample=[&](double scale){
+            return mono.at(int(std::lround(d.x+scale*d.r*std::cos(angle))),
+                           int(std::lround(d.y+scale*d.r*std::sin(angle))));
+        };
+        inner[i]=sample(.7);sky[i]=sample(1.25);
+    }
+    std::sort(inner.begin(),inner.end());std::sort(sky.begin(),sky.end());
+    if(inner[5]<=sky[42]+1.e-6f)return {};
+    const double cut=(inner[5]+sky[42])*.5;
+    const auto bright=std::count_if(mono.p.begin(),mono.p.end(),[cut](float v){return v>cut;});
+    return bright>=.65*area&&bright<=1.6*area?d:solar::Disk{};
+}
 Disk geometry(const sms::Image& im,const Params& p,bool saturn,QJsonObject* record=nullptr){
     double x=number(p,"cx",-1,-1,64000),y=number(p,"cy",-1,-1,64000),r=number(p,"radius",0,0,64000);
+    bool smallFit=false;
     const double ratio=number(p,"ratio",1,.5,1),pa=number(p,"pa",0,-180,180),lat=number(p,"latitude",0,-90,90);
     if(x<0||y<0||r==0){
         const auto ring=saturn?fitSaturnOutline(im,ratio,pa*rad,true):std::optional<SaturnOutline>{};
@@ -53,7 +78,11 @@ Disk geometry(const sms::Image& im,const Params& p,bool saturn,QJsonObject* reco
             if(r==0)r=ring->radius;
         }else{
             solar::Image mono;mono.w=im.w;mono.h=im.h;mono.p=sms::gray(im).p;
-            const auto detected=solar::detectDisk(mono);
+            auto detected=solar::detectDisk(mono);
+            if(!detected.valid&&!saturn){
+                detected=isolatedPlanet(mono);
+                smallFit=detected.valid;
+            }
             if(!detected.valid)throw std::runtime_error("无法自动拟合完整盘缘，请载入盘面测量，或在预览中设置圆心和赤道半径");
             if(x<0)x=detected.x;if(y<0)y=detected.y;if(r==0)r=detected.r;
         }
@@ -61,6 +90,7 @@ Disk geometry(const sms::Image& im,const Params& p,bool saturn,QJsonObject* reco
     if(x>=im.w||y>=im.h||r<1)throw std::runtime_error("圆心超出图像或半径小于 1 px");
     if(record)*record={{"cx",x},{"cy",y},{"equatorial_radius_px",r},{"apparent_polar_radius_px",r*ratio},
         {"north_clockwise_deg",pa},{"disk_center_latitude_deg",lat},{"width",im.w},{"height",im.h}};
+    if(record&&smallFit)(*record)["small_disk_fit"]=true;
     return {x,y,r,r*ratio,std::cos(pa*rad),std::sin(pa*rad),std::cos(lat*rad),std::sin(lat*rad)};
 }
 double radiansPerMinute(const Params& p){
@@ -340,7 +370,41 @@ sms::Image planetImage(sms::Image image,const QString& op,const Params& p,sms::O
     return out;
 }
 
-sms::Image derotateStack(const QString& source,const Params& p,QJsonObject& record){
+namespace {
+uint64_t observationBoundary(const sms::Observation& observation,std::string_view key){
+    for(const auto& card:observation.cards)if(card.starts_with(key)){
+        const auto begin=card.find('\'');
+        const auto end=begin==std::string::npos?begin:card.find('\'',begin+1);
+        if(end!=std::string::npos){
+            const auto ticks=sms::parseUtc(card.substr(begin+1,end-begin-1));
+            if(sms::validUtcTicks(ticks))return ticks;
+        }
+    }
+    return observation.ticks;
+}
+
+// Input stacks can overlap and a previous derotation may have used an
+// explicit reference epoch outside its capture interval.
+struct ExposureSpan {
+    uint64_t first=UINT64_MAX,last=0;
+    void add(uint64_t begin,uint64_t end){
+        first=std::min(first,begin);
+        last=std::max(last,end);
+    }
+    void add(const sms::Observation& observation){
+        const auto begin=observationBoundary(observation,"DATE-BEG");
+        const auto end=observationBoundary(observation,"DATE-END");
+        if(begin<=end)add(begin,end);
+        else add(observation.ticks,observation.ticks);
+    }
+    void describe(QJsonObject& record)const{
+        record["date_begin"]=QString::fromStdString(sms::utcString(first));
+        record["date_end"]=QString::fromStdString(sms::utcString(last));
+    }
+};
+}
+
+sms::Image derotateStack(const QString& source,const Params& p,QJsonObject& record,sms::Observation& outputTime){
     sms::SerReader reader(source.toStdWString());
     sms::Options selection;
     auto integer=[&](const QString& name,int initial,int lo,int hi){
@@ -356,13 +420,14 @@ sms::Image derotateStack(const QString& source,const Params& p,QJsonObject& reco
     if(count<2)throw std::runtime_error("自转叠加至少需要两帧，请调整范围或步长");
     const uint32_t ref=indices[count/2];const double rate=radiansPerMinute(p);
     double dt=number(p,"interval",0,0,86400);
-    const bool fitsTimes=dt==0 && sms::isFitsPath(reader.imagePath(ref));
-    const bool ticks=dt==0 && (reader.info.hasTimestamps || fitsTimes);
+    const auto referenceTime=sms::readObservation(reader.imagePath(ref));
+    const bool fits=sms::isFitsPath(reader.imagePath(ref));
+    const bool imageTimes=dt==0 && (fits||referenceTime.ticks);
+    const bool ticks=dt==0 && (reader.info.hasTimestamps || imageTimes);
     if(!ticks&&dt==0 && reader.info.nominalFps>0)dt=1./reader.info.nominalFps;
     if(!ticks && !(dt>0))throw std::runtime_error("素材没有帧时间，请输入相邻图像中点之间的秒数");
-    const auto referenceTime=sms::readObservation(reader.imagePath(ref));
-    const auto refTicks=fitsTimes?referenceTime.ticks:reader.timestamp(ref);
-    if(fitsTimes&&!refTicks)throw std::runtime_error("参考 FITS 缺少可用 UTC，请核对 DATE-AVG、DATE-OBS、TIMESYS，或指定帧间隔");
+    const auto refTicks=imageTimes?referenceTime.ticks:reader.timestamp(ref);
+    if(imageTimes&&!refTicks)throw std::runtime_error("参考 FITS 缺少可用 UTC，请核对 DATE-AVG、DATE-OBS、TIMESYS，或指定帧间隔");
     const bool saturn=observationBody(p.value("body"))=="Saturn";
     auto reference=reader.frame(ref);const auto outDisk=geometry(reference,p,saturn,&record);
     sms::Image sum(reference.w,reference.h,reference.c);std::vector<float> weights(size_t(sum.w)*sum.h);
@@ -385,13 +450,22 @@ sms::Image derotateStack(const QString& source,const Params& p,QJsonObject& reco
     }
     const bool fixed=number(p,"cx",-1,-1,64000)>=0 && number(p,"cy",-1,-1,64000)>=0 && number(p,"radius",0,0,64000)>0;
     uint64_t previous=0,first=0;
+    ExposureSpan span;
     pp::workProgress("序列自转校正与叠加",0,count);
     for(size_t ordinal=0;ordinal<count;++ordinal){
         const auto i=indices[ordinal];
         double seconds=(double(ref)-i)*dt;
         if(ticks){
-            const auto t=i==ref?refTicks:fitsTimes?sms::readObservation(reader.imagePath(i)).ticks:reader.timestamp(i);
-            if(!t || t<previous)throw std::runtime_error("素材时间戳缺失或倒序，请核对顺序，或明确指定帧间隔");
+            uint64_t t;
+            if(imageTimes){
+                const auto time=i==ref?referenceTime:sms::readObservation(reader.imagePath(i));
+                t=time.ticks;
+                span.add(time);
+            }else{
+                t=reader.timestamp(i);
+                span.add(t,t);
+            }
+            if(!sms::validUtcTicks(t)||t<previous)throw std::runtime_error("素材时间戳缺失或倒序，请核对顺序，或明确指定帧间隔");
             if(!ordinal)first=t;previous=t;seconds=(refTicks>=t?double(refTicks-t):-double(t-refTicks))/1e7;
         }
         sms::Image loaded;if(i!=ref)loaded=reader.frame(i);
@@ -417,12 +491,19 @@ sms::Image derotateStack(const QString& source,const Params& p,QJsonObject& reco
     record["frames"]=qint64(count);record["reference_frame_zero_based"]=qint64(ref);
     record["first_frame_zero_based"]=qint64(indices.front());record["last_frame_zero_based"]=qint64(indices.back());
     record["source_frames"]=qint64(reader.info.frames);record["step"]=selection.step;
-    record["time_source"]=fitsTimes?"FITS UTC":ticks?"SER UTC":p.value("interval").toDouble()>0?"user interval":"video fps";
-    if(fitsTimes)record["reference_time_keyword"]=QString::fromStdString(referenceTime.basis);
+    record["time_source"]=imageTimes?(fits?"FITS UTC":"TIFF UTC"):ticks?"SER UTC":p.value("interval").toDouble()>0?"user interval":"video fps";
+    if(imageTimes)record["reference_time_keyword"]=QString::fromStdString(referenceTime.basis);
     if(refTicks||referenceTime.ticks)record["reference_utc_ticks"]=QString::number(refTicks?refTicks:referenceTime.ticks);
     record["rotation_degrees_per_minute"]=rate/rad;
-    if(ticks){record["first_utc_ticks"]=QString::number(first);record["last_utc_ticks"]=QString::number(previous);}
-    if(!ticks)record["interval_seconds"]=dt;
+    if(ticks){
+        record["first_utc_ticks"]=QString::number(first);record["last_utc_ticks"]=QString::number(previous);
+        span.describe(record);
+        outputTime=sms::spanObservation(referenceTime,span.first,span.last,refTicks,"derotation reference frame");
+    }else{
+        // A manual cadence doesn't establish the absolute start or end.
+        record["interval_seconds"]=dt;
+        outputTime=sms::referenceObservation(referenceTime,refTicks?refTicks:referenceTime.ticks,"stack reference");
+    }
     return reference;
 }
 
@@ -438,7 +519,7 @@ struct CalibratedFrame {
 sms::Observation stackObservation(const QString& path,sms::Observation obs){
     obs=derotationObservation(path,std::move(obs));
     if(sms::validUtcTicks(obs.ticks))return obs;
-    throw std::runtime_error("缺少曝光中点 UTC。请使用带时间的 FITS 或保留原录像的采集记录");
+    throw std::runtime_error("缺少曝光中点 UTC。请使用带时间的 FITS、工作台叠加的带时间 TIFF，或保留原录像的采集记录");
 }
 
 void accumulateProjection(const sms::Image& image,const Disk& shape,const Turn& turn,const Surface& surface,
@@ -618,16 +699,20 @@ QJsonObject derotateWindows(const QString& source,const QString& output,const Pa
             Disk destinationDisk=canvas;
             destinationDisk.cosB=middle.shape.cosB;destinationDisk.sinB=middle.shape.sinB;
             auto combined=mergeCalibrated(window,destinationDisk,width/2,middle.meridian,mirror?-1.:1.);
-            auto observation=middle.time;
+            ExposureSpan span;
+            for(const auto& frame:window)span.add(frame.time);
+            auto observation=sms::spanObservation(middle.time,span.first,span.last,middle.time.ticks,"derotation window center frame");
             observation.object=body.toStdString();
             std::erase_if(observation.cards,[](const std::string& card){return card.starts_with("OBJECT  ");});
             auto objectCard="OBJECT  = '"+observation.object+"'";
             objectCard.resize(80,' ');
             observation.cards.push_back(std::move(objectCard));
             sms::writeFits(staged.filePath(name).toStdWString(),combined,observation);
-            products.append(QJsonObject{{"file",name},{"first_frame",qint64(i+2-width)},{"reference_frame",qint64(i+1-width/2)},
+            QJsonObject product{{"file",name},{"first_frame",qint64(i+2-width)},{"reference_frame",qint64(i+1-width/2)},
                 {"last_frame",qint64(i+1)},{"utc",QString::fromStdString(sms::utcString(middle.time.ticks))},
-                {"central_meridian_west_deg",middle.meridian}});
+                {"central_meridian_west_deg",middle.meridian}};
+            span.describe(product);
+            products.append(product);
             window.pop_front();
         }
         if(pp::progressSample(i+1,total))pp::workProgress("逐张定圆心与滑窗自转叠加",i+1,total);
@@ -809,18 +894,6 @@ std::vector<double> frameWeights(const Params& p,size_t count){
     return weights;
 }
 
-uint64_t observationBoundary(const sms::Observation& observation,std::string_view key){
-    for(const auto& card:observation.cards)if(card.starts_with(key)){
-        const auto begin=card.find('\'');
-        const auto end=begin==std::string::npos?begin:card.find('\'',begin+1);
-        if(end!=std::string::npos){
-            const auto ticks=sms::parseUtc(card.substr(begin+1,end-begin-1));
-            if(sms::validUtcTicks(ticks))return ticks;
-        }
-    }
-    return observation.ticks;
-}
-
 sms::Image readCalibratedImage(const RotationInput& input){
     const QFileInfo file(input.path);
     const auto path=input.path.toStdWString();
@@ -956,16 +1029,16 @@ QJsonObject derotateCombine(const QString& source,const QString& output,const Pa
     const auto weights=frameWeights(p,inputs.size());
     const auto body=inputs.front().calibration["body"].toString();
     const auto darkening=number(p,"limb-darkening",.9,.01,1);
-    uint64_t first=UINT64_MAX,last=0;
+    ExposureSpan span;
     std::vector<uint64_t> ticks;
     ticks.reserve(inputs.size());
     for(size_t i=0;i<inputs.size();++i){
         const auto& observation=inputs[i].time;
         ticks.push_back(observation.ticks);
         if(weights[i]<=0)continue;
-        first=std::min({first,observation.ticks,observationBoundary(observation,"DATE-BEG")});
-        last=std::max({last,observation.ticks,observationBoundary(observation,"DATE-END")});
+        span.add(observation);
     }
+    const auto [first,last]=span;
     const auto utc=p.value("reference-utc").trimmed();
     const auto reference=derotationReference(ticks,weights,utc);
     if(!sms::validUtcTicks(reference))throw std::runtime_error("参考 UTC 无效，请用 ISO 8601 时间（例如 2026-11-30T23:40:49Z）");

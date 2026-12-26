@@ -419,6 +419,8 @@ void Workspace::openAsset(const QString& path,bool recordRecent,bool asCopy){
         QString details=QString("%1 × %2   ·   %3").arg(meta["width"].toInt()).arg(meta["height"].toInt())
             .arg(meta["channels"].toInt()==3?"RGB":"单色");
         if(count>1)details+=QString("   ·   共 %1 帧").arg(count);
+        if(meta["endian_corrected"].toBool())details+="   ·   已校正 SER 字节序";
+        window->setProperty("endianCorrected",meta["endian_corrected"].toBool());
         // Keep the shortcut when playback crosses an untimed member of a mixed sequence.
         if(sequence&&meta["has_frame_utc"].toBool())locate->setProperty("timedSource",file.filePath());
         const bool canLocate=sequence&&locate->property("timedSource")==file.filePath();
@@ -615,34 +617,79 @@ void Workspace::syncLinkedViews(QMdiSubWindow* source,const QVariantMap& state){
 }
 void Workspace::exportImage(){
     auto source=selectedAsset();if(!isImage(source)){note("请先激活一幅静态图像");return;}
-    auto name=QFileDialog::getSaveFileName(this,"图像另存为",QDir(resultsDir).filePath(QFileInfo(source).completeBaseName()+".tif"),"16 位 TIFF (*.tif);;浮点 FITS (*.fits);;16 位 PNG (*.png);;有损 JPEG (*.jpg *.jpeg)");
-    if(name.isEmpty())return;
-    if(auto* w=currentDocument();w&&w->property("manifest").isValid()){
-        if(QMessageBox::question(this,"导出可见合成","透明区域将填充黑色，JPEG 为有损格式。继续导出？")!=QMessageBox::Yes)return;
-        source=visibleSource(w);if(source.isEmpty())return;
+    auto* doc=currentDocument();
+    auto stem=doc?doc->property("assetAlias").toString().trimmed():QString();
+    if(stem.isEmpty())stem=QFileInfo(source).completeBaseName();
+    else stem.remove(QRegularExpression(R"(\.(?:tiff?|fits?|fts|png|jpe?g|bmp)$)",QRegularExpression::CaseInsensitiveOption));
+    stem.replace(QRegularExpression(R"([\\/:*?"<>|\x00-\x1f])"),"_");
+    if(stem.isEmpty())stem="image";
+    const bool layered=doc&&doc->property("manifest").isValid();
+    if(layered){
+        source=visibleSource(doc);
+        if(source.isEmpty())return; // Materialization reports the failing layer.
+    }
+    const QStringList filters{"16 位 TIFF (*.tif *.tiff)","浮点 FITS (*.fits *.fit *.fts)","16 位 PNG (*.png)","有损 JPEG (*.jpg *.jpeg)"};
+    const QStringList extensions{"tif","fits","png","jpg"};
+    const QHash<QString,int> formats{{"tif",0},{"tiff",0},{"fits",1},{"fit",1},{"fts",1},{"png",2},{"jpg",3},{"jpeg",3}};
+    auto folder=settings.value("imageExport/directory").toString();
+    if(folder.isEmpty()||!QFileInfo(folder).isDir())folder=resultsDir;
+    const auto previous=settings.value("imageExport/format","tif").toString();
+    QFileDialog picker(this,"图像另存为",folder,filters.join(";;"));
+    picker.setAcceptMode(QFileDialog::AcceptSave);
+    picker.selectNameFilter(filters.at(formats.value(previous,0)));
+    picker.selectFile(stem);
+    QString name;
+    int format=-1;
+    for(;;){
+        if(picker.exec()!=QDialog::Accepted)return;
+        name=picker.selectedFiles().value(0);
+        if(name.isEmpty())return;
+        const QFileInfo typed(name);
+        const auto suffix=typed.suffix().toLower();
+        format=formats.value(suffix,-1);
+        if(format>=0&&typed.fileName()!=stem)break;
+        if(typed.fileName()!=stem&&QStringList{"bmp","gif","webp","avif","heic","jp2","exr","xisf","ser","mp4","avi"}.contains(suffix)){
+            QMessageBox::warning(this,"不支持此格式","请选择 TIFF、FITS、PNG 或 JPEG。");
+            continue;
+        }
+        // Dots in exposure times and revision labels are part of the name.
+        format=qMax(0,int(filters.indexOf(picker.selectedNameFilter())));
+        name+="."+extensions[format];
+        if(!QFileInfo::exists(name)||QMessageBox::question(this,"覆盖文件",QString("目标文件已存在，是否覆盖？\n%1").arg(QDir::toNativeSeparators(name)),
+            QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes)break;
+    }
+    if(layered){
+        const auto warning=format==3?"透明区域将填充黑色，JPEG 为有损格式。继续导出？":"透明区域将填充黑色。继续导出？";
+        if(QMessageBox::question(this,"导出可见合成",warning)!=QMessageBox::Yes)return;
     }
     const QFileInfo target(name);
     const bool overwrite=target.exists();
-    const QString destination=overwrite?target.dir().filePath("."+target.completeBaseName()+"-"+QUuid::createUuid().toString(QUuid::Id128).left(8)+"."+target.suffix()):name;
+    const QString destination=target.dir().filePath(".pp-export-"+QUuid::createUuid().toString(QUuid::Id128)+"."+target.suffix());
     auto* proc=worker(this);
-    connect(proc,&QProcess::finished,this,[this,proc,name,destination,overwrite](int code,QProcess::ExitStatus status){
+    connect(proc,&QProcess::finished,this,[this,proc,name,destination,overwrite,ext=extensions[format]](int code,QProcess::ExitStatus status){
+        proc->deleteLater();
         if(code||status!=QProcess::NormalExit){
             QFile::remove(destination);
             note("导出失败  "+QString::fromUtf8(proc->readAllStandardError()).trimmed());
-        }else if(overwrite){
+            return;
+        }
+        if(overwrite&&QFileInfo::exists(name)){
             const QString backup=name+".bak-"+QUuid::createUuid().toString(QUuid::Id128).left(8);
             bool replaced=QFile::rename(name,backup);
             if(replaced&&QFile::rename(destination,name))QFile::remove(backup);
             else{
-                if(replaced)QFile::rename(backup,name);
                 QFile::remove(destination);
-                note("无法覆盖目标文件  "+name);
-                proc->deleteLater();return;
+                if(replaced&&!QFile::rename(backup,name))note("无法恢复目标文件，原文件保存在  "+backup);
+                else note("无法覆盖目标文件  "+name);
+                return;
             }
-            note("已保存  "+name);
-        }else note("已保存  "+name);
-        proc->deleteLater();
+        }else if(!QFile::rename(destination,name)){
+            QFile::remove(destination);note("无法保存，请检查文件名或目标是否已存在  "+name);return;
+        }
+        settings.setValue("imageExport/directory",QFileInfo(name).absolutePath());
+        settings.setValue("imageExport/format",ext);
+        note("已保存  "+name);
     });
-    connect(proc,&QProcess::errorOccurred,this,[this,proc,destination,overwrite](QProcess::ProcessError e){if(e==QProcess::FailedToStart){if(overwrite)QFile::remove(destination);note(proc->errorString());proc->deleteLater();}});
+    connect(proc,&QProcess::errorOccurred,this,[this,proc](QProcess::ProcessError e){if(e==QProcess::FailedToStart){note(proc->errorString());proc->deleteLater();}});
     proc->start(executable("pp_image"),{"convert",source,destination});
 }

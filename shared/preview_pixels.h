@@ -53,11 +53,42 @@ inline std::vector<Span> spans(int input,int output) {
 }
 }
 
+// The SER header and row pitch can both be unaligned. Copy into Qt-owned
+// storage so the bitmap also survives closing the mapped video cache.
+inline QImage packedRgbPreview(std::span<const uint8_t> packed,QSize size){
+    if(size.isEmpty()||packed.empty()||packed.size()!=size_t(size.width())*size.height()*3)return {};
+    QImage image(size,QImage::Format_RGB888);
+    if(image.isNull())throw std::runtime_error("Cannot allocate preview");
+    const auto bytes=size_t(size.width())*3;
+    for(int y=0;y<size.height();++y)std::copy_n(packed.data()+bytes*y,bytes,image.scanLine(y));
+    return image;
+}
+
 inline QImage previewPixels(const sms::Image& image,QSize size,PreviewStf stf={},
                             const std::atomic<bool>* cancelled=nullptr) {
     if(image.empty()||(image.c!=1&&image.c!=3)||!stf.valid())throw std::runtime_error("Invalid image or display STF");
     QImage bitmap(size,QImage::Format_RGB888);
     if(bitmap.isNull())throw std::runtime_error("Cannot allocate preview");
+    if(size.width()==image.w&&size.height()==image.h&&stf.shadows==0&&stf.midtones==.5&&stf.highlights==1){
+        // Movie and SER playback already supply the target raster. No
+        // resampling, channel mixing or STF is needed for this common case.
+        auto* data=bitmap.bits();
+        const auto stride=bitmap.bytesPerLine();
+        const auto asByte=[](float v){return v>0?uchar(v>=1?255:v*255.+.5):uchar(0);};
+        #pragma omp parallel for if(image.w*image.h>200000)
+        for(int y=0;y<image.h;++y){
+            if(cancelled&&cancelled->load(std::memory_order_relaxed))continue;
+            auto* out=data+y*stride;
+            const auto* src=image.p.data()+size_t(y)*image.w*image.c;
+            if(image.c==3){
+                for(int x=0;x<image.w*3;++x)out[x]=asByte(src[x]);
+            }else{
+                for(int x=0;x<image.w;++x)out[x*3]=out[x*3+1]=out[x*3+2]=asByte(src[x]);
+            }
+        }
+        if(cancelled&&cancelled->load(std::memory_order_relaxed))throw std::runtime_error("Preview cancelled");
+        return bitmap;
+    }
     const auto columns=preview_detail::spans(image.w,size.width());
     const auto rows=preview_detail::spans(image.h,size.height());
     const bool reduce=size.width()<image.w||size.height()<image.h;

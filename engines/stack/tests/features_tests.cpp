@@ -31,6 +31,66 @@ int main(){try{
                "Mixed-size sequence must identify the current and expected dimensions");
         expect(CoGetContextToken(&context)==before,"WIC operations must restore the caller's COM initialization state");
     }
+    {
+        const auto start=parseUtc("2026-11-28T23:59:59.9999989"),end=start+51;
+        const auto mid=start+25;
+        Image pixels(65,57,3,.21f);pixels.at(1,3,2)=.89f;
+        writeTiff(dir/"untimed.tif",pixels);
+        const auto untimed=readImage(dir/"untimed.tif");
+        expect(!readObservation(dir/"untimed.tif").ticks,"Ordinary TIFF gained an observation");
+        writeTiff(dir/"inverted.tif",pixels,TiffCompression::None,end,start);
+        expect(!readObservation(dir/"inverted.tif").ticks,"Inverted exposure range was accepted");
+        const auto seq=dir/"timed";
+        for(int i=0;i<3;++i){
+            const auto file=seq/(std::to_string(i)+".TIFF");
+            writeTiff(file,pixels,TiffCompression(i),start+i*60,end+i*60);
+            Observation meta;
+            expect(readImage(file,&meta).p==untimed.p,"Stack time changed TIFF samples");
+            expect(meta.ticks==mid+i*60&&readObservation(file).ticks==meta.ticks&&
+                   meta.cards==spanObservation({},start+i*60,end+i*60).cards,
+                   "Stack TIFF must retain the exact UTC span and midpoint across midnight");
+        }
+        SerReader(seq).exportSer(dir/"from-tiff.ser",{1,0,2});
+        SerReader subset(dir/"from-tiff.ser");
+        expect(subset.info.hasTimestamps&&subset.timestamp(0)==mid+60&&subset.timestamp(1)==mid&&
+               subset.timestamp(2)==mid+120,"TIFF export must preserve UTC in selected order");
+        std::ifstream original(seq/"0.TIFF",std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(original)),{});
+        for(const std::string field:{"UTC v1","DATE-AVG="}){
+            auto copy=bytes;const auto pos=copy.find(field);
+            expect(pos!=std::string::npos,"Missing stack tag");
+            copy[pos+field.size()-1]='9';
+            const auto target=dir/(field+".tif");
+            std::ofstream(target,std::ios::binary).write(copy.data(),copy.size());
+            expect(!readObservation(target).ticks&&readImage(target).p==untimed.p,
+                   "Unknown or malformed tag must be ignored without changing pixels");
+        }
+    }
+    {
+        // Odd dimensions cross the parallel row threshold and exercise Bayer edges.
+        std::vector<Image> planes;
+        for(int i=0;i<3;++i){
+            Image frame(513,395);
+            for(int y=0;y<frame.h;++y)for(int x=0;x<frame.w;++x)
+                frame.at(x,y)=.35f+.18f*std::sin(.037f*(x-i)+.071f*y)+.2f*std::cos(.00063f*(x-i)*y)+.1f*i;
+            planes.push_back(std::move(frame));
+        }
+        writeSer(dir/"reference-rows.ser",planes,8);
+        SerReader source(dir/"reference-rows.ser");
+        Options opts;
+        opts.threads=1;opts.referenceFrames=3;opts.referenceIndex=1;
+        opts.target=Options::Target::Surface;opts.resampling=Resampling::Cubic;
+        const auto serial=Pipeline(source,opts).buildReference();
+        for(int threads:{2,0}){
+            opts.threads=threads;
+            const auto parallel=Pipeline(source,opts).buildReference();
+            expect(parallel.reference.p==serial.reference.p&&parallel.referenceFramesUsed==3,
+                   "Row-parallel reference must retain serial pixels and all reference frames");
+            for(size_t i=0;i<serial.frames.size();++i)
+                expect(parallel.frames[i].index==serial.frames[i].index&&parallel.frames[i].quality==serial.frames[i].quality,
+                       "Worker count changed frame ranking");
+        }
+    }
     Image truth=texture();Image rotated=warpRigid(truth,{},-2.f);RigidRegistration automatic(truth,true,3);auto r=automatic.match(rotated);std::cout<<"auto rotation="<<r.angle<<" shift="<<r.shift.x<<","<<r.shift.y<<"\n";
     {auto identity=GlobalRegistration(truth).match(truth);expect(std::hypot(identity.x,identity.y)<1e-5,"Exact frame self-match introduces no interpolation blur");}
     expect(std::abs(r.angle-2)<.2f,"Automatic field rotation recovers a known angle");expect(error(truth,warpRigid(rotated,r.shift,r.angle))<error(truth,rotated)*.15,"Rigid registration improves rotated image");
@@ -61,6 +121,15 @@ int main(){try{
                "The selected frame union can cover the entire sequence without exceeding one frame per AP");
         expect(result.image.at(16,16)<.35f&&result.image.at(48,16)>.45f&&result.image.at(80,16)>.70f,
                "Different APs must accumulate their own ranked frames rather than blend the whole sequence");
+        analysis.frames[0].valid=false;
+        const auto full=Pipeline(source,options).stack(analysis,4);
+        analysis.localScores.clear();
+        const auto allGlobal=Pipeline(source,options).stack(analysis,4);
+        expect(full.contributingFrames==3&&full.image.p==allGlobal.image.p,
+               "All valid frames must give identical local and global results");
+        const auto best=Pipeline(source,options).stack(analysis,1);
+        expect(best.contributingFrames==1&&best.alignmentPoints==3&&std::abs(mean(best.image)-.30)<.0001,
+               "Shared AP membership must skip invalid frames and retain the global ranking");
     }
     {
         const std::array<Shift,1> centered{{{0,0,1}}};
@@ -202,6 +271,25 @@ int main(){try{
             "Automatic AP center threshold keeps foreground points and rejects dark sky centers");
         options.manualAPs = {{20, 30, 32}};
         expect(makeAPs(reference, options).front().x == 20, "Center threshold preserves manually placed APs");
+        APBackgroundHint hint;
+        Image noisy(144,144);
+        for(int y=0;y<noisy.h;++y)for(int x=0;x<noisy.w;++x)
+            noisy.at(x,y)=std::hypot(x-72,y-72)<23?.85f:.32f+.012f*float((x+7*y)%5);
+        options.manualAPs.clear();options.target=Options::Target::Planet;
+        const auto before=makeAPs(noisy,options,&hint);
+        expect(hint.kept>0&&hint.kept<int(before.size())&&hint.centerThreshold>.35f,"bright sky AP estimate");
+        expect(makeAPs(noisy,options).size()==before.size(),"preview suggestion changed automatic APs");
+        options.apMinCenterBrightness=hint.centerThreshold;
+        const auto after=makeAPs(noisy,options);
+        expect(int(after.size())==hint.kept&&std::all_of(after.begin(),after.end(),[](AP p){
+            return std::hypot(p.x-72,p.y-72)<25;
+        }),"threshold estimate kept background APs or predicted wrong count");
+        options.apMinCenterBrightness=.04f;
+        options.target=Options::Target::Surface;makeAPs(noisy,options,&hint);
+        expect(!hint.kept,"lunar surface got a planet-only background suggestion");
+        options.target=Options::Target::Planet;
+        options.manualAPs={{20,30,32}};makeAPs(noisy,options,&hint);
+        expect(!hint.kept,"manual APs got a background suggestion");
     }
     {Image flat(64,64),dark(64,64,1,.03f),mosaic(64,64);for(int y=0;y<64;++y)for(int x=0;x<64;++x){flat.at(x,y)=.5f+.4f*x/64;float signal=(y%2==0&&x%2==0)?.6f:(y%2&&x%2)?.2f:.4f;mosaic.at(x,y)=signal*flat.at(x,y)+.03f;}
      writeTiff(dir/"raw-flat.tif",flat);writeTiff(dir/"raw-dark.tif",dark);writeSer(dir/"cfa.ser",{mosaic},8);SerReader source(dir/"cfa.ser");Options o;o.dark=dir/"raw-dark.tif";o.flat=dir/"raw-flat.tif";Pipeline calibration(source,o);auto c=calibration.load(0);float avg=float(mean(flat));expect(std::abs(c.at(30,30,0)-.6f*avg)<.0001&&std::abs(c.at(30,30,2)-.2f*avg)<.0001,"Single-plane CFA calibration runs before demosaic");}

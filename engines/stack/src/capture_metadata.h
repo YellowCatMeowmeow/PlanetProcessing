@@ -8,6 +8,7 @@ struct CaptureMetadata {
     std::optional<double> fps,exposureMs,gain,scale;
     int width=0,height=0;
     uint32_t frames=0;
+    std::wstring application,captureFile;
 };
 CaptureMetadata readCaptureMetadata(const fs::path&);
 std::string captureMetadataJson(const CaptureMetadata&);

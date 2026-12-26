@@ -44,7 +44,7 @@ void installConsolidatedTools(QVector<Tool>& tools){
         n("sigma-clip","Sigma 阈值（0 关闭）",0,0,10,2),n("sigma-passes","Sigma 剔除次数",1,1,2),
         toggle("row-noise","校正横向条带"),toggle("column-noise","校正纵向条带"),
         n("background-percentile","条带背景分位数（%）",6,0,100,2),
-        n("background-adu","固定背景 ADU（−1 保留）",-1,-1,255,2),
+        n("background-adu","固定背景 ADU（-1 保留）",-1,-1,255,2),
         toggle("normalize-rgb","独立归一化 RGB"),toggle("rgb-align","自动对齐 RGB"),
         n("sharpen","叠加后锐化（0 关闭）",0,0,5,2),
         n("sharp-raw-blend","锐化结果混合原图",0,0,1,2)

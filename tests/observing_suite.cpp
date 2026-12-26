@@ -147,7 +147,7 @@ void jupiterCalibration(const QString& exe,const QTemporaryDir& files){
     constexpr double cx=113.4,cy=99.7,r=77.5;
     const auto q=bodyPolarRatio("Jupiter");
     const auto input=files.filePath("Jupiter.fits");
-    for(const double angle:{-81.,34.,114.}){
+    for(const double angle:{-81.,34.,114.,-41.5,67.25,9.75}){
         const auto a=angle*sms::pi/180.;
         sms::Image image(237,209);
         for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x){
@@ -157,6 +157,8 @@ void jupiterCalibration(const QString& exe,const QTemporaryDir& files){
             const double limb=std::clamp((1-rho)*r*.7+.5,0.,1.);
             const auto belt=[](double d){return std::exp(-d*d/.002);};
             image.at(x,y)=float(.016+limb*(.33+.28*std::sqrt(std::max(0.,1-rho*rho))-.13*belt(v-.21)-.16*belt(v+.26)+.04*u));
+            if(angle!=std::trunc(angle))
+                image.at(x,y)+=float(limb*(.02*std::sin(4*x+7*y)+.025*std::cos(.37*x+.71*y)+.045*v));
         }
         const auto name=QString::number(angle);
         const auto src=files.filePath("Jupiter-"+name+".fits");
@@ -167,6 +169,11 @@ void jupiterCalibration(const QString& exe,const QTemporaryDir& files){
         const auto sky=measure("sky",{"utc",utc,"celestial-north",name});
         const auto relative=measure("relative",{"celestial-north",name});
         for(const auto m:{sky,relative}){
+            require(m["limb_residual_px"].isDouble()&&m["limb_residual_px"].toDouble()>=0,
+                    "automatically fitted Jupiter should report its limb residual");
+            if(m["axis_source"]!="cloud-belts"||std::abs(m["north_clockwise_deg"].toDouble()-angle)>=2)
+                std::cerr<<"Jupiter angle "<<angle<<" measured "<<m["north_clockwise_deg"].toDouble()
+                         <<" from "<<m["axis_source"].toString().toStdString()<<std::endl;
             require(m["axis_source"]=="cloud-belts"&&std::abs(m["north_clockwise_deg"].toDouble()-angle)<2,
                     "failed to fit rotated belts or resolve their north with the camera");
             require(std::hypot(m["cx"].toDouble()-cx,m["cy"].toDouble()-cy)<1.5&&std::abs(m["equatorial_radius_px"].toDouble()-r)<2,
@@ -191,6 +198,8 @@ void jupiterCalibration(const QString& exe,const QTemporaryDir& files){
         };
         require(hits(a)>79&&hits(a+25*sms::pi/180)<60,"rendered equator must follow the known cloud belts");
         const auto manual=measure("manual",{"utc",utc,"geometry-mode","manual","pa","8"});
+        const auto fixed=measure("fixed",{"utc",utc,"geometry-mode","manual","pa","8","cx","113.4","cy","99.7","radius","77.5"});
+        require(!fixed.contains("limb_residual_px"),"manual outline reported an automatic residual");
         require(manual["north_clockwise_deg"]==8&&manual["axis_source"]=="manual","belts overrode manual orientation");
         const auto disabled=measure("disabled",{"utc",utc,"fit-jupiter-axis","0"});
         require(disabled["axis_source"]=="camera"&&disabled["north_clockwise_deg"]!=sky["north_clockwise_deg"],"camera orientation override");
@@ -229,6 +238,7 @@ void planetWindows(const QString& exe,const QTemporaryDir& files,const QString& 
         }
         times.push_back(sms::parseUtc(t.toString(Qt::ISODateWithMs).toStdString()));
         auto observation=sms::referenceObservation({},times.back(),"test UTC");
+        if(i==0||i==6)observation=sms::spanObservation({},times.back()-15000001,times.back()+31000002,times.back(),"exposure");
         sms::writeFits(inputs.filePath(QString("%1.fits").arg(i+1)).toStdWString(),image,observation);
     }
     const auto output=root.filePath(body+"-window");
@@ -261,12 +271,27 @@ void planetWindows(const QString& exe,const QTemporaryDir& files,const QString& 
         const auto pixels=sms::readImage(QDir(output).filePath(row["file"].toString()).toStdWString(),&observation);
         require(observation.ticks==times[i+2]&&observation.object==body.toStdString(),
                 "window output must keep the center exposure timestamp and planet identity");
-        if(body=="Jupiter"&&i==1){
+        const auto begin=sms::utcString(times[i]-(i==0?15000001:0));
+        const auto end=sms::utcString(times[i+4]+(i==2?31000002:0));
+        const auto checkDates=[&](const sms::Observation& obs){
+            const auto contains=[&](const std::string& key,const std::string& expected){
+                return std::any_of(obs.cards.begin(),obs.cards.end(),[&](const auto& card){
+                    return card.starts_with(key)&&card.find(expected)!=std::string::npos;
+                });
+            };
+            require(contains("DATE-BEG",begin)&&contains("DATE-END",end)&&contains("DATE-AVG",sms::utcString(times[i+2])),
+                    "window did not preserve exposure span and center reference");
+        };
+        checkDates(observation);
+        require(row["date_begin"].toString().toStdString()==begin&&row["date_end"].toString().toStdString()==end,
+                "window JSON and FITS exposure limits differ");
+        if(body=="Jupiter"&&i==1)for(const QString op:{"wavelet","wavelet-layers"}){
             const auto frame=QDir(output).filePath(row["file"].toString());
-            const auto masked=root.filePath("masked-sharp.fits"),unmasked=root.filePath("unmasked-sharp.fits");
-            const auto args=QStringList{"hfSize","2.4","hfGain","200","lfSize","9","lfGain","48","noise","14"};
-            worker(exe,QStringList{"wavelet",frame,masked}+args);
-            worker(exe,QStringList{"wavelet",frame,unmasked,"limb-protection","0"}+args);
+            const auto masked=root.filePath(op+"-masked.fits"),unmasked=root.filePath(op+"-unmasked.fits");
+            const auto args=op=="wavelet"?QStringList{"hfSize","2.4","hfGain","200","lfSize","9","lfGain","48","noise","14"}
+                                          :QStringList{"layer-1","50","layer-2","20","layer-3","10"};
+            worker(exe,QStringList{op,frame,masked}+args);
+            worker(exe,QStringList{op,frame,unmasked,"limb-protection","0"}+args);
             const auto withMask=sms::readImage(masked.toStdWString()),withoutMask=sms::readImage(unmasked.toStdWString());
             const auto canvas=geometry[2].toObject();
             int marks=0,interior=0;
@@ -283,12 +308,13 @@ void planetWindows(const QString& exe,const QTemporaryDir& files,const QString& 
                 }
             }
             require(marks>100&&interior>100,"fixture did not exercise both sharpening and limb protection");
-            const auto batch=root.filePath("limb-sharpened.smslist"),preview=root.filePath("limb-preview.png");
-            const auto expectedPreview=root.filePath("limb-expected.png");
-            worker(exe,QStringList{"apply-frames",output,batch,"frame-operation","wavelet"}+args);
+            const auto batch=root.filePath(op+"-sharp.smslist"),preview=root.filePath(op+"-preview.png");
+            const auto expectedPreview=root.filePath(op+"-expected.png");
+            worker(exe,QStringList{"apply-frames",output,batch,"frame-operation",op}+args);
             sms::SerReader sharpened(batch.toStdWString());
             require(sharpened.frame(1).p==withMask.p,"sequence sharpening did not protect the limb");
-            worker(exe,QStringList{"preview",output,preview,"frame","1","effect","wavelet"}+args);
+            checkDates(sms::readObservation(sharpened.imagePath(1)));
+            worker(exe,QStringList{"preview",output,preview,"frame","1","effect",op}+args);
             worker(exe,{"preview",masked,expectedPreview});
             require(QImage(preview)==QImage(expectedPreview),"per-frame preview missed the limb mask");
         }
@@ -334,10 +360,15 @@ void calibration(const QString& exe){
     require(sms::readImage(old.toStdWString()).p==sms::readImage(combined.toStdWString()).p&&hand["north_clockwise_deg"]==11,
             "untimed legacy grid must preserve manual parameters and pixels");
     const auto frames=files.filePath("input.smslist"),batch=files.filePath("output.smslist");
-    QFile list(frames);require(list.open(QIODevice::WriteOnly),"disk sequence fixture");list.write("Moon.fits\nMoon.fits\n");list.close();
+    const auto moved=files.filePath("Moon2.fits"),movedGrid=files.filePath("moved-grid.fits");
+    sms::writeFits(moved.toStdWString(),sms::warpRigid(image,{10,-4},0));
+    const auto movedGeometry=worker(exe,{"disk-calibration",moved,movedGrid,"target","Moon","utc","2024-04-08T18:42:00Z","grid","15"})["geometry"].toObject();
+    require(std::abs(movedGeometry["cx"].toDouble()-137)<1.5&&std::abs(movedGeometry["cy"].toDouble()-127)<1.5,"second disk was not recentered");
+    QFile list(frames);require(list.open(QIODevice::WriteOnly),"disk sequence fixture");list.write("Moon.fits\nMoon2.fits\n");list.close();
     worker(exe,QStringList{"apply-frames",frames,batch,"frame-operation","disk-calibration","grid","15","target","Moon","utc","2024-04-08T18:42:00Z"});
     sms::SerReader movie(batch.toStdWString());
-    require(movie.info.frames==2&&movie.frame(1).p==mesh.p,"framewise and single-image grids differ");
+    require(movie.info.frames==2&&movie.frame(0).p==mesh.p&&movie.frame(1).p==sms::readImage(movedGrid.toStdWString()).p,
+            "framewise disk grid did not follow the moving disk");
     const auto direct=files.filePath("preview.bmp"),expected=files.filePath("expected.bmp");
     worker(exe,{"preview",input,direct,"effect","disk-calibration","grid","15","target","Moon","utc","2024-04-08T18:42:00Z"});
     worker(exe,{"preview",gridded,expected});
@@ -370,6 +401,18 @@ void calibration(const QString& exe){
             "ringed Saturn disk center");
     require(std::abs(m2["equatorial_radius_px"].toDouble()-61)<3&&std::abs(m2["north_clockwise_deg"].toDouble()-a*180/sms::pi)<4,
             "Saturn body radius and ring axis");
+    sms::Image distant(350,240);
+    for(int y=0;y<distant.h;++y)for(int x=0;x<distant.w;++x){
+        const double u=(c*(x-180)+s*(y-120))/16,v=(s*(x-180)-c*(y-120))/16;
+        const auto rings=std::hypot(u,v/ringAspect);
+        distant.at(x,y)=std::hypot(u,v/q)<1?.53f:rings>1.28&&rings<2.28?.68f:.015f;
+    }
+    const auto farInput=files.filePath("distant.fits");
+    sms::writeFits(farInput.toStdWString(),distant);
+    const auto farGlobe=worker(exe,{"diskgrid",farInput,files.filePath("distant-grid.fits"),
+            "ratio",QString::number(q,'g',14),"body","土星近似"})["geometry"].toObject();
+    require(!farGlobe["small_disk_fit"].toBool()&&std::abs(farGlobe["equatorial_radius_px"].toDouble()-16)<2&&
+            std::abs(farGlobe["cx"].toDouble()-180)<1.5,"distant ringed globe must keep the dedicated Saturn fit");
     for(const auto& op:{QString("diskgrid"),QString("derotate")}){
         const auto record=worker(exe,{op,ringInput,files.filePath(op+".fits"),"ratio",QString::number(q,'g',14),
             "pa","17","cx","168","minutes","2","body","土星近似"})["geometry"].toObject();

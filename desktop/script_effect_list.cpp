@@ -9,29 +9,10 @@
 
 namespace {
 constexpr int storedStep=Qt::UserRole,stepId=Qt::UserRole+1;
-
-void describeStep(QListWidgetItem* item,const Tool& tool,const QVariantMap& values){
-    QStringList edits;
-    for(const auto& field:tool.fields){
-        if(field.key=="sequence-output"||field.label.isEmpty()||!values.contains(field.key))continue;
-        auto value=values.value(field.key).toString();
-        if(value==field.initial.toString())continue;
-        const auto choice=field.choices.indexOf(value);
-        if(choice>=0&&!field.choiceLabels.value(choice).isEmpty())value=field.choiceLabels[choice];
-        if(field.file)value=QFileInfo(value).fileName();
-        if(value.size()>60)value=value.left(58)+"…";
-        edits<<field.label+"  "+(value.isEmpty()?"（空）":value);
-    }
-    QString name=tool.name;
-    if(!edits.isEmpty())name+="    "+edits.first();
-    if(edits.size()>1)name+=QString("  (+%1)").arg(edits.size()-1);
-    item->setText(name);
-    item->setToolTip(tool.name+"\n"+(edits.isEmpty()?QString("默认参数"):edits.join('\n')));
-}
 }
 
 ScriptEffectList::ScriptEffectList(QWidget* parent,ToolIconRegistry* icons,bool solarDetail)
-    :QWidget(parent),registry(icons),rows(new DropList),title(solarDetail?"图像细节处理":"后处理"){
+    :QWidget(parent),registry(icons),rows(new DropList),title(solarDetail?"图像细节处理":"追加处理"){
     const QString prefix=solarDetail?"solarDetail":"scriptPost";
     setObjectName(prefix+"Effects");
     auto* layout=new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);
@@ -42,7 +23,7 @@ ScriptEffectList::ScriptEffectList(QWidget* parent,ToolIconRegistry* icons,bool 
     rows->setDefaultDropAction(Qt::MoveAction);layout->addWidget(rows);
     rows->installEventFilter(this);
     QString help="回车或双击编辑，空格切换启用，S 独显或恢复。\nAlt+↑↓ 排序，Ctrl+D 复制，F2 命名，Delete 移除。";
-    if(!solarDetail)help+="\nCtrl+回车预览到选中项，未勾选的步骤会跳过。";
+    help+="\nCtrl+回车预览到选中项，未勾选的步骤会跳过。";
     rows->setToolTip(help);hint->setToolTip(help);
     auto* actions=new QHBoxLayout;layout->addLayout(actions);
     auto* add=new QToolButton;add->setObjectName(prefix+"Add");add->setText("添加程序");
@@ -95,7 +76,7 @@ ScriptEffectList::ScriptEffectList(QWidget* parent,ToolIconRegistry* icons,bool 
             if(rows->item(row)->checkState()!=Qt::Checked)info+="（跳过）";
         }
         info+="  ·  回车编辑";
-        if(!solarDetail)info+="，Ctrl+回车预览至此";
+        info+="，Ctrl+回车预览至此";
         hint->setText(info);
     };
     connect(rows,&QListWidget::currentRowChanged,this,updateButtons);
@@ -164,7 +145,7 @@ QVariantList ScriptEffectList::steps() const{
 
 void ScriptEffectList::addRow(const ProcessStep& step,const QVariantMap& entry){
     auto* item=new QListWidgetItem(registry->render(*step.tool),step.tool->name);
-    describeStep(item,*step.tool,step.values);
+    describeEffectStep(item,*step.tool,step.values);
     item->setCheckState(entry.value("enabled",true).toBool()?Qt::Checked:Qt::Unchecked);
     if(entry.contains("label"))item->setData(effectLabelRole,entry["label"]);
     item->setData(storedStep,storeSteps({step}).front());
@@ -200,7 +181,7 @@ void ScriptEffectList::openEditor(QListWidgetItem* item){
         for(int i=0;i<panel->rows->count();++i){
             auto* row=panel->rows->item(i);
             if(row->data(stepId)!=id)continue;
-            describeStep(row,*tool,values);
+            describeEffectStep(row,*tool,values);
             row->setData(storedStep,storeSteps({{tool,values,copy}}).front());
             return;
         }

@@ -12,6 +12,7 @@ public:
     explicit SequenceSource(const fs::path&,std::atomic<bool>* cancel=nullptr,SequenceMetadata metadata=SequenceMetadata::Full);
     ~SequenceSource();
     Image frame(uint32_t) const;
+    std::span<const uint8_t> rgb8Frame(uint32_t) const;
     fs::path imagePath(uint32_t) const;
 };
 }

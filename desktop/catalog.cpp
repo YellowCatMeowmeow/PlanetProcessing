@@ -49,7 +49,7 @@ const QVector<Tool>& catalog() {
         auto expandCanvas = choice("expand", "自动扩大输出画布", {"关闭", "启用"});
         expandCanvas.switchFlag = true;
         const Field first=n("first","起始帧（从 0 开始）",0,0,1000000000);
-        const Field last=n("last","末帧（−1 为结尾）",-1,-1,1000000000);
+        const Field last=n("last","末帧（-1 为结尾）",-1,-1,1000000000);
         const Field stride=n("step","帧步长",1,1,100000);
         auto transparency=choice("transparency-recovery","透明度变化补偿",{"关闭","启用"});
         transparency.switchFlag=true;
@@ -125,7 +125,8 @@ const QVector<Tool>& catalog() {
         image("panel-resample","重采样滤镜缩放",geometryGroup,"RS",{choice("kernel","插值核",{"Mitchell","Lanczos 3","B-Spline","Bell"}),n("scale","倍率（%）",100,1,400,1)});
         image("panel-spectrum","傅里叶功率谱","图像分析与测量","FFT",{});
         image("panel-notch","傅里叶周期噪声抑制",detail,"±ƒ",{n("fx","水平频率（周期/px）",.125,-.5,.5,5),
-            n("fy","垂直频率（向下为正）",0,-.5,.5,5),n("band","陷波宽度 σ（周期/px）",.01,.0001,.25,5),n("strength","抑制比例",1,0,1,3),Field{"notches","已固定的峰",QString()}});
+            n("fy","垂直频率（向下为正）",0,-.5,.5,5),n("band","陷波宽度 σ（周期/px）",.01,.0001,.25,5),n("strength","抑制比例",1,0,1,3),
+            choice("boundary","边界处理",{"native","reflect"},{"原频谱","镜像扩边"}),Field{"notches","已固定的峰",QString()}});
         QVector<Field> weights;
         for(int y=0;y<5;++y)for(int x=0;x<5;++x)weights<<n(QString("k%1%2").arg(y).arg(x),QString("第 %1 行 · 第 %2 列").arg(y+1).arg(x+1),x==2&&y==2?1:0,-999,999,2);
         image("panel-kernel","自定义 5×5 滤波核",detail,"5×5",weights+QVector<Field>{n("divisor","系数除数",1,.001,99999,3),n("offset","输出偏置（0–1 单位）",0,-1,1,3)});
@@ -172,8 +173,8 @@ const QVector<Tool>& catalog() {
             if(item.id=="stack"||item.id=="drizzle")item.fields<<quality<<n("noise","抗噪级别（0 自动）",4,0,8)<<referenceFields;
             item.fields<<choice("stack-output","结果格式",{"16 位 TIFF","浮点 FITS（含可用 UTC）"});
         }
-        image("wavelet","小波锐化",detail,"W",{n("hfSize","高频尺寸（px）",1,.25,64,2),n("hfGain","高频强度（%）",80,0,400),n("lfSize","低频尺寸（px）",12,.25,64,2),n("lfGain","低频强度（%）",0,0,400),n("noise","自适应抑噪（%）",0,0,100),
-            n("limb-protection","滑窗盘缘保护（px，0 关闭）",8,0,64)});
+        const auto windowLimb=n("limb-protection","滑窗盘缘保护（px，0 关闭）",8,0,64);
+        image("wavelet","小波锐化",detail,"W",{n("hfSize","高频尺寸（px）",1,.25,64,2),n("hfGain","高频强度（%）",80,0,400),n("lfSize","低频尺寸（px）",12,.25,64,2),n("lfGain","低频强度（%）",0,0,400),n("noise","自适应抑噪（%）",0,0,100),windowLimb});
         image("wiener","Wiener 反卷积",detail,"Ψ",{n("strength","反卷积强度",1,0,6,2),n("psf","高斯 PSF 尺寸（px）",1,.1,6,2)});
         image("rl","Richardson–Lucy 反卷积",detail,"RL",{n("psf","高斯 PSF σ（px）",2.5,.1,10,2),n("iterations","迭代次数",8,1,60),n("blend","处理结果混合比例",.65,0,1,2)});
         image("unsharp","反锐化掩模（USM）",detail,"U",{n("amount","增强强度",.5,0,5,2)});
@@ -211,7 +212,7 @@ const QVector<Tool>& catalog() {
             choice("registration","亮度图配准",{"已对齐","平移到 RGB"}),maximumShift,correlation,interpolation});
         QVector<Field> bands;
         for(int i=0;i<6;++i)bands<<n(QString("layer-%1").arg(i+1),QString("第 %1 层 · %2 px（%）").arg(i+1).arg(1<<i),i==0?50:0,-100,400,1);
-        bands<<n("noise","增强时抑噪（%）",0,0,100);
+        bands<<n("noise","增强时抑噪（%）",0,0,100)<<windowLimb;
         image("wavelet-layers","六层小波",detail,"W6",bands);
         auto rwv=file("rwv","读取 RWV（可选，覆盖下列手工值）");rwv.fileFilter="小波预设 (*.rwv)";
         QVector<Field> wavelets{rwv,choice("link","分层方式",{"联动","独立"}),choice("scheme","尺度序列",{"线性","二进尺度"}),
@@ -232,7 +233,7 @@ const QVector<Tool>& catalog() {
         items.push_back({"planet-screen","出框与过曝筛帧",preparation,"筛",Input::Sequence,Engine::Image,"planet-screen",{
             choice("check-disk","检查盘面",{"启用","关闭"}),n("diameter","目标最小直径（px）",10,1,64000),
             n("margin","边缘保留（px）",1,0,1000),n("threshold","目标亮度阈值（0–1）",.18,0,1,3),
-            n("saturation","过曝阈值（0–1）",.99,.01,1,3),n("max-saturated","允许过曝像素数（−1 关闭）",20,-1,1000000000)}});
+            n("saturation","过曝阈值（0–1）",.99,.01,1,3),n("max-saturated","允许过曝像素数（-1 关闭）",20,-1,1000000000)}});
         items.push_back({"limb-stabilize","整盘与局部稳像",time,"日",Input::Sequence,Engine::Image,"limb-stabilize",{
             choice("align-mode","配准方式",{"disk","hybrid","texture"},{"整盘轮廓","整盘 + 邻帧互相关","局部相位相关"}),
             n("jitter-radius","互相关平滑半径（帧）",10,1,50),
@@ -329,7 +330,7 @@ const QVector<Tool>& catalog() {
         }
         items.push_back({"pipp-original","盘面检测与过曝剔帧",preparation,"P",Input::Sequence,Engine::Image,"pipp-original",{
             choice("check-disk","检查完整行星",{"启用","关闭"}),n("minsize","最小目标尺寸",25,1,65535),
-            n("minpixel","检测阈值（−1 自动，0–255）",-1,-1,255),n("overexposed","最多过曝像素（−1 关闭）",20,-1,1000000000),
+            n("minpixel","检测阈值（-1 自动，0–255）",-1,-1,255),n("overexposed","最多过曝像素（-1 关闭）",20,-1,1000000000),
             choice("centre","行星居中",{"关闭","启用"}),n("cx","裁切宽度（0 原尺寸）",0,0,64000),n("cy","裁切高度（0 原尺寸）",0,0,64000)}});
         items.push_back({"pipp-orient","序列翻转与旋转",preparation,"↱",Input::Sequence,Engine::Image,"pipp-orient",{
             choice("rotate","旋转",{"0°","90°","180°","270°"}),choice("flip-x","水平翻转",{"关闭","启用"}),choice("flip-y","垂直翻转",{"关闭","启用"})}});
@@ -380,8 +381,8 @@ const QVector<Tool>& catalog() {
             n("corr","最低相关系数",.6,0,1,3),choice("lon-direction","盘面经度增加方向",{"向左","向右"}),n("map-width","原始盘面投影宽度",720,64,4096)};
         for(int i=1;i<=2;++i){
             const QString pre=QString("d%1-").arg(i),label=i==1?"早图":"晚图";
-            pairFields<<n(pre+"meridian",label+"中央经线（°）",0,0,360,3)<<n(pre+"cx",label+"圆心 X（−1 自动）",-1,-1,64000,2)
-                <<n(pre+"cy",label+"圆心 Y（−1 自动）",-1,-1,64000,2)<<n(pre+"radius",label+"赤道半径（0 自动）",0,0,64000,2)
+            pairFields<<n(pre+"meridian",label+"中央经线（°）",0,0,360,3)<<n(pre+"cx",label+"圆心 X（-1 自动）",-1,-1,64000,2)
+                <<n(pre+"cy",label+"圆心 Y（-1 自动）",-1,-1,64000,2)<<n(pre+"radius",label+"赤道半径（0 自动）",0,0,64000,2)
                 <<n(pre+"ratio",label+"视极径比",1,.5,1,4)<<n(pre+"pa",label+"北向角（°）",0,-180,180,2)<<n(pre+"latitude",label+"盘心纬度（°）",0,-90,90,3);
         }
         image("drift-pair","图像对分纬带经度漂移",rotation,"Δλ",pairFields);
@@ -416,7 +417,7 @@ const QVector<Tool>& catalog() {
             Field{"track-points","同一特征的测量点","[]"},
             choice("wrap","经度跨零处理",{"相邻点按最短方向展开","使用输入的连续经度"})});
         const QVector<Field> geometry{
-            n("cx","圆心 X（−1 自动）",-1,-1,64000,1),n("cy","圆心 Y（−1 自动）",-1,-1,64000,1),
+            n("cx","圆心 X（-1 自动）",-1,-1,64000,1),n("cy","圆心 Y（-1 自动）",-1,-1,64000,1),
             n("radius","赤道半径 px（0 自动）",0,0,64000,1),n("ratio","视极径 / 赤道径",1,.5,1,3),
             n("pa","北极方向（从上顺时针 °）",0,-180,180,1),n("latitude","盘心纬度（°）",0,-90,90,2)};
         const QVector<Field> spin{choice("body","自转模型",{"木星 III","火星","土星近似","天王星","海王星"}),
@@ -429,8 +430,8 @@ const QVector<Tool>& catalog() {
             n("outer","外缘半径 / 赤道半径",2.27,1.001,5,3)});
         items.back().fields.last().label="环面张角 B（北面朝向观测者为正，°）";
         image("satellite-offset","卫星相对位置测量",rotation,"↗",{
-            n("x1","参考点 X（px，−1 待选）",-1,-1,100000,2),n("y1","参考点 Y（px，−1 待选）",-1,-1,100000,2),
-            n("x2","卫星 X（px，−1 待选）",-1,-1,100000,2),n("y2","卫星 Y（px，−1 待选）",-1,-1,100000,2),
+            n("x1","参考点 X（px，-1 待选）",-1,-1,100000,2),n("y1","参考点 Y（px，-1 待选）",-1,-1,100000,2),
+            n("x2","卫星 X（px，-1 待选）",-1,-1,100000,2),n("y2","卫星 Y（px，-1 待选）",-1,-1,100000,2),
             n("scale","实测像元尺度（角秒/px，0 待填）",0,0,60,4),n("north","天球北从画面上方顺时针（°）",0,-180,180,3),
             choice("east","天球东相对天球北",{"逆时针 90°","顺时针 90°"})});
         planet("derotate","单幅图像自转校正","↻",spin+QVector<Field>{n("minutes","参考时刻减拍摄时刻（分）",0,-240,240,3)});
@@ -549,8 +550,8 @@ const QVector<Tool>& catalog() {
                 t.fields<<enabled;
                 QVector<Field> outline{n("edge-inset","盘缘内缩（px）",1,0,256,1),
                     n("edge-feather","盘缘羽化（px）",8,.1,256,1),
-                    n("edge-cx","保护圆心 X（−1 自动）",-1,-1,64000,2),
-                    n("edge-cy","保护圆心 Y（−1 自动）",-1,-1,64000,2),
+                    n("edge-cx","保护圆心 X（-1 自动）",-1,-1,64000,2),
+                    n("edge-cy","保护圆心 Y（-1 自动）",-1,-1,64000,2),
                     n("edge-radius","保护赤道半径（0 自动）",0,0,64000,2),
                     n("edge-ratio","保护极径 / 赤道径",1,.5,1,4),
                     n("edge-pa","保护北向角（顺时针 °）",0,-180,180,2)};
@@ -701,8 +702,8 @@ const QVector<Tool>& observingTools(){
             {"mirrored","画面镜像",QString("0"),0,0,0,{"0","1"},false,{},false,false,{"关闭","启用"}},
             {"fit-ring-axis","土星环辅助确定轴线",QString("1"),0,0,0,{"0","1"},false,{},false,false,{"关闭","启用"}},
             {"fit-jupiter-axis","从木星云带拟合轴线",QString("1"),0,0,0,{"0","1"},false,{},false,false,{"关闭","启用"}},
-            {"cx","圆心 X（−1 自动）",-1.,-1,64000,2},
-            {"cy","圆心 Y（−1 自动）",-1.,-1,64000,2},
+            {"cx","圆心 X（-1 自动）",-1.,-1,64000,2},
+            {"cy","圆心 Y（-1 自动）",-1.,-1,64000,2},
             {"radius","赤道半径 px（0 自动）",0.,0,64000,2},
             n("ratio","视极径 / 赤道径",1,.5,1,4),n("pa","盘面北向角（从上顺时针 °）",0,-180,180,2),
             n("latitude","盘心纬度（°）",0,-90,90,2),
@@ -713,7 +714,7 @@ const QVector<Tool>& observingTools(){
             choice("sequence-output","序列输出格式",{serOutput,floatingOutput})}},
         {"solar-transit-search","太阳录像凌日搜索","时间序列","凌",Input::Sequence,Engine::Image,"solar-transit-search",{
             {"first","起始帧（从 0 开始）",0,0,1000000000},
-            {"last","末帧（−1 为结尾）",-1,-1,1000000000},
+            {"last","末帧（-1 为结尾）",-1,-1,1000000000},
             {"darkening","暗化阈值（%）",10.,1,80,1},
             {"noise-sigma","噪声阈值（σ）",5.,1,15,1},
             {"track-frames","最少检测帧数",3,3,60},
@@ -834,6 +835,9 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
     }
     else if(t.engine==Engine::Stack) args={t.command,input,"--output",output};
     else args={"--input",input,"--export",output,"--hf-strength","0","--lf-strength","0"};
+    // The quality chart and .pprank export consume only the global ranking.
+    // Keep stabilization and the reference, but avoid unused per-AP scores.
+    if(t.id=="analyze")args<<"--global-quality";
     if(t.id=="solar-screen"){
         args<<"--screen-only";
         if(params.value("screen-mode")=="manual")args<<"--manual-only";
@@ -895,6 +899,9 @@ QStringList argumentsFor(const Tool& t,const QString& input,const QString& outpu
         if(f.key=="extra-percentages")continue;
         if(f.key=="percent"&&(t.id=="stack"||t.id=="drizzle")){
             const auto more=params.value("extra-percentages").toString().simplified();
+            // A script may already have exported just the requested frames.
+            // AP registration still runs, but every AP takes the same set.
+            if(more.isEmpty()&&v.toDouble()==100)args<<"--global-quality";
             args<<"--percent"<<(more.isEmpty()?v:v+","+more);continue;
         }
         if(t.id=="multi-stack" && f.key.startsWith("percent")){

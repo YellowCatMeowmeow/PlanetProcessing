@@ -142,6 +142,8 @@ QJsonObject screenPlanetFrames(const QString& input,const QString& output,const 
     const int limit=whole(p,"max-saturated",20,-1,1000000000);
     const bool disk=p.value("check-disk","启用")=="启用";
     std::vector<uint32_t> keep;
+    uint32_t smallCount=0,edgeCount=0,brightCount=0;
+    int minExcess=INT_MAX,maxExcess=0;
     QSaveFile audit(output+".frames.jsonl");
     if(QFileInfo::exists(audit.fileName())||!audit.open(QIODevice::WriteOnly))throw std::runtime_error("不能创建筛帧记录");
     for(uint32_t index=0;index<reader.info.frames;++index){
@@ -172,9 +174,12 @@ QJsonObject screenPlanetFrames(const QString& input,const QString& output,const 
             }
         }
         QString reason;
-        if(disk&&diameter<minimum)reason="missing-or-small";
-        else if(disk&&border)reason="edge";
-        else if(limit>=0&&saturated>limit)reason="overexposed";
+        if(disk&&diameter<minimum){reason="missing-or-small";++smallCount;}
+        else if(disk&&border){reason="edge";++edgeCount;}
+        else if(limit>=0&&saturated>limit){
+            reason="overexposed";++brightCount;
+            minExcess=std::min(minExcess,saturated);maxExcess=std::max(maxExcess,saturated);
+        }
         else keep.push_back(index);
         QJsonObject row{{"source_frame",qint64(index)},{"saturated_pixels",saturated},{"diameter",diameter},{"accepted",reason.isEmpty()},{"reason",reason}};
         if(reader.info.hasTimestamps)row["utc_ticks"]=QString::number(reader.timestamp(index));
@@ -182,10 +187,19 @@ QJsonObject screenPlanetFrames(const QString& input,const QString& output,const 
         if(audit.write(line)!=line.size())throw std::runtime_error("无法写入逐帧判定");
     }
     if(!audit.commit())throw std::runtime_error("无法保存逐帧判定");
-    if(keep.empty())throw std::runtime_error("全部帧均被剔除，逐帧原因已保存到 .frames.jsonl");
+    if(keep.empty()){
+        QStringList details;
+        if(smallCount)details<<QString("未检出盘面或小于 %1 px 共 %2 帧").arg(minimum).arg(smallCount);
+        if(edgeCount)details<<QString("触及保留边缘 %1 帧").arg(edgeCount);
+        if(brightCount)details<<QString("过曝 %1 帧（每帧 %2–%3 个像素，上限 %4）")
+            .arg(brightCount).arg(minExcess).arg(maxExcess).arg(limit);
+        throw std::runtime_error(QString("全部 %1 帧均被剔除。%2。逐帧原因已保存到 .frames.jsonl")
+            .arg(reader.info.frames).arg(details.join("，")).toStdString());
+    }
     pp::workProgress("检测盘面与筛帧",reader.info.frames,reader.info.frames);
     reader.exportSer(output.toStdWString(),keep,nullptr,false,[](size_t done,size_t total){pp::workProgress("写入筛选后的 SER",done,total);});
-    return {{"file",output},{"frames",qint64(keep.size())},{"rejected",qint64(reader.info.frames-keep.size())}};
+    return {{"file",output},{"frames",qint64(keep.size())},{"rejected",qint64(reader.info.frames-keep.size())},
+            {"missing_or_small",qint64(smallCount)},{"edge",qint64(edgeCount)},{"overexposed",qint64(brightCount)}};
 }
 
 QJsonObject stabilizeLimb(const QString& input,const QString& output,const Params& p){

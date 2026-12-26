@@ -16,10 +16,52 @@ struct Sample {
     int count=0;
     QImage image;
     std::array<int,96> luminance{},brightest{};
+    QVector<float> sortedPeaks;
+    struct Level {float value;int atLeast;};
+    QVector<Level> sensorPeaks;
+    bool deferredMeter=false;
     QString error;
+
+    qsizetype saturated(double cutoff) const{
+        if(sensorPeaks.isEmpty())
+            return sortedPeaks.cend()-std::lower_bound(sortedPeaks.cbegin(),sortedPeaks.cend(),cutoff);
+        const auto it=std::lower_bound(sensorPeaks.cbegin(),sensorPeaks.cend(),cutoff,
+            [](const Level& level,double limit){return level.value<limit;});
+        return it==sensorPeaks.cend()?0:it->atLeast;
+    }
 };
 
-Sample readSample(const QString& path,int index,int detail,const std::shared_ptr<std::atomic_bool>& cancel){
+int histogramBin(float value){return std::isfinite(value)?int(qBound(0.f,value,1.f)*95):0;}
+
+// Count large SER frames strip by strip, without sorting millions of floats.
+// Use the reader's raw CFA values and its exact float scale at threshold ties.
+void measureSensor(Sample& result,const sms::SerReader& sequence,uint32_t index,const std::atomic_bool& cancel){
+    const auto& info=sequence.info;
+    const int range=info.bits<=8?255:(1<<info.bits)-1;
+    const float scale=1.f/range;
+    auto& levels=result.sensorPeaks;
+    levels.resize(info.bits<=8?256:65536);
+    for(int i=0;i<levels.size();++i)levels[i]={i*scale,0};
+    const int rows=std::max(1,262144/info.w);
+    for(int y=0;y<info.h;y+=rows){
+        if(cancel.load())return;
+        const auto tile=sequence.frame(index,-1,true,false,{0,y,info.w,std::min(rows,info.h-y)});
+        const auto gray=tile.c==1?sms::Image{}:sms::gray(tile);
+        const auto& lum=tile.c==1?tile.p:gray.p;
+        for(size_t i=0;i<lum.size();++i){
+            const auto* p=tile.p.data()+i*tile.c;
+            const float peak=tile.c==1?p[0]:std::max({p[0],p[1],p[2]});
+            ++result.luminance[histogramBin(lum[i])];
+            ++result.brightest[histogramBin(peak)];
+            // All possible 8/16-bit codes round-trip through the float scale.
+            ++levels[int(peak*range+.5f)].atLeast;
+        }
+    }
+    for(int i=int(levels.size())-2;i>=0;--i)levels[i].atLeast+=levels[i+1].atLeast;
+}
+
+Sample readSample(const QString& path,int index,int detail,const std::shared_ptr<std::atomic_bool>& cancel,
+                  bool refining,bool scrubbing){
     Sample result;
     try{
         const sms::SerReader sequence(path.toStdWString(),cancel.get(),sms::SequenceMetadata::Preview);
@@ -30,17 +72,37 @@ Sample readSample(const QString& path,int index,int detail,const std::shared_ptr
         const auto size=sms::RasterSize{info.w,info.h}.fit({640*detail,400*detail});
         const auto pixels=sequence.sampledFrame(uint32_t(index),size.w,size.h);
         result.image=previewPixels(pixels,{pixels.w,pixels.h},{},cancel.get());
-        if(cancel->load())return result;
-        // Match the two different screen metrics. This is an overview of the
-        // sampled input, so never infer a full-resolution rejection count.
-        const auto gray=sms::gray(pixels);
-        auto bin=[](float value){return std::isfinite(value)?int(qBound(0.f,value,1.f)*95):0;};
-        for(size_t i=0;i<gray.p.size();++i){
-            ++result.luminance[bin(gray.p[i])];
-            const auto* c=pixels.p.data()+i*pixels.c;
-            ++result.brightest[bin(*std::max_element(c,c+pixels.c))];
+        if(cancel->load()||refining)return result;
+        const auto area=uint64_t(info.w)*info.h;
+        if(info.format=="SER"&&area>1024*1024&&area<=std::numeric_limits<int>::max()){
+            if(!scrubbing){
+                measureSensor(result,sequence,uint32_t(index),*cancel);
+                return result;
+            }
+            result.deferredMeter=true;
         }
-    }catch(const std::exception& e){result.error=QString::fromUtf8(e.what());}
+        // The worker screens un-interpolated sensor pixels. Keep a bounded
+        // full-resolution sample in the existing background task so adjusting
+        // the saturation threshold only requires a binary search on the UI.
+        const bool native=pixels.w==info.w&&pixels.h==info.h;
+        const bool measure=area<=1024*1024&&(native||info.format=="SER");
+        sms::Image sensor;
+        if(measure&&(!native||sms::isMosaicColor(info.color)))sensor=sequence.frame(uint32_t(index),-1,true);
+        const auto& raw=sensor.empty()?pixels:sensor;
+        const auto gray=sms::gray(raw);
+        if(measure)result.sortedPeaks.reserve(qsizetype(gray.p.size()));
+        for(size_t i=0;i<gray.p.size();++i){
+            ++result.luminance[histogramBin(gray.p[i])];
+            const auto* c=raw.p.data()+i*raw.c;
+            const float peak=*std::max_element(c,c+raw.c);
+            ++result.brightest[histogramBin(peak)];
+            if(measure&&!std::isnan(peak))result.sortedPeaks.push_back(peak);
+        }
+        if(!cancel->load())std::sort(result.sortedPeaks.begin(),result.sortedPeaks.end());
+    }catch(const std::exception& e){
+        result.sensorPeaks.clear();result.sortedPeaks.clear();
+        result.error=QString::fromUtf8(e.what());
+    }
     return result;
 }
 
@@ -288,7 +350,9 @@ public:
         detailTimer.setSingleShot(true);detailTimer.setInterval(150);
         connect(&detailTimer,&QTimer::timeout,this,[this]{
             const auto& sample=canvas->sample;
-            if(loading||slider->isSliderDown()||sample.image.isNull()||sample.size==sample.image.size()||canvas->detailLevel()<=loadedDetail)return;
+            if(loading||slider->isSliderDown()||sample.image.isNull())return;
+            if(sample.deferredMeter){startLoad();return;}
+            if(sample.size==sample.image.size()||canvas->detailLevel()<=loadedDetail)return;
             startLoad(true);
         });
         canvas->zoomChanged=[this,fit]{
@@ -302,6 +366,7 @@ public:
         connect(previous,&QToolButton::clicked,this,[this]{canvas->seek(-1);});
         connect(next,&QToolButton::clicked,this,[this]{canvas->seek(1);});
         feedback=new QLabel;feedback->setWordWrap(true);feedback->setTextFormat(Qt::PlainText);layout->addWidget(feedback);
+        feedback->setObjectName("preprocessFeedback");
         canvas->select=[this,panel](QRect box){
             if(!panel->setParameters||property("frameNumber").toInt()!=spin->value())return;
             if(canvas->page==1){
@@ -340,7 +405,7 @@ public:
             // Publish intermediate frames during continuous scrubbing but
             // collapse all queued slider events to the latest requested frame.
             if(loadedFrame!=spin->value())request();
-            else if(canvas->detailLevel()>loadedDetail)detailTimer.start();
+            else if(canvas->sample.deferredMeter||canvas->detailLevel()>loadedDetail)detailTimer.start();
         });
         setRange(0);
     }
@@ -389,7 +454,7 @@ private:
         loading=true;refining=higherResolution;loadedFrame=spin->value();
         loadedDetail=slider->isSliderDown()?1:canvas->detailLevel();
         cancel=std::make_shared<std::atomic_bool>(false);
-        loader.setFuture(QtConcurrent::run(readSample,source,loadedFrame-1,loadedDetail,cancel));
+        loader.setFuture(QtConcurrent::run(readSample,source,loadedFrame-1,loadedDetail,cancel,refining,slider->isSliderDown()));
     }
     void updateFeedback(){
         canvas->reconfigure();
@@ -401,7 +466,19 @@ private:
         const QString dim=QString("%1 × %2").arg(size.width()).arg(size.height());
         QString note;
         if(size.isEmpty())note="选择素材后可逐帧查看原片。";
-        else if(page==0)note=dim+" px · 原帧抽样直方图（灰度和最亮通道，对数计数）。实际筛选使用原始像素。";
+        else if(page==0){
+            const auto& sample=canvas->sample;
+            const int limit=p.value("max-saturated",20).toInt();
+            if(sample.deferredMeter)note=dim+" px · 拖动时显示抽样分布，松开后统计原始像素。";
+            else if(sample.sortedPeaks.isEmpty()&&sample.sensorPeaks.isEmpty())note=dim+" px · 抽样直方图，仅显示分布。筛选时按原始像素计数。";
+            else if(p["screen"]!="启用"||limit<0)note=dim+" px · 原始像素直方图，已关闭过曝筛选。";
+            else{
+                const auto cutoff=p.value("saturation",.99).toDouble();
+                const auto n=sample.saturated(cutoff);
+                note=QString("第 %1 帧 · 过曝 %2 像素，上限 %3 · %4").arg(property("frameNumber").toInt())
+                    .arg(n).arg(limit).arg(n>limit?"超过上限，将剔除":"未超过过曝上限");
+            }
+        }
         else if(page==1){
             if(p["tracking"]=="anchor"&&!valid)note="锚点框超出画面，请在原帧上重新框选。";
             else note=dim+" px · 拖动框选地表锚点，坐标从 1 开始，边长 64–512 px。";

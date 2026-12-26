@@ -15,6 +15,60 @@ static void expect(bool ok,const char* label){++checks;if(!ok)throw std::runtime
 static Image texture(int w=192,int h=192){Image a(w,h);for(int y=0;y<h;++y)for(int x=0;x<w;++x)a.at(x,y)=.35f+.11f*std::sin(x*.23f)*std::cos(y*.19f)+.08f*std::sin(x*.081f+y*.16f);return a;}
 static double error(const Image& a,const Image& b,int border=20){double sum=0;int n=0;for(int y=border;y<a.h-border;++y)for(int x=border;x<a.w-border;++x){double d=a.at(x,y)-b.at(x,y);sum+=d*d;++n;}return sum/n;}
 static void writeSer(const fs::path& path,const std::vector<Image>& frames,int color=0){std::vector<uint8_t> header(178);std::memcpy(header.data(),"LUCAM-RECORDER",14);auto put=[&](int offset,uint32_t value){for(int i=0;i<4;++i)header[offset+i]=uint8_t(value>>(8*i));};put(18,color);put(26,frames[0].w);put(30,frames[0].h);put(34,16);put(38,uint32_t(frames.size()));std::ofstream f(path,std::ios::binary);f.write(reinterpret_cast<const char*>(header.data()),header.size());for(auto& a:frames)for(float v:a.p){uint16_t raw=uint16_t(std::round(std::clamp(v,0.f,1.f)*65535));f.put(char(raw));f.put(char(raw>>8));}}
+static void checkBayerRecentering(const fs::path& dir){
+    // A linear ramp has a known value at every output coordinate. Repeating
+    // the same CFA phase deliberately leaves the sampling centroid off-center.
+    auto ramp=[](double x,double y,int ch){return .12+.007*x+.004*y+.06*ch;};
+    Image mosaic(48,40);
+    for(int y=0;y<mosaic.h;++y)for(int x=0;x<mosaic.w;++x)
+        mosaic.at(x,y)=float(ramp(x,y,bayerChannel(8,x,y)));
+    writeSer(dir/"ramp.ser",{mosaic,mosaic,mosaic,mosaic,Image(48,40,1,.95f)},8);
+    SerReader reader(dir/"ramp.ser");
+    Analysis a;a.reference=reader.frame(0);
+    for(int i=0;i<5;++i)a.frames.push_back({uint32_t(i),double(5-i)});
+    Options o;o.threads=2;o.local=false;o.drizzleKernel=DrizzleKernel::Gaussian;o.drizzleSigma=.65f;
+    for(float scale:{1.5f,2.f,2.5f,3.f,4.f}){
+        o.drizzle=scale;
+        const float angle=scale==4?13.f:0.f;
+        a.frames[0].angle=angle;
+        const double cs=std::cos(angle*pi/180),sn=std::sin(angle*pi/180);
+        const int count=scale==3?5:1;
+        o.sigmaClip=count==5?1.5f:0.f;o.sigmaPasses=2;
+        o.recenterBayer=false;
+        const auto base=Pipeline(reader,o).stack(a,count);
+        o.recenterBayer=true;
+        const auto fixed=Pipeline(reader,o).stack(a,count);
+        expect(!base.bayerRecentered&&fixed.bayerRecentered&&base.coverage.p==fixed.coverage.p,
+               "Bayer recentering must preserve the original coverage");
+        if(count==5)expect(fixed.sigmaApplied&&fixed.sigmaRejectedSamples>0,"The bright outlier was not clipped");
+        double before=0,after=0;
+        const auto& image=fixed.image;
+        for(int y=0;y<image.h;++y)for(int x=0;x<image.w;++x){
+            if(image.at(x,y,1)!=base.image.at(x,y,1))throw std::runtime_error("Green projection changed");
+            const double u=fixed.originX+x/double(scale)-23.5,v=fixed.originY+y/double(scale)-19.5;
+            if(std::abs(u)>15||std::abs(v)>12)continue;
+            for(int ch:{0,2}){
+                const double value=ramp(23.5+cs*u-sn*v,19.5+sn*u+cs*v,ch);
+                const double a0=base.image.at(x,y,ch)-value,a1=image.at(x,y,ch)-value;
+                before+=a0*a0;after+=a1*a1;
+            }
+        }
+        std::cout<<"Bayer ramp "<<scale<<"x, angle "<<angle<<" deg, RMS ratio "<<std::sqrt(after/before)<<'\n';
+        expect(before>0&&after<.25*before,"Bayer recentering did not reduce red/blue ramp error");
+    }
+    o.drizzle=2;o.drizzleSigma=.27f;
+    const auto sparse=Pipeline(reader,o).stack(a,1);
+    expect(sparse.cfaUncoveredSamples>0,"Sparse Bayer test requires missing samples");
+    o.recenterBayer=false;
+    const auto raw=Pipeline(reader,o).stack(a,1);
+    for(size_t i=0;i<raw.image.p.size();++i)
+        if(raw.image.p[i]==0&&sparse.image.p[i]!=0)throw std::runtime_error("Filled a missing photosite");
+    o.recenterBayer=true;o.drizzleKernel=DrizzleKernel::Square;
+    bool rejected=false;
+    try{Pipeline unsupported(reader,o);}catch(const std::runtime_error&){rejected=true;}
+    expect(rejected,"Square drops accepted Gaussian recentering");
+}
+
 int main(){try{
     fs::path dir=fs::path("test-output")/("features-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));fs::create_directories(dir);
     {
@@ -159,6 +213,7 @@ int main(){try{
         for(int channel=0;channel<3;++channel)
             expect(std::abs(result.image.at(48,40,channel)-values[channel])<1e-5,"CFA projection normalizes photosite channels independently");
     }
+    checkBayerRecentering(dir);
     {
         const auto reference = texture(109, 93);
         Options options;

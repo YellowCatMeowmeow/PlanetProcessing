@@ -25,3 +25,5 @@ The script processor embeds Lua 5.4.8. See [Lua](https://www.lua.org/) and `lice
 The Drizzle kernel reconstruction and subpixel phase-coverage recommendation are adapted from [AstroDrizzle Studio](https://github.com/Fluorine7/AstroDrizzle-Studio/blob/1e3857a09c58ec51e65f26236f1755784f00cad8/core/drizzle.py). Copyright (c) 2026 Fluorine7. The original MIT notice is included in `licenses/AstroDrizzle-Studio-MIT.txt`.
 
 The RGB translation and magnification fit and the raw Bayer lattice alignment adapt AstroDrizzle Studio's [local channel displacement model](https://github.com/Fluorine7/AstroDrizzle-Studio/blob/2e38ab4b1bbe69e47bfecb18a3f27bd656465f42/core/chromatic.py). The same MIT notice applies.
+
+The optional red and blue sample centroid correction adapts [AstroDrizzle Studio's native Gaussian projection](https://github.com/Fluorine7/AstroDrizzle-Studio/blob/68ec7c84c48743423b7b801038c44a05f4aa8fb1/native/src/projection.cpp#L525-L583). It uses the same [MIT license](licenses/AstroDrizzle-Studio-MIT.txt).

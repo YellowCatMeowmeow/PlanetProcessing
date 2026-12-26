@@ -165,6 +165,7 @@ struct Options {
     DrizzleKernel drizzleKernel=DrizzleKernel::Legacy;
     float drizzleSigma=.45f;
     bool drizzleQualityWeights=false,drizzleFluxNormalize=false,cfaRgbAlign=false;
+    bool recenterBayer=false;
     float normalizeTo=0,sharpenAmount=0,speckleStrength=.45f,speckleCutoff=.7f,speckleMaxGain=2;
     float fourierPower=4,fourierStrength=.65f;
     float chromaPrefilter=0;
@@ -223,7 +224,7 @@ struct StackResult {
     int evaluatedFrames=0,alignmentPoints=0;
     float requestedPercent=0;
     std::optional<DrizzleProfile> drizzleProfile;
-    bool drizzleBayer=false;
+    bool drizzleBayer=false,bayerRecentered=false;
     std::optional<std::array<ChannelAlignment,3>> cfaAlignment;
     int speckleFrames=0; uint64_t uncoveredPixels=0,uncoveredTotal=0;
     double readSeconds=0,matchSeconds=0,accumulationSeconds=0,speckleSeconds=0;

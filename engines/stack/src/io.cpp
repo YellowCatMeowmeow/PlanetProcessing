@@ -269,6 +269,7 @@ void writeStackReport(const fs::path& path,const StackResult& r){
     if(const auto& d=r.drizzleProfile)
         f<<",\"drizzle\":{\"method\":\"astrodrizzle-studio\",\"kernel\":\""<<(d->gaussian?"gaussian":"square")
          <<"\",\"parameter\":"<<d->parameter<<",\"raw_bayer\":"<<(r.drizzleBayer?"true":"false")
+         <<",\"bayer_recentered\":"<<(r.bayerRecentered?"true":"false")
          <<",\"phase_weight_cv\":"<<d->weightCv<<",\"phase_min_relative_weight\":"<<d->minimumRelativeWeight<<"}";
     if(const auto& alignment=r.cfaAlignment){
         f<<",\"cfa_rgb_alignment\":{\"coordinates\":\"ROI-centered input pixels\"";

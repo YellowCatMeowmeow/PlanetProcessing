@@ -99,6 +99,14 @@ int main(){try{
             expect(original.image.p[i]==corrected.image.p[i],"The green reference projection changed");
     };
     compare(original,corrected,"Gaussian",false);
+    auto refine=options;refine.recenterBayer=true;
+    const auto refined=Pipeline(reader,refine).stack(analysis,16);
+    expect(refined.coverage.p==corrected.coverage.p,"Recentered a coverage weight");
+    for(int ch:{0,2}){
+        const double before=rms(corrected,ch,nullptr),after=rms(refined,ch,nullptr);
+        std::cout<<(ch==0?"R":"B")<<" aligned + recentered RMS "<<before<<" -> "<<after<<'\n';
+        expect(after<before,"Recentering lost the measured colour geometry");
+    }
 
     auto square=options;
     square.drizzleKernel=DrizzleKernel::Square;square.pixfrac=1.f;square.sigmaClip=4;

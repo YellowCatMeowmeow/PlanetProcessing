@@ -285,6 +285,13 @@ static void checkParameterControls(Workspace& host){
                 }else if(f.choices.size()<=4){
                     auto* group=window->findChild<QButtonGroup*>("value_"+f.key);
                     require(group&&group->buttons().size()==f.choices.size(),"missing radio options");
+                    if(f.key=="drizzle-recenter"){
+                        // The previous control has just visited every kernel and ended on square.
+                        auto* kernel=window->findChild<QButtonGroup*>("value_drizzle-kernel");
+                        require(kernel&&!group->button(1)->isEnabled(),"Square drops enabled Bayer recentering");
+                        kernel->button(0)->click();
+                        require(group->button(1)->isEnabled(),"Gaussian drops did not enable Bayer recentering");
+                    }
                     for(int i=0;i<f.choices.size();++i){
                         auto* option=qobject_cast<QRadioButton*>(group->button(i));
                         require(option&&option->text()==f.choiceLabels.value(i,f.choices[i]),"wrong radio label");

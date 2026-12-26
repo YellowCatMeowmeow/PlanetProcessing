@@ -41,6 +41,7 @@ StageLabel translatedStage(QString name){
         {"Building reference","生成参考图"},{"First pass reference stack","初次叠加参考图"},
         {"Stabilization and local quality","稳像与对齐点质量分析"},
         {"Local alignment and stacking","对齐点配准与叠加"},{"Sigma clipping and stacking","异常值剔除与叠加"},
+        {"Measuring raw Bayer RGB alignment","测量原始 Bayer 通道位移与倍率"},
         {"Drizzle phase coverage","分析 Drizzle 亚像素覆盖"},{"Local Fourier accumulation tiles","局部傅里叶叠加"},
         {"Knox-Thompson speckle reconstruction","散斑重建"},{"Knox-Thompson tiles","散斑分块重建"},
         {"Writing analysis","写入分析记录"},{"Writing stack results","写入叠加结果"},

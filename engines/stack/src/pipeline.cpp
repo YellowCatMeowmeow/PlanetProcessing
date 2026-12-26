@@ -113,6 +113,11 @@ Pipeline::Pipeline(const SerReader& s,Options o,Progress p,std::atomic<bool>* c)
     if(opt.rawCfaDrizzle&&!directBayer)
         throw std::runtime_error("Raw CFA Drizzle needs RGB Bayer input, area Drizzle above 1x, mono masters and direct photosite samples");
     opt.rawCfaDrizzle|=studioDrizzle&&directBayer;
+    if(opt.cfaRgbAlign&&(!studioDrizzle||!opt.rawCfaDrizzle||opt.method!=Options::Method::Lucky))
+        throw std::runtime_error("CFA RGB alignment needs an AstroDrizzle kernel and raw Bayer lucky stacking");
+    if(opt.recenterBayer&&(!opt.rawCfaDrizzle||!gaussianDrizzle(opt.drizzleKernel)||
+        opt.method!=Options::Method::Lucky||2*opt.drizzle!=std::round(2*opt.drizzle)))
+        throw std::runtime_error("Bayer recentering requires raw Gaussian lucky Drizzle at an integer or half-integer scale");
     trackingTag=trackingTagFor(s.info,opt,dark,flat,defects);
 }
 void Pipeline::checkCancel() const {if(cancel&&cancel->load())throw std::runtime_error("Cancelled");}
@@ -440,7 +445,7 @@ Analysis Pipeline::analyze(){
     if(opt.localQuality)a.localScores.resize(size_t(n)*a.aps.size());
     alignFrames(a);
     if(opt.doubleReference){
-        Options bootstrap=opt;bootstrap.doubleReference=false;bootstrap.drizzle=1;bootstrap.rawCfaDrizzle=false;bootstrap.expand=false;bootstrap.cropValid=false;bootstrap.normalizeTo=0;bootstrap.rgbAlign=false;bootstrap.forceRgb=false;bootstrap.method=Options::Method::Lucky;bootstrap.saveCoverage=false;bootstrap.sharpenFilter.clear();
+        Options bootstrap=opt;bootstrap.doubleReference=false;bootstrap.drizzle=1;bootstrap.rawCfaDrizzle=false;bootstrap.cfaRgbAlign=false;bootstrap.recenterBayer=false;bootstrap.expand=false;bootstrap.cropValid=false;bootstrap.normalizeTo=0;bootstrap.rgbAlign=false;bootstrap.forceRgb=false;bootstrap.method=Options::Method::Lucky;bootstrap.saveCoverage=false;bootstrap.sharpenFilter.clear();
         bootstrap.drizzleKernel=DrizzleKernel::Legacy;bootstrap.pixfrac=.8f;
         int requested=opt.counts.empty()?opt.percentages.empty()?std::min(n,opt.referenceFrames):std::max(1,int(std::round(n*opt.percentages.front()/100))):opt.counts.front();
         Pipeline initial(ser,bootstrap,progress,cancel);if(progress)progress("First pass reference stack",0,1);auto first=initial.stack(a,requested);a.reference=std::move(first.image);a.bootstrapFrames=first.used;a.referencePasses=2;
@@ -625,6 +630,40 @@ static void astroDrops(const Image& im,float x,float y,float scale,const Drizzle
         }
     }
 }
+// Adapted from AstroDrizzle Studio's recenter (see THIRD_PARTY.md). The
+// normalized sample belongs at the weighted centroid, which may not coincide
+// with the output pixel. Estimate the slope from this colour only, one CFA
+// period apart. Keep both the original sums and coverage immutable.
+struct BayerOffset { float x=0,y=0; };
+using BayerMoments=std::array<BayerOffset,2>; // red and blue
+
+static double recenteredSample(const std::vector<double>& sums,const std::vector<double>& coverage,
+                               size_t index,int width,int period,BayerOffset offset){
+    const int h=(period+1)/2;
+    const size_t row=size_t(width)*3;
+    const double weight=coverage[index],value=sums[index]/weight;
+    const double minimum=std::max(1e-8,.05*weight);
+    auto supported=[&](int distance){
+        const size_t dx=3*distance,dy=row*distance;
+        return coverage[index-dx]>minimum&&coverage[index+dx]>minimum&&
+               coverage[index-dy]>minimum&&coverage[index+dy]>minimum;
+    };
+    if(!supported(h)||((period%2)&&!supported(h-1)))return value;
+    auto sample=[&](size_t i){return sums[i]/coverage[i];};
+    const double left=sample(index-3*h),right=sample(index+3*h);
+    const double top=sample(index-row*h),bottom=sample(index+row*h);
+    double dx=right-left,dy=bottom-top;
+    // For half-integer magnifications average the two shifted stencils.
+    if(period%2){
+        dx=.5*(dx+sample(index+3*(h-1))-sample(index-3*(h-1)));
+        dy=.5*(dy+sample(index+row*(h-1))-sample(index-row*(h-1)));
+    }
+    const double limit=.25*period;
+    const double delta=std::clamp(offset.x/weight,-limit,limit)*dx+
+                       std::clamp(offset.y/weight,-limit,limit)*dy;
+    return std::clamp(value-delta/period,std::min({value,left,right,top,bottom}),
+                      std::max({value,left,right,top,bottom}));
+}
 static double median(std::vector<double> samples){
     auto middle=samples.begin()+samples.size()/2;
     std::nth_element(samples.begin(),middle,samples.end());
@@ -665,21 +704,59 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
         for(int k=0;k<count;++k)selected[size_t(order[k])*m+j]=1;
     }
     int w=a.reference.w,h=a.reference.h,c=a.reference.c,canvasX=0,canvasY=0,canvasW=w,canvasH=h;
-    if(opt.expand){float minX=0,minY=0,maxX=float(w-1),maxY=float(h-1),cx=(w-1)*.5f,cy=(h-1)*.5f;
-        for(int i=0;i<n;++i)if(global[i]){auto f=a.frames[i];float cs=float(std::cos(f.angle*pi/180)),sn=float(std::sin(f.angle*pi/180));
-            for(int yy:{0,h-1})for(int xx:{0,w-1}){float dx=xx-cx-f.shift.x,dy=yy-cy-f.shift.y,x=cx+cs*dx+sn*dy,y=cy-sn*dx+cs*dy;minX=std::min(minX,x);maxX=std::max(maxX,x);minY=std::min(minY,y);maxY=std::max(maxY,y);}}
+    const int mosaic=opt.rawCfaDrizzle?(opt.colorOverride<0?ser.info.color:opt.colorOverride):0;
+    if(mosaic&&c!=3)throw std::runtime_error("Raw CFA Drizzle requires an RGB registration reference");
+    std::array<ChannelAlignment,3> chromatic{};
+    if(opt.cfaRgbAlign){
+        if(report)report("Measuring raw Bayer RGB alignment",0,0);
+        // Averaging on the same sensor sites retains the camera's colour
+        // geometry without resampling any of the contributions.
+        const int samples=std::min(count,5);
+        Image rawMean=loadFrame(a.frames[valid.front()].index,true);
+        for(int i=1;i<samples;++i){
+            const auto raw=loadFrame(a.frames[valid[i]].index,true);
+            const float portion=1.f/(i+1);
+            for(size_t p=0;p<raw.p.size();++p)rawMean.p[p]=std::lerp(rawMean.p[p],raw.p[p],portion);
+        }
+        chromatic=estimateCfaAlignment(rawMean,mosaic,opt.roi,opt.coupledSubpixel,cancel);
+        result.cfaAlignment=chromatic;
+    }
+    std::array<bool,3> adjusted{};
+    for(int ch:{0,2}){
+        const auto& a=chromatic[ch];
+        adjusted[ch]=a.scale!=1.f||a.shift.x!=0||a.shift.y!=0;
+    }
+    const bool correctCfa=adjusted[0]||adjusted[2];
+    const float cx=(w-1)*.5f,cy=(h-1)*.5f;
+    if(opt.expand){
+        float minX=0,minY=0,maxX=float(w-1),maxY=float(h-1);
+        for(int i=0;i<n;++i)if(global[i]){
+            const auto& f=a.frames[i];
+            const float cs=float(std::cos(f.angle*pi/180)),sn=float(std::sin(f.angle*pi/180));
+            for(int ch:{1,0,2}){
+                if(ch!=1&&!adjusted[ch])continue;
+                const auto& a=chromatic[ch];
+                for(int yy:{0,h-1})for(int xx:{0,w-1}){
+                    const float dx=(xx-cx-a.shift.x)/a.scale-f.shift.x;
+                    const float dy=(yy-cy-a.shift.y)/a.scale-f.shift.y;
+                    const float x=cx+cs*dx+sn*dy,y=cy-sn*dx+cs*dy;
+                    minX=std::min(minX,x);maxX=std::max(maxX,x);
+                    minY=std::min(minY,y);maxY=std::max(maxY,y);
+                }
+            }
+        }
         canvasX=int(std::floor(minX));canvasY=int(std::floor(minY));canvasW=int(std::ceil(maxX))-canvasX+1;canvasH=int(std::ceil(maxY))-canvasY+1;
     }
     int ow=int(std::round(canvasW*opt.drizzle)),oh=int(std::round(canvasH*opt.drizzle));
     if(uint64_t(ow)*oh*c>300000000)throw std::runtime_error("Output exceeds 1.2 GB image limit; use ROI or smaller drizzle");
+    if(opt.recenterBayer&&uint64_t(ow)*oh*sizeof(BayerMoments)>768ull*1024*1024)
+        throw std::runtime_error("Bayer recentering exceeds its working memory budget; reduce the output area");
     // Large planetary recordings can contribute tens or hundreds of thousands
     // of samples. Float sums drift differently for the repeated drizzle phases
     // and RGB values, creating a coloured lattice after strong sharpening.
     // Accumulate numerator and denominator in double; round only the result.
     std::vector<double> accumulated(size_t(ow)*oh*c),weights(size_t(ow)*oh);
     std::vector<double> channelWeights;
-    const int mosaic=opt.rawCfaDrizzle?(opt.colorOverride<0?ser.info.color:opt.colorOverride):0;
-    if(mosaic&&c!=3)throw std::runtime_error("Raw CFA Drizzle requires an RGB registration reference");
     if(mosaic)channelWeights.resize(accumulated.size());
     result.sigmaApplied=opt.sigmaClip>0&&count>=4;
     std::vector<double> squares;
@@ -762,7 +839,14 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
     const double drop=profile?profile->parameter:opt.pixfrac;
     const double areaWeight=profile&&profile->gaussian?1.:opt.drizzle*opt.drizzle;
     const int margin=m?opt.searchRadius:0;
+    const int period=int(std::lround(2*opt.drizzle));
+    const int stencil=(period+1)/2;
+    std::vector<BayerMoments> moments;
+    result.bayerRecentered=opt.recenterBayer;
     auto accumulatePass=[&](bool clipping){
+        // Only the final pass knows which samples survived sigma clipping.
+        if(opt.recenterBayer&&squares.empty())moments.resize(weights.size());
+        const bool collect=!moments.empty();
         const int jobs=int(work.size());
         const std::string action=clipping?"Sigma clipping and stacking":"Local alignment and stacking";
         const auto phase=action+(m?" [per-ap=":" [selected=")+std::to_string(count)+"]";
@@ -809,7 +893,7 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
             Shift g=a.frames[i].shift;
             const double frameWeight=qualityWeights.empty()?1.:qualityWeights[job];
             const double flux=fluxScales.empty()?1.:fluxScales[job];
-            float cs=float(std::cos(a.frames[i].angle*pi/180)),sn=float(std::sin(a.frames[i].angle*pi/180)),cx=(w-1)*.5f,cy=(h-1)*.5f;
+            float cs=float(std::cos(a.frames[i].angle*pi/180)),sn=float(std::sin(a.frames[i].angle*pi/180));
             // Build a smooth displacement field. AP selection weights are interpolated
             // with displacement numerators, so changing contributors cannot create seams.
             #pragma omp parallel for
@@ -838,26 +922,59 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
                 if(!useGlobal&&field.weight<1e-8f)continue;
                 float rx=x,ry=y;if(field.weight>1e-8f){rx+=field.x/field.weight;ry+=field.y/field.weight;}
                 float sx=cx+cs*(rx-cx)-sn*(ry-cy)+g.x,sy=cy+sn*(rx-cx)+cs*(ry-cy)+g.y;
-                if(opt.cropValid&&useGlobal&&(sx<margin||sy<margin||sx>im.w-1-margin||sy>im.h-1-margin))common.at(xx,yy)=0;
-                if(field.weight<1e-8f||sx< -support||sy< -support||sx>im.w-1+support||sy>im.h-1+support)continue;
+                // Compose optical colour correction in sensor coordinates,
+                // after undoing the output rotation and AP displacement.
+                const auto cfaX=[&](int ch){return cx+(sx-cx)*chromatic[ch].scale+chromatic[ch].shift.x;};
+                const auto cfaY=[&](int ch){return cy+(sy-cy)*chromatic[ch].scale+chromatic[ch].shift.y;};
+                if(opt.cropValid&&useGlobal){
+                    const auto outside=[&](float u,float v){return u<margin||v<margin||u>im.w-1-margin||v>im.h-1-margin;};
+                    if(outside(sx,sy))common.at(xx,yy)=0;
+                    if(correctCfa)for(int ch:{0,2})
+                        if(adjusted[ch]&&outside(cfaX(ch),cfaY(ch)))common.at(xx,yy)=0;
+                }
+                if(field.weight<1e-8f||(!correctCfa&&(sx< -support||sy< -support||sx>im.w-1+support||sy>im.h-1+support)))continue;
                 float vals[3]{};
                 double coverage=1;
                 size_t pixel=size_t(yy)*ow+xx;
                 if(area){
                     coverage=0;
                     double measured[3]{},numerator[3]{};
-                    auto add=[&](int inputX,int inputY,double overlap){
+                    double mx[2]{},my[2]{};
+                    const auto addCfa=[&](int channel,int x,int y,double overlap){
                         coverage+=overlap;
+                        numerator[channel]+=overlap*raw.at(x,y);
+                        measured[channel]+=overlap;
+                        if(collect&&channel!=1){
+                            const int plane=channel/2;
+                            mx[plane]+=overlap*(x-double(adjusted[channel]?cfaX(channel):sx));
+                            my[plane]+=overlap*(y-double(adjusted[channel]?cfaY(channel):sy));
+                        }
+                    };
+                    auto add=[&](int inputX,int inputY,double overlap){
                         if(mosaic){
-                            int channel=bayerChannel(mosaic,inputX+opt.roi.x,inputY+opt.roi.y);
-                            numerator[channel]+=overlap*raw.at(inputX,inputY);
-                            measured[channel]+=overlap;
+                            const int channel=bayerChannel(mosaic,inputX+opt.roi.x,inputY+opt.roi.y);
+                            if(!adjusted[channel])addCfa(channel,inputX,inputY,overlap);
                         }else{
+                            coverage+=overlap;
                             for(int channel=0;channel<c;++channel)numerator[channel]+=overlap*im.at(inputX,inputY,channel);
                         }
                     };
-                    if(profile)astroDrops(im,sx,sy,opt.drizzle,*profile,rotateKernel,add);
-                    else if(std::abs(sn)>1e-8f)rotatedDrops(im,sx,sy,opt.drizzle,opt.pixfrac,cs,sn,add);
+                    if(profile){
+                        astroDrops(im,sx,sy,opt.drizzle,*profile,rotateKernel,add);
+                        if(correctCfa)for(int ch:{0,2})if(adjusted[ch]){
+                            // A corrected channel's output pixel spans this
+                            // channel's own input scale. Filter the original
+                            // lattice before accumulating either value or weight.
+                            const double magnification=chromatic[ch].scale;
+                            const float scale=float(opt.drizzle/magnification);
+                            const double areaScale=profile->gaussian?1.:1./(magnification*magnification);
+                            astroDrops(raw,cfaX(ch),cfaY(ch),scale,*profile,rotateKernel,
+                                [&](int x,int y,double overlap){
+                                    if(bayerChannel(mosaic,x+opt.roi.x,y+opt.roi.y)==ch)
+                                        addCfa(ch,x,y,overlap*areaScale);
+                                });
+                        }
+                    }else if(std::abs(sn)>1e-8f)rotatedDrops(im,sx,sy,opt.drizzle,opt.pixfrac,cs,sn,add);
                     else axisDrops(im,sx,sy,opt.drizzle,opt.pixfrac,add);
                     if(mosaic){
                         const double scale=double(field.weight)*frameWeight*areaWeight;
@@ -880,6 +997,15 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
                             }
                             accumulated[sample]+=scale*numerator[channel]/flux;
                             channelWeights[sample]+=contribution;
+                            if(collect&&channel!=1&&contribution>0){
+                                // Map the sensor residual back to output pixels, undoing
+                                // the channel magnification and the frame rotation.
+                                const int plane=channel/2;
+                                const double factor=scale*opt.drizzle/chromatic[channel].scale;
+                                auto& offset=moments[pixel][plane];
+                                offset.x+=float(factor*(cs*mx[plane]+sn*my[plane]));
+                                offset.y+=float(factor*(cs*my[plane]-sn*mx[plane]));
+                            }
                         }
                         continue;
                     }
@@ -960,7 +1086,12 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
         for(int channel=0;channel<c;++channel){
             auto sample=pixel*c+channel;
             double denominator=mosaic?channelWeights[sample]:weights[pixel];
-            if(denominator>1e-8){output.p[sample]=float(accumulated[sample]/denominator);continue;}
+            if(denominator>1e-8){
+                if(!moments.empty()&&channel!=1&&x>=stencil&&x<ow-stencil&&y>=stencil&&y<oh-stencil)
+                    output.p[sample]=float(recenteredSample(accumulated,channelWeights,sample,ow,period,moments[pixel][channel/2]));
+                else output.p[sample]=float(accumulated[sample]/denominator);
+                continue;
+            }
             if(result.sigmaApplied&&std::isfinite(centers[sample])){output.p[sample]=centers[sample];continue;}
             if(mosaic)++result.cfaUncoveredSamples;
             if(profile)continue;
@@ -971,6 +1102,7 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
     }
     std::vector<double>().swap(accumulated);std::vector<double>().swap(weights);
     std::vector<double>().swap(channelWeights);
+    std::vector<BayerMoments>().swap(moments);
     if(speckle){auto stage=Clock::now();checkCancel();if(report)report("Knox-Thompson speckle reconstruction",0,0);Image reconstruction=speckleReconstruct(burst,opt,report,cancel);
         // Blend frequency reconstruction with the locally aligned stack to protect borders.
         for(int y=0;y<oh;++y)for(int x=0;x<ow;++x){float rx=canvasX+(x+.5f)/opt.drizzle-.5f,ry=canvasY+(y+.5f)/opt.drizzle-.5f;if(rx<0||ry<0||rx>w-1||ry>h-1)continue;for(int ch=0;ch<c;++ch)output.at(x,y,ch)=(1-opt.speckleStrength)*output.at(x,y,ch)+opt.speckleStrength*reconstruction.sample(rx,ry,ch,opt.resampling);}
@@ -989,7 +1121,7 @@ StackResult Pipeline::stack(const Analysis& a,int count,const std::string& progr
         }result.fourierSeconds=elapsed(stage);result.fourierFrames=int(burst.size());
     }
     Rect validCrop{0,0,ow,oh};if(opt.cropValid){validCrop=largestValidRectangle(common);output=crop(output,validCrop);weight=crop(weight,validCrop);}
-    if(opt.rgbAlign)alignRGB(output,opt.resampling,opt.coupledSubpixel);
+    if(opt.rgbAlign&&!correctCfa)alignRGB(output,opt.resampling,opt.coupledSubpixel);
     if(opt.normalizeTo>0){
         if(opt.normalizeRgb&&output.c==3){
             std::vector<float> channel(size_t(output.w)*output.h);

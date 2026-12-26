@@ -1230,6 +1230,7 @@ static void checkStackBayerPreview(Workspace& host,const QDir& dir){
     auto* scale=script->findChild<QComboBox*>("value_scale");
     auto* blur=script->findChild<QDoubleSpinBox*>("value_blur-x");
     auto* cfa=script->findChild<QButtonGroup*>("value_cfa-rgb-align");
+    auto* recenter=script->findChild<QButtonGroup*>("value_drizzle-recenter");
     require(stages&&sampling&&scale&&blur&&cfa,"missing stack sampling or Bayer correction controls");
     stages->setCurrentIndex(2);
     require(sampling->isVisible()&&sampling->text()=="普通叠加 · 1×","1x stack was not identified as ordinary stacking");
@@ -1239,11 +1240,21 @@ static void checkStackBayerPreview(Workspace& host,const QDir& dir){
     until([&]{return sampling->text()=="Bayer Drizzle · RGGB";});
     require(cfa->button(1)->isVisible()&&cfa->button(1)->isEnabled()&&cfa->button(0)->isChecked(),
             "Bayer correction should be available and opt-in");
+    require(recenter&&recenter->button(1)->isVisible()&&recenter->button(1)->isEnabled()&&
+            recenter->button(0)->isChecked(),"Bayer recentering should be available and opt-in");
+    recenter->button(1)->click();
     cfa->button(1)->click();
-    require(request(script)->values["cfa-rgb-align"]=="启用","lost the Bayer correction setting in the workflow");
+    const auto selected=request(script);
+    const auto stagesForBayer=workflowStages({findTool("script-as4"),selected->values});
+    const auto& projection=stagesForBayer.back().process;
+    const auto flags=argumentsFor(*projection.tool,source,{},projection.values);
+    require(flags.contains("--cfa-rgb-align")&&flags.contains("--drizzle-recenter"),
+            "The stack script lost a Bayer correction before projection");
     blur->setValue(.5);
     until([&]{return sampling->text()=="RGB Drizzle · 逐帧解码";});
     require(!cfa->button(1)->isEnabled()&&cfa->button(0)->isEnabled(),"RGB Drizzle accepted the raw Bayer correction control");
+    require(!recenter->button(1)->isEnabled(),"RGB Drizzle accepted Bayer recentering");
+    recenter->button(0)->click();
     cfa->button(0)->click();
     require(!cfa->button(1)->isVisible(),"unused Bayer correction should be hidden for RGB Drizzle");
     blur->setValue(0);

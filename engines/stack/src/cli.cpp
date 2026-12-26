@@ -49,6 +49,7 @@ Options:
   --drizzle 1|1.5|2|2.5|3|4 --pixfrac .8 --roi x,y,width,height
   --drizzle-kernel auto-gaussian|auto-square|gaussian|square --drizzle-sigma .45
   --drizzle-quality-weights --drizzle-flux-normalize
+  --drizzle-recenter         (correct red/blue sample centroids in Gaussian Bayer Drizzle)
   --raw-cfa-drizzle          (integrate original Bayer photosites)
   --cfa-rgb-align            (correct shift and scale during raw Bayer AstroDrizzle)
   --resample-2x             (2x cubic output grid)
@@ -195,6 +196,7 @@ static int run(int argc,wchar_t** argv){
             else if(key=="--drizzle-sigma")o.drizzleSigma=std::stof(value());
             else if(key=="--drizzle-quality-weights")o.drizzleQualityWeights=true;
             else if(key=="--drizzle-flux-normalize")o.drizzleFluxNormalize=true;
+            else if(key=="--drizzle-recenter")o.recenterBayer=true;
             else if(key=="--chroma-prefilter")o.chromaPrefilter=std::stof(value());
             else if(key=="--supersample-cubic")o.cubicSupersampling=true;
             else if(key=="--resample-2x"){o.drizzle=2;o.cubicSupersampling=true;}

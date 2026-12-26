@@ -353,7 +353,7 @@ void StackAlignmentView::setRequest(const QString& source,ProcessStep step,bool 
         if(step.values.contains(key))ap.insert(key,step.values.take(key));
     // Only inputs to the initial reference matter. Post-processing must not
     // turn a later filter into the reference-preview stage of a container.
-    for(const auto* key:{"cfa-rgb-align","post-steps","stack-output","drizzle-kernel","pixfrac","drizzle-sigma","drizzle-quality-weights",
+    for(const auto* key:{"cfa-rgb-align","drizzle-recenter","post-steps","stack-output","drizzle-kernel","pixfrac","drizzle-sigma","drizzle-quality-weights",
                          "drizzle-flux-normalize","rgb-align","sharpen","sharp-raw-blend","extra-percentages",
                          "also-count","percent-2","percent-3","percent-4"})step.values.remove(key);
     const bool global=step.tool->id=="script-as4"&&step.values.value("selection","全局排名选帧")=="全局排名选帧";

@@ -57,7 +57,16 @@ static void checkScriptEffects(){
                 last.tool->id=="menu-median"&&last.values["radius"].toInt()==2,id+" wrong order or parameter snapshot");
         if(id=="script-preprocess")require(first.values["sequence-output"]=="16 位 SER"&&last.values["sequence-output"]=="16 位 SER",
                                             "preprocessing lost recording output");
-        if(id=="script-as4")require(old.last().process.tool->id=="drizzle","effects must come after drizzle");
+        if(id=="script-as4"){
+            const auto& projection=old.last().process;
+            require(projection.tool->id=="drizzle","effects must come after drizzle");
+            const auto plain=argumentsFor(*projection.tool,"in.ser","out",projection.values);
+            require(!plain.contains("--cfa-rgb-align")&&!plain.contains("--drizzle-recenter"),"Bayer corrections must be opt-in");
+            auto bayer=projection.values;
+            bayer["cfa-rgb-align"]="启用";bayer["drizzle-recenter"]="启用";
+            const auto flags=argumentsFor(*projection.tool,"in.ser","out",bayer);
+            require(flags.contains("--cfa-rgb-align")&&flags.contains("--drizzle-recenter"),"Bayer corrections lost in Drizzle arguments");
+        }
         if(id=="script-derotation")require(old.last().process.tool->id=="rgb-combine","effects must come after RGB assembly");
         settings["post-steps"]=nested;require(workflowStages({tool,settings}).isEmpty(),id+" recursive recipe executed");
     }
@@ -255,7 +264,7 @@ int main(int argc,char** argv){
             }
             if(t.id=="range"){p["first"]=1;p["last"]=6;p["step"]=2;}
             if(t.id=="extract-frame")p["number"]=3;
-            if(t.id=="cfa-drizzle"){input=bayerFile;p["percent"]=100;p["stack-output"]="浮点 FITS（含可用 UTC）";}
+            if(t.id=="cfa-drizzle"){input=bayerFile;p["percent"]=100;p["drizzle-kernel"]="auto-gaussian";p["drizzle-recenter"]="启用";p["stack-output"]="浮点 FITS（含可用 UTC）";}
             if(t.id=="sigma-stack"){p["percent"]=100;p["transparency-recovery"]="启用";}
             if(t.id=="multi-stack"){p["percent"]=25;p["percent-2"]=50;p["percent-3"]=25;p["percent-4"]=0;}
             if(t.id=="as3-stack"){
@@ -489,6 +498,7 @@ int main(int argc,char** argv){
                     if(t.id=="sigma-stack")require(meta["sigma_applied"].toBool(),"sigma pass not applied");
                     else{
                         require(meta.contains("cfa_uncovered_channel_samples"),"missing CFA coverage");
+                        require(meta["drizzle"].toObject()["bayer_recentered"].toBool(),"missing Bayer recentering in the stack report");
                         auto obs=sms::readObservation(item["file"].toString().toStdWString());
                         require(meta["contributing_utc_count"].toInt()==8&&obs.ticks==epoch+delays.back()/2&&obs.basis=="DATE-AVG","FITS stack has the wrong SER span");
                         require(std::any_of(obs.cards.begin(),obs.cards.end(),[&](const auto& card){return card.starts_with("DATE-END")&&card.find(sms::utcString(epoch+delays.back()))!=std::string::npos;}),"FITS span end missing");

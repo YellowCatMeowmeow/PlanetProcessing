@@ -512,14 +512,25 @@ QMdiSubWindow* Workspace::openTool(const Tool& tool,const QVariantMap& preset,co
     if(auto* kernel=fieldControls.value("drizzle-kernel")){
         auto* scale=fieldControls.value("scale");
         kernel->setToolTip("根据入选帧的亚像素位移自动估计核宽，或手动设定。原始 Bayer 优先按感光像素分别投影 R、G、B。");
+        auto* recenter=fieldControls.value("drizzle-recenter");
+        if(recenter)recenter->setToolTip("只用于原始 Bayer 高斯投影。按实际采样位置校正红蓝通道，减轻边缘的周期性色纹。");
         auto updateKernel=[=]{
             const bool drizzle=!scale||scale->value()!="1";
             for(const auto* key:{"drizzle-kernel","drizzle-quality-weights","drizzle-flux-normalize"})
                 setFieldVisible(key,drizzle);
+            if(recenter){
+                const bool supported=drizzle&&kernel->value().toString().endsWith("gaussian")&&
+                                     (!scriptPanel||scriptPanel->isBayerDrizzle());
+                setFieldVisible("drizzle-recenter",drizzle&&(supported||recenter->value()=="启用"));
+                auto* choices=recenter->findChild<QButtonGroup*>("value_drizzle-recenter");
+                choices->button(1)->setEnabled(supported);
+            }
             setFieldVisible("pixfrac",drizzle&&kernel->value()=="square");
             setFieldVisible("drizzle-sigma",drizzle&&kernel->value()=="gaussian");
         };
         connect(kernel,&ParameterControl::valueChanged,pane,updateKernel);
+        if(recenter)connect(recenter,&ParameterControl::valueChanged,pane,updateKernel);
+        if(scriptPanel)connect(scriptPanel,&StackScriptPanel::bayerDrizzleChanged,pane,updateKernel);
         if(scale)connect(scale,&ParameterControl::valueChanged,pane,updateKernel);
         updateKernel();
     }

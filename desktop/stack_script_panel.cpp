@@ -152,6 +152,7 @@ void StackScriptPanel::describeStack(const QString& path,const ProcessStep& step
     // Frame selection does not affect the sampling method and may need a job-only sidecar.
     parameters.remove("excluded");
     parameters.remove("cfa-rgb-align");
+    parameters.remove("drizzle-recenter");
     auto arguments=argumentsFor(*step.tool,path,{},parameters);arguments[0]="describe-stack";
     if(arguments==requestedDescription)return;
     requestedDescription=std::move(arguments);
